@@ -49,6 +49,11 @@ Built for camera RAW files (`NEF`, `ARW`, `CR2/CR3`, `RAF`, `DNG`, `ORF`, `RW2`,
 - **Film Atmosphere**: Built-in **Black Mist** optical veil, **Film Fade** shadow toe lift, and **Highlight Halation** (Red Glow / Soft Bloom / automatic B&W Silver).
 - **Darkroom Developing & Lens Character**: CMY Dichroic Color Head & Temp/Tint modes, Exposure, Contrast, HDR Highlights & Shadows recovery, RGB Tone Curves, Split Toning, Clarity, Sharpness & Vintage De-sharpening, and Lens Vignette.
 
+<p align="center">
+  <img src="docs/screenshots/darkroom-optics.jpg" width="820" alt="Darkroom optics OFF vs. ON comparison across three RAWs: Halation, Black Mist, and Film Fade" /><br />
+  <sub>Scene-referred linear Nikon RAW (no LUT) · OFF vs. ON comparison for Highlight Halation, Black Mist, and Film Fade</sub>
+</p>
+
 ---
 
 ### Physical Silver Halide Grain
