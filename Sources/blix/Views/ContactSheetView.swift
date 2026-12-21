@@ -66,6 +66,9 @@ struct ContactSheetView: View {
             } else if viewModel.isCullingSummaryVisible {
                 viewModel.isCullingSummaryVisible = false
                 return .handled
+            } else if !viewModel.isLightTableLit && viewModel.lightTableZoomScale > 1.01 {
+                viewModel.resetLightTableZoom()
+                return .handled
             } else if viewModel.isFocusCullingMode {
                 viewModel.exitFocusCulling()
                 return .handled
@@ -425,6 +428,22 @@ struct ContactSheetView: View {
                 compact: true
             ) {
                 viewModel.toggleOpticalLoupe()
+            }
+
+            if !viewModel.isCompareMode && !viewModel.isLightTableLit && viewModel.lightTableZoomScale > 1.01 {
+                Button {
+                    viewModel.resetLightTableZoom()
+                } label: {
+                    Text("\(Int((viewModel.lightTableZoomScale * 100).rounded()))%")
+                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(BlixTheme.safelightAmber)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(BlixTheme.safelightAmber.opacity(0.12), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .help(settings.t(.zoomReset))
             }
 
             if !viewModel.isCompareMode, let item = viewModel.selectedLibraryItem {
@@ -941,15 +960,27 @@ struct ContactSheetView: View {
                 flagBadge(item.flag)
             }
 
-            // Negative / Slide Preview
+            // Negative / Slide Preview (1:1 square slide-mount stage so portrait & landscape frames share equal visual weight)
             ZStack {
-                Rectangle()
-                    .fill(Color.black)
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(BlixTheme.recessBg.opacity(0.65))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(Color.white.opacity(0.04), lineWidth: 0.75)
+                    )
 
                 if let img = thumb {
                     Image(nsImage: img)
                         .resizable()
+                        .interpolation(.high)
                         .aspectRatio(contentMode: .fit)
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 4)
+                                .stroke(Color.white.opacity(0.08), lineWidth: 0.75)
+                        )
+                        .shadow(color: .black.opacity(0.45), radius: 5, y: 2)
+                        .padding(5)
                         .opacity(item.flag == .rejected ? 0.35 : 1.0)
                 } else {
                     ProgressView()
@@ -962,8 +993,7 @@ struct ContactSheetView: View {
                         .foregroundStyle(BlixTheme.safelightCrimson.opacity(0.85))
                 }
             }
-            .aspectRatio(3.0 / 2.0, contentMode: .fit)
-            .clipShape(RoundedRectangle(cornerRadius: 6))
+            .aspectRatio(1.0, contentMode: .fit)
 
             // Filename + Star Rating + Quick Culling
             HStack(spacing: 4) {
@@ -1059,7 +1089,9 @@ struct ContactSheetView: View {
             ZStack {
                 lightTableSurface
 
-                LoupeZoomGestureOverlay(isActive: viewModel.isOpticalLoupeActive) { up in
+                // Only intercept gestures here when the 5000K Light Table box is ON; when unlit,
+                // `LightTableMetalCanvasView` handles both Optical Loupe and manual pinch/pan natively on GPU.
+                LoupeZoomGestureOverlay(isActive: viewModel.isOpticalLoupeActive && viewModel.isLightTableLit) { up in
                     viewModel.stepLoupeMagnification(up: up)
                 }
 
@@ -1093,14 +1125,24 @@ struct ContactSheetView: View {
                             transitionToken: viewModel.frameTransitionToken
                         )
                     } else if let img = displayImg {
-                        LightTableLoupeView(
+                        LightTableMetalCanvasView(
+                            photoURL: item.url,
                             image: img,
-                            isRejected: item.flag == .rejected,
+                            renderEngine: viewModel.renderEngine,
+                            contentPadding: 24,
                             isLoupeActive: viewModel.isOpticalLoupeActive,
-                            magnification: viewModel.loupeMagnification,
-                            isLightTableLit: false
+                            loupeMagnification: viewModel.loupeMagnification,
+                            isManualZoomEnabled: viewModel.canManuallyZoomLightTable,
+                            externalZoomScale: viewModel.lightTableZoomScale,
+                            zoomCommandToken: viewModel.lightTableZoomCommandToken,
+                            onZoomSync: { scale, justStarted in
+                                viewModel.syncLightTableZoomFromGesture(scale, justStartedZooming: justStarted)
+                            },
+                            onLoupeMagnificationStep: { up in
+                                viewModel.stepLoupeMagnification(up: up)
+                            }
                         )
-                        .padding(24)
+                        .opacity(item.flag == .rejected ? 0.45 : 1.0)
                     } else {
                         ProgressView()
                     }
@@ -1208,6 +1250,22 @@ struct ContactSheetView: View {
                                     viewModel.scheduleLightTableFullResUpgrade(for: item.url, immediate: true)
                                 }
                             }
+                        }
+
+                        if !viewModel.isLightTableLit && viewModel.lightTableZoomScale > 1.01 {
+                            Button {
+                                viewModel.resetLightTableZoom()
+                            } label: {
+                                Text("\(Int((viewModel.lightTableZoomScale * 100).rounded()))%")
+                                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                                    .monospacedDigit()
+                                    .foregroundStyle(BlixTheme.safelightAmber)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1.5)
+                                    .background(BlixTheme.safelightAmber.opacity(0.12), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .help(settings.t(.zoomReset))
                         }
 
                         if viewModel.isUpgradingLightTableHQ {
@@ -1455,6 +1513,7 @@ private struct LightTableLoupeView: View {
                 }
             }
             .frame(width: containerSize.width, height: containerSize.height)
+            .clipped()
             .contentShape(Rectangle())
             .onContinuousHover { phase in
                 switch phase {
@@ -1941,7 +2000,7 @@ private struct SingleSlideLightTableView: View {
         return HStack(spacing: 0) {
             // Left vertical edge: rotated lettering + vertical column of horizontal 35mm sprockets
             HStack(spacing: 0) {
-                rotatedEdgeStrip(height: totalH - 24, angle: -90) {
+                rotatedEdgeStrip(height: max(40, totalH - 24), angle: -90) {
                     HStack {
                         Text(edgeStyle.primary)
                             .font(.system(size: 9, weight: .bold, design: .monospaced))
@@ -1955,7 +2014,7 @@ private struct SingleSlideLightTableView: View {
                     }
                     .foregroundStyle(edgeInk)
                 }
-                .frame(width: 15, height: totalH - 24)
+                .frame(width: 15, height: max(40, totalH - 24))
                 .padding(.leading, 4)
 
                 SingleFrameSprocketRow(count: holeCount, holeWidth: 20, holeHeight: 14, cornerRadius: 4, isVertical: true)
@@ -1975,7 +2034,7 @@ private struct SingleSlideLightTableView: View {
                     .padding(.leading, 7)
                     .padding(.trailing, 3)
 
-                rotatedEdgeStrip(height: totalH - 24, angle: 90) {
+                rotatedEdgeStrip(height: max(40, totalH - 24), angle: 90) {
                     HStack(spacing: 14) {
                         frameMarker(frameNum)
                         frameMarker(item.frameCode)
@@ -1987,7 +2046,7 @@ private struct SingleSlideLightTableView: View {
                     .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                     .foregroundStyle(edgeInk)
                 }
-                .frame(width: 15, height: totalH - 24)
+                .frame(width: 15, height: max(40, totalH - 24))
                 .padding(.trailing, 4)
             }
             .frame(width: rebateWidth, height: totalH)

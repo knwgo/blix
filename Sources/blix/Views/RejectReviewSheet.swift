@@ -116,22 +116,23 @@ struct RejectReviewSheet: View {
     private func rejectCard(_ item: FilmFrame) -> some View {
         VStack(spacing: 6) {
             ZStack(alignment: .topTrailing) {
-                Group {
+                ZStack {
+                    BlixTheme.obsidianBg
+
                     if let thumb = viewModel.displayThumbnail(for: item.url) {
                         Image(nsImage: thumb)
                             .resizable()
-                            .aspectRatio(contentMode: .fill)
+                            .interpolation(.high)
+                            .aspectRatio(contentMode: .fit)
+                            .clipShape(RoundedRectangle(cornerRadius: 3))
+                            .padding(3)
                     } else {
-                        BlixTheme.obsidianBg
-                            .overlay(
-                                Image(systemName: "photo")
-                                    .foregroundStyle(BlixTheme.warmStone.opacity(0.4))
-                            )
+                        Image(systemName: "photo")
+                            .foregroundStyle(BlixTheme.warmStone.opacity(0.4))
                     }
                 }
-                .frame(height: 100)
+                .frame(height: 112)
                 .frame(maxWidth: .infinity)
-                .clipped()
                 .clipShape(RoundedRectangle(cornerRadius: 5))
 
                 Button {

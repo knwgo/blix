@@ -139,19 +139,19 @@ struct BlixApp: App {
                     viewModel.zoomIn()
                 }
                 .keyboardShortcut("=", modifiers: .command)
-                .disabled(viewModel.metadata == nil)
+                .disabled(!viewModel.canUseZoomMenuCommands)
 
                 Button(settings.t(.zoomOut)) {
                     viewModel.zoomOut()
                 }
                 .keyboardShortcut("-", modifiers: .command)
-                .disabled(viewModel.metadata == nil)
+                .disabled(!viewModel.canUseZoomMenuCommands)
 
                 Button(settings.t(.zoomReset)) {
                     viewModel.resetZoom()
                 }
                 .keyboardShortcut("0", modifiers: .command)
-                .disabled(viewModel.metadata == nil)
+                .disabled(!viewModel.canUseZoomMenuCommands)
 
                 Button(settings.t(.toggleLoupeZoom)) {
                     viewModel.toggleOpticalLoupe()

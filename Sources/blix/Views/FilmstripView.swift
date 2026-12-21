@@ -40,26 +40,46 @@ struct FilmstripView: View {
                 .padding(.horizontal, 10)
                 .padding(.bottom, 4)
         }
-        .frame(height: 104)
+        .frame(height: 108)
         .background(BlixTheme.panelBg)
+    }
+
+    private func frameSize(for thumb: NSImage?, item: FilmFrame) -> CGSize {
+        let thumbHeight: CGFloat = 60
+        let minWidth: CGFloat = 36
+        let maxWidth: CGFloat = 120
+
+        let aspect: CGFloat = {
+            if let img = thumb, img.size.width > 0, img.size.height > 0 {
+                return img.size.width / img.size.height
+            }
+            if let meta = item.metadata, meta.width > 0, meta.height > 0 {
+                return CGFloat(meta.width) / CGFloat(meta.height)
+            }
+            return 1.5
+        }()
+
+        let rawWidth = thumbHeight * aspect
+        return CGSize(width: min(maxWidth, max(minWidth, rawWidth)), height: thumbHeight)
     }
 
     private func filmFrame(_ item: FilmFrame) -> some View {
         let isSelected = viewModel.selectedItemURL == item.url
         let thumb = viewModel.displayThumbnail(for: item.url)
+        let size = frameSize(for: thumb, item: item)
 
         return VStack(spacing: 3) {
             ZStack(alignment: .topTrailing) {
                 Rectangle()
                     .fill(Color.black)
-                    .frame(width: 84, height: 56)
+                    .frame(width: size.width, height: size.height)
                     .overlay {
                         if let img = thumb {
                             Image(nsImage: img)
                                 .resizable()
-                                .aspectRatio(contentMode: .fill)
-                                .frame(width: 84, height: 56)
-                                .clipped()
+                                .interpolation(.high)
+                                .aspectRatio(contentMode: .fit)
+                                .frame(width: size.width, height: size.height)
                                 .opacity(item.flag == .rejected ? 0.35 : 1.0)
                         } else {
                             ProgressView()
@@ -110,6 +130,7 @@ struct FilmstripView: View {
                         .foregroundStyle(BlixTheme.safelightAmber)
                 }
             }
+            .fixedSize(horizontal: true, vertical: false)
         }
         .contentShape(Rectangle())
         .onTapGesture {

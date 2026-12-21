@@ -116,6 +116,9 @@ private final class ProxyTextureCache: @unchecked Sendable {
 final class EditorViewModel: ObservableObject {
     @Published var workspaceMode: WorkspaceMode = .contactSheet {
         didSet {
+            if workspaceMode != oldValue {
+                resetLightTableZoom()
+            }
             if workspaceMode == .contactSheet && isLoupeMode, let url = selectedItemURL {
                 loadLoupePreview(for: url)
             }
@@ -154,7 +157,7 @@ final class EditorViewModel: ObservableObject {
             if isCropping {
                 preCropGeometry = params.geometry
                 isOpticalLoupeActive = false
-                resetZoom()
+                resetDarkroomZoom()
                 draftCrop = CGRect(
                     x: CGFloat(params.geometry.cropX),
                     y: CGFloat(params.geometry.cropY),
@@ -190,13 +193,33 @@ final class EditorViewModel: ObservableObject {
     @Published var panOffset: CGSize = .zero
     @Published var isOpticalLoupeActive: Bool = false {
         didSet {
-            if isOpticalLoupeActive && zoomScale > 1.01 {
-                resetZoom()
+            if isOpticalLoupeActive {
+                if zoomScale > 1.01 {
+                    resetDarkroomZoom()
+                }
+                if lightTableZoomScale > 1.01 {
+                    resetLightTableZoom()
+                }
             }
         }
     }
     @Published var loupeMagnification: LoupeMagnification = .x4
-    @Published var isLightTableLit: Bool = true
+    @Published var isLightTableLit: Bool = true {
+        didSet {
+            if isLightTableLit {
+                resetLightTableZoom()
+            }
+        }
+    }
+    @Published var lightTableZoomScale: CGFloat = 1.0 {
+        didSet {
+            if lightTableZoomScale > 1.01 && (isLightTableLit || isOpticalLoupeActive) {
+                lightTableZoomScale = 1.0
+                lightTableZoomCommandToken &+= 1
+            }
+        }
+    }
+    @Published private(set) var lightTableZoomCommandToken: Int = 0
     @Published var captureDates: [URL: String] = [:]
     @Published var captureISOs: [URL: Int] = [:]
     @Published var navigationDirection: Int = 1
@@ -211,7 +234,13 @@ final class EditorViewModel: ObservableObject {
 
     // Library / Contact Sheet state
     @Published var libraryItems: [FilmFrame] = []
-    @Published var selectedItemURL: URL?
+    @Published var selectedItemURL: URL? {
+        didSet {
+            if selectedItemURL != oldValue {
+                resetLightTableZoom()
+            }
+        }
+    }
     @Published var thumbnails: [URL: NSImage] = [:]
     @Published var developedThumbnails: [URL: NSImage] = [:]
     @Published var loupeImage: NSImage?
@@ -256,14 +285,32 @@ final class EditorViewModel: ObservableObject {
         }
     }
     @Published var gridColumnSize: CGFloat = 210
-    @Published var isLoupeMode = true
+    @Published var isLoupeMode = true {
+        didSet {
+            if !isLoupeMode {
+                resetLightTableZoom()
+            }
+        }
+    }
 
     // Focus Culling & Light Table Compare state
     @Published var isFocusCullingMode: Bool = false
     @Published var autoAdvanceOnFlag: Bool = true
-    @Published var isCullingSummaryVisible: Bool = false
+    @Published var isCullingSummaryVisible: Bool = false {
+        didSet {
+            if isCullingSummaryVisible {
+                resetLightTableZoom()
+            }
+        }
+    }
     @Published var focusCullingFeedbackFlag: PickFlag?
-    @Published var compareURLs: [URL] = []
+    @Published var compareURLs: [URL] = [] {
+        didSet {
+            if !compareURLs.isEmpty {
+                resetLightTableZoom()
+            }
+        }
+    }
     @Published var compareFocusIndex: Int = 0
     @Published var compareImages: [URL: NSImage] = [:]
 
@@ -1250,6 +1297,7 @@ final class EditorViewModel: ObservableObject {
         autoAdvanceTask?.cancel()
         autoAdvanceTask = nil
         exitCompareMode()
+        resetLightTableZoom()
         isCullingSummaryVisible = false
         focusCullingFeedbackFlag = nil
         withAnimation(.easeInOut(duration: 0.2)) {
@@ -2321,6 +2369,66 @@ final class EditorViewModel: ObservableObject {
 
     // MARK: - Zoom & Pan
 
+    /// Manual zoom/pan in Light Table is only permitted when the 5000K backlight frame is OFF
+    /// and Optical Loupe is OFF (strictly mutually exclusive with both).
+    var canManuallyZoomLightTable: Bool {
+        workspaceMode == .contactSheet
+            && (isLoupeMode || isFocusCullingMode)
+            && !isCompareMode
+            && !isCullingSummaryVisible
+            && !isLightTableLit
+            && !isOpticalLoupeActive
+            && selectedItemURL != nil
+    }
+
+    var canUseZoomMenuCommands: Bool {
+        if workspaceMode == .darkroom {
+            return metadata != nil && !isCropping
+        }
+        return canManuallyZoomLightTable
+    }
+
+    /// Programmatic zoom update (Cmd+/-/0, Esc, reset pill) — bumps command token so the Metal canvas syncs.
+    func setLightTableZoom(_ newScale: CGFloat) {
+        guard canManuallyZoomLightTable else {
+            resetLightTableZoom()
+            return
+        }
+        let clamped = max(1.0, min(12.0, newScale))
+        if clamped <= 1.01 {
+            resetLightTableZoom()
+        } else {
+            let wasUnzoomed = lightTableZoomScale <= 1.01
+            lightTableZoomScale = clamped
+            lightTableZoomCommandToken &+= 1
+            if wasUnzoomed, let url = selectedItemURL {
+                scheduleLightTableFullResUpgrade(for: url, immediate: true)
+            }
+        }
+    }
+
+    /// Lightweight gesture readout sync from the 120fps Metal canvas (does not bump command token).
+    func syncLightTableZoomFromGesture(_ scale: CGFloat, justStartedZooming: Bool) {
+        guard canManuallyZoomLightTable else {
+            resetLightTableZoom()
+            return
+        }
+        let clamped = scale <= 1.01 ? 1.0 : min(12.0, scale)
+        if abs(lightTableZoomScale - clamped) > 0.005 || (clamped == 1.0 && lightTableZoomScale != 1.0) {
+            lightTableZoomScale = clamped
+        }
+        if justStartedZooming, let url = selectedItemURL {
+            scheduleLightTableFullResUpgrade(for: url, immediate: true)
+        }
+    }
+
+    func resetLightTableZoom() {
+        if lightTableZoomScale != 1.0 {
+            lightTableZoomScale = 1.0
+        }
+        lightTableZoomCommandToken &+= 1
+    }
+
     func setZoom(_ newScale: CGFloat) {
         let clamped = max(1.0, min(12.0, newScale))
         if clamped <= 1.01 {
@@ -2332,16 +2440,36 @@ final class EditorViewModel: ObservableObject {
     }
 
     func zoomIn() {
-        setZoom(zoomScale * 1.35)
+        if workspaceMode == .contactSheet {
+            setLightTableZoom(lightTableZoomScale * 1.35)
+        } else {
+            setZoom(zoomScale * 1.35)
+        }
     }
 
     func zoomOut() {
-        setZoom(zoomScale / 1.35)
+        if workspaceMode == .contactSheet {
+            setLightTableZoom(lightTableZoomScale / 1.35)
+        } else {
+            setZoom(zoomScale / 1.35)
+        }
+    }
+
+    func resetDarkroomZoom() {
+        if zoomScale != 1.0 {
+            zoomScale = 1.0
+        }
+        if panOffset != .zero {
+            panOffset = .zero
+        }
     }
 
     func resetZoom() {
-        zoomScale = 1.0
-        panOffset = .zero
+        if workspaceMode == .contactSheet {
+            resetLightTableZoom()
+        } else {
+            resetDarkroomZoom()
+        }
     }
 
     func toggleDetailZoom() {
