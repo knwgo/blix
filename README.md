@@ -56,7 +56,7 @@
 
 <p align="center">
   <img src="docs/screenshots/grain-showcase.jpg" width="820" alt="多维物理胶片颗粒在不同明暗层次下的 3× 细节放大对比" /><br />
-  <sub>Nikon Z7 II RAW（_GOO4443.NEF）· Kodak Gold 200 · Classic 400 银盐颗粒 · 亮部高光 / 平滑中灰 / 冷调阴影 / 深暗部 3× 局部对比</sub>
+  <sub>Nikon Z7 II RAW · Kodak Gold 200 · Classic 400 银盐颗粒 · 亮部高光 / 平滑中灰 / 冷调阴影 / 深暗部 3× 局部对比</sub>
 </p>
 
 ---
