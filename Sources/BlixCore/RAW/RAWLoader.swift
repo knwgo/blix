@@ -33,6 +33,18 @@ public enum RAWDecodeBackend: String, Sendable {
     case libraw
 }
 
+public struct RAWLightTableEXIF: Equatable, Sendable {
+    public let captureDate: String?
+    public let captureTimestamp: Date?
+    public let iso: Int?
+
+    public init(captureDate: String? = nil, captureTimestamp: Date? = nil, iso: Int? = nil) {
+        self.captureDate = captureDate
+        self.captureTimestamp = captureTimestamp
+        self.iso = iso
+    }
+}
+
 public final class RAWLoader: Sendable {
     public static let supportedExtensions: Set<String> = [
         "nef", "nrw", "arw", "srf", "sr2", "cr2", "cr3", "raf", "dng",
@@ -86,8 +98,7 @@ public final class RAWLoader: Sendable {
         var focalLength = exif?[kCGImagePropertyExifFocalLength] as? Double
         var aperture = exif?[kCGImagePropertyExifFNumber] as? Double
         var shutter = exif?[kCGImagePropertyExifExposureTime] as? Double
-        let isoList = exif?[kCGImagePropertyExifISOSpeedRatings] as? [Int]
-        var iso = isoList?.first
+        var iso = Self.extractEXIFISO(from: exif)
 
         // Fallback to CIRAWFilter oriented output extent (or nativeSize) if ImageIO dimensions are missing
         if width == 0 || height == 0 {
@@ -144,6 +155,103 @@ public final class RAWLoader: Sendable {
         )
     }
 
+    /// Extracts positive ISO speed from an ImageIO EXIF dictionary, checking standard
+    /// `ISOSpeedRatings` first and falling back to EXIF 2.3 sensitivity tags.
+    public static func extractEXIFISO(from exif: [CFString: Any]?) -> Int? {
+        guard let exif else { return nil }
+        if let list = exif[kCGImagePropertyExifISOSpeedRatings] as? [NSNumber],
+           let first = list.first?.intValue, first > 0 {
+            return first
+        }
+        let fallbackKeys: [CFString] = [
+            kCGImagePropertyExifRecommendedExposureIndex,
+            kCGImagePropertyExifStandardOutputSensitivity,
+            kCGImagePropertyExifISOSpeed
+        ]
+        for key in fallbackKeys {
+            if let num = exif[key] as? NSNumber, num.intValue > 0 {
+                return num.intValue
+            }
+        }
+        return nil
+    }
+
+    private static func parseEXIFDateString(_ rawDate: String?) -> String? {
+        guard let dateStr = rawDate?.trimmingCharacters(in: .whitespacesAndNewlines),
+              dateStr.count >= 10 else {
+            return nil
+        }
+        let datePart = String(dateStr.prefix(10))
+        let parts = datePart.split(separator: ":")
+        if parts.count == 3,
+           let year = Int(parts[0]), (1900...2100).contains(year),
+           let month = Int(parts[1]), (1...12).contains(month),
+           let day = Int(parts[2]), (1...31).contains(day) {
+            return String(format: "%04d.%02d.%02d", year, month, day)
+        }
+        return nil
+    }
+
+    private static func parseEXIFTimestamp(_ rawDate: String?) -> Date? {
+        guard let dateStr = rawDate?.trimmingCharacters(in: .whitespacesAndNewlines),
+              dateStr.count >= 19 else {
+            return nil
+        }
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.dateFormat = "yyyy:MM:dd HH:mm:ss"
+        return fmt.date(from: String(dateStr.prefix(19)))
+    }
+
+    private static func formatCaptureDate(_ date: Date) -> String? {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = .current
+        let comps = cal.dateComponents([.year, .month, .day], from: date)
+        if let y = comps.year, let m = comps.month, let d = comps.day, (1900...2100).contains(y) {
+            return String(format: "%04d.%02d.%02d", y, m, d)
+        }
+        return nil
+    }
+
+    /// Reads capture date (`YYYY.MM.DD`), 1-second capture timestamp, and EXIF ISO in a single
+    /// ImageIO header pass (falling back at most once to LibRaw when fields are missing).
+    public func loadLightTableEXIF(from url: URL) -> RAWLightTableEXIF {
+        var captureDate: String?
+        var captureTimestamp: Date?
+        var iso: Int?
+
+        let srcOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        if let source = CGImageSourceCreateWithURL(url as CFURL, srcOptions as CFDictionary),
+           let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+           let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any] {
+            let rawDate = (exif[kCGImagePropertyExifDateTimeOriginal] as? String)
+                ?? (exif[kCGImagePropertyExifDateTimeDigitized] as? String)
+            captureDate = Self.parseEXIFDateString(rawDate)
+            captureTimestamp = Self.parseEXIFTimestamp(rawDate)
+            iso = Self.extractEXIFISO(from: exif)
+        }
+
+        if (captureDate == nil || captureTimestamp == nil || iso == nil),
+           LibRawDecoder.shared.canUseAsFallback,
+           let lrMeta = LibRawDecoder.shared.readMetadata(from: url) {
+            if captureDate == nil, let date = lrMeta.captureDate {
+                captureDate = Self.formatCaptureDate(date)
+            }
+            if captureTimestamp == nil {
+                captureTimestamp = lrMeta.captureDate
+            }
+            if iso == nil, let lrISO = lrMeta.iso, lrISO > 0 {
+                iso = lrISO
+            }
+        }
+
+        return RAWLightTableEXIF(
+            captureDate: captureDate,
+            captureTimestamp: captureTimestamp,
+            iso: iso
+        )
+    }
+
     /// Reads the strict EXIF capture date (`DateTimeOriginal`, falling back only to `DateTimeDigitized`).
     /// Never uses file modification date or TIFF DateTime. Returns `YYYY.MM.DD` or `nil`.
     public func loadCaptureDateString(from url: URL) -> String? {
@@ -153,27 +261,14 @@ public final class RAWLoader: Sendable {
            let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any] {
             let rawDate = (exif[kCGImagePropertyExifDateTimeOriginal] as? String)
                 ?? (exif[kCGImagePropertyExifDateTimeDigitized] as? String)
-            if let dateStr = rawDate?.trimmingCharacters(in: .whitespacesAndNewlines),
-               dateStr.count >= 10 {
-                let datePart = String(dateStr.prefix(10))
-                let parts = datePart.split(separator: ":")
-                if parts.count == 3,
-                   let year = Int(parts[0]), (1900...2100).contains(year),
-                   let month = Int(parts[1]), (1...12).contains(month),
-                   let day = Int(parts[2]), (1...31).contains(day) {
-                    return String(format: "%04d.%02d.%02d", year, month, day)
-                }
+            if let parsed = Self.parseEXIFDateString(rawDate) {
+                return parsed
             }
         }
 
         // Fallback to LibRaw EXIF timestamp for RAW containers unsupported by host macOS ImageIO
         if LibRawDecoder.shared.canUseAsFallback, let date = LibRawDecoder.shared.readMetadata(from: url)?.captureDate {
-            var cal = Calendar(identifier: .gregorian)
-            cal.timeZone = .current
-            let comps = cal.dateComponents([.year, .month, .day], from: date)
-            if let y = comps.year, let m = comps.month, let d = comps.day, (1900...2100).contains(y) {
-                return String(format: "%04d.%02d.%02d", y, m, d)
-            }
+            return Self.formatCaptureDate(date)
         }
         return nil
     }
@@ -187,14 +282,8 @@ public final class RAWLoader: Sendable {
            let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any] {
             let rawDate = (exif[kCGImagePropertyExifDateTimeOriginal] as? String)
                 ?? (exif[kCGImagePropertyExifDateTimeDigitized] as? String)
-            if let dateStr = rawDate?.trimmingCharacters(in: .whitespacesAndNewlines),
-               dateStr.count >= 19 {
-                let fmt = DateFormatter()
-                fmt.locale = Locale(identifier: "en_US_POSIX")
-                fmt.dateFormat = "yyyy:MM:dd HH:mm:ss"
-                if let parsed = fmt.date(from: String(dateStr.prefix(19))) {
-                    return parsed
-                }
+            if let parsed = Self.parseEXIFTimestamp(rawDate) {
+                return parsed
             }
         }
 

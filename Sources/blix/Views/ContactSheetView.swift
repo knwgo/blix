@@ -1061,9 +1061,9 @@ struct ContactSheetView: View {
                         SingleSlideLightTableView(
                             item: item,
                             image: displayImg,
-                            rollTitle: viewModel.activeRoll?.title ?? "BLIX",
                             filmStock: appliedStock,
                             captureDate: viewModel.captureDates[item.url],
+                            captureISO: viewModel.captureISOs[item.url],
                             isLoupeActive: viewModel.isOpticalLoupeActive,
                             magnification: viewModel.loupeMagnification,
                             navigationDirection: viewModel.navigationDirection,
@@ -1632,9 +1632,9 @@ private struct LightTableSprocketBar: View {
 private struct SingleSlideLightTableView: View {
     let item: FilmFrame
     let image: NSImage?
-    let rollTitle: String
     let filmStock: CuratedFilmStock?
     let captureDate: String?
+    let captureISO: Int?
     let isLoupeActive: Bool
     let magnification: LoupeMagnification
     let navigationDirection: Int
@@ -1651,7 +1651,7 @@ private struct SingleSlideLightTableView: View {
         guard let stock = filmStock else {
             return (
                 "BLIX SAFETY FILM",
-                rollTitle.uppercased(),
+                item.rawRebateStamp(iso: captureISO),
                 Color(red: 0.90, green: 0.62, blue: 0.22).opacity(0.92)
             )
         }

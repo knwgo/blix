@@ -198,6 +198,7 @@ final class EditorViewModel: ObservableObject {
     @Published var loupeMagnification: LoupeMagnification = .x4
     @Published var isLightTableLit: Bool = true
     @Published var captureDates: [URL: String] = [:]
+    @Published var captureISOs: [URL: Int] = [:]
     @Published var navigationDirection: Int = 1
     @Published var frameTransitionToken: Int = 0
     @Published var showExportSheet = false
@@ -293,6 +294,7 @@ final class EditorViewModel: ObservableObject {
     private var loupeImageCache: [URL: NSImage] = [:]
     private var loupeImageLRU: [URL] = []
     private var captureTimestamps: [URL: Date] = [:]
+    private var loadedLightTableEXIFURLs: Set<URL> = []
     private var cullingUndoStack: [(url: URL, previousFlag: PickFlag)] = []
     private var savedSidebarBeforeFocus: Bool = true
     private var developedLoupeTask: Task<Void, Never>?
@@ -589,6 +591,10 @@ final class EditorViewModel: ObservableObject {
             for u in urls {
                 thumbnails.removeValue(forKey: u)
                 developedThumbnails.removeValue(forKey: u)
+                captureDates.removeValue(forKey: u)
+                captureISOs.removeValue(forKey: u)
+                captureTimestamps.removeValue(forKey: u)
+                loadedLightTableEXIFURLs.remove(u)
             }
         } else if let roll = rolls.first(where: { $0.id == id }), roll.isAvailable {
             let urls = LibraryScanner.scan(urls: [roll.folderURL], recursive: false)
@@ -671,6 +677,10 @@ final class EditorViewModel: ObservableObject {
             for u in trashedURLs {
                 thumbnails.removeValue(forKey: u)
                 developedThumbnails.removeValue(forKey: u)
+                captureDates.removeValue(forKey: u)
+                captureISOs.removeValue(forKey: u)
+                captureTimestamps.removeValue(forKey: u)
+                loadedLightTableEXIFURLs.remove(u)
             }
             if let sel = selectedItemURL, trashedSet.contains(sel) {
                 selectedItemURL = libraryItems.first?.url
@@ -882,6 +892,19 @@ final class EditorViewModel: ObservableObject {
         }
     }
 
+    private func applyLightTableEXIF(_ info: RAWLightTableEXIF, for url: URL) {
+        loadedLightTableEXIFURLs.insert(url)
+        if let date = info.captureDate {
+            captureDates[url] = date
+        }
+        if let ts = info.captureTimestamp {
+            captureTimestamps[url] = ts
+        }
+        if let iso = info.iso, iso > 0 {
+            captureISOs[url] = iso
+        }
+    }
+
     func loadLoupePreview(for url: URL) {
         loupePreviewTask?.cancel()
 
@@ -889,6 +912,16 @@ final class EditorViewModel: ObservableObject {
         if let cached = loupeImageCache[url] {
             loupeImage = cached
             loupeImageURL = url
+            if !loadedLightTableEXIFURLs.contains(url) {
+                let loader = rawLoader
+                loupePreviewTask = Task.detached(priority: .userInitiated) {
+                    let info = loader.loadLightTableEXIF(from: url)
+                    if Task.isCancelled { return }
+                    await MainActor.run {
+                        self.applyLightTableEXIF(info, for: url)
+                    }
+                }
+            }
             prefetchLoupePreviews(around: url)
             loadDevelopedLoupeIfNeeded(for: url)
             return
@@ -900,8 +933,7 @@ final class EditorViewModel: ObservableObject {
         }
 
         let loader = rawLoader
-        let needsCaptureDate = captureDates[url] == nil
-        let needsTimestamp = captureTimestamps[url] == nil
+        let needsEXIF = !loadedLightTableEXIFURLs.contains(url)
         loupePreviewTask = Task.detached(priority: .userInitiated) {
             // Brief debounce so holding arrow keys skips intermediate 3200px decodes
             try? await Task.sleep(nanoseconds: 20_000_000)
@@ -909,16 +941,12 @@ final class EditorViewModel: ObservableObject {
 
             let cgImg = loader.loadThumbnail(from: url, maxPixelSize: 3200)
             if Task.isCancelled { return }
-            let captureDate = needsCaptureDate ? loader.loadCaptureDateString(from: url) : nil
-            let captureTS = needsTimestamp ? loader.loadCaptureTimestamp(from: url) : nil
+            let exifInfo = needsEXIF ? loader.loadLightTableEXIF(from: url) : nil
             if Task.isCancelled { return }
 
             await MainActor.run {
-                if let captureDate {
-                    self.captureDates[url] = captureDate
-                }
-                if let captureTS {
-                    self.captureTimestamps[url] = captureTS
+                if let exifInfo {
+                    self.applyLightTableEXIF(exifInfo, for: url)
                 }
                 if let cgImg {
                     let nsImg = NSImage(cgImage: cgImg, size: NSSize(width: cgImg.width, height: cgImg.height))
@@ -948,7 +976,7 @@ final class EditorViewModel: ObservableObject {
             let i = idx + off
             if i >= 0 && i < list.count {
                 let candidate = list[i].url
-                if loupeImageCache[candidate] == nil {
+                if loupeImageCache[candidate] == nil || !loadedLightTableEXIFURLs.contains(candidate) {
                     targets.append(candidate)
                 }
             }
@@ -956,21 +984,25 @@ final class EditorViewModel: ObservableObject {
         guard !targets.isEmpty else { return }
 
         let loader = rawLoader
-        let missingDates = Set(targets.filter { captureDates[$0] == nil })
-        let missingTS = Set(targets.filter { captureTimestamps[$0] == nil })
+        let missingImages = Set(targets.filter { loupeImageCache[$0] == nil })
+        let missingEXIF = Set(targets.filter { !loadedLightTableEXIFURLs.contains($0) })
 
         loupePrefetchTask = Task.detached(priority: .utility) {
             for targetURL in targets {
                 if Task.isCancelled { return }
-                let cgImg = loader.loadThumbnail(from: targetURL, maxPixelSize: 3200)
+                let cgImg = missingImages.contains(targetURL)
+                    ? loader.loadThumbnail(from: targetURL, maxPixelSize: 3200)
+                    : nil
                 if Task.isCancelled { return }
-                let dateStr = missingDates.contains(targetURL) ? loader.loadCaptureDateString(from: targetURL) : nil
-                let ts = missingTS.contains(targetURL) ? loader.loadCaptureTimestamp(from: targetURL) : nil
+                let exifInfo = missingEXIF.contains(targetURL)
+                    ? loader.loadLightTableEXIF(from: targetURL)
+                    : nil
                 if Task.isCancelled { return }
 
                 await MainActor.run {
-                    if let dateStr { self.captureDates[targetURL] = dateStr }
-                    if let ts { self.captureTimestamps[targetURL] = ts }
+                    if let exifInfo {
+                        self.applyLightTableEXIF(exifInfo, for: targetURL)
+                    }
                     if let cgImg {
                         let nsImg = NSImage(cgImage: cgImg, size: NSSize(width: cgImg.width, height: cgImg.height))
                         self.cacheLoupeImage(nsImg, for: targetURL)
@@ -1650,6 +1682,9 @@ final class EditorViewModel: ObservableObject {
         hasDirtyEdits = false
         currentActiveURL = url
         metadata = meta
+        if let iso = meta.iso, iso > 0 {
+            captureISOs[url] = iso
+        }
         previewGeneration &+= 1
         hasPendingPreviewRender = false
         fullResTexture = nil
@@ -2094,6 +2129,10 @@ final class EditorViewModel: ObservableObject {
         developedLoupeImage = nil
         loupeImageCache.removeAll()
         loupeImageLRU.removeAll()
+        captureDates.removeAll()
+        captureISOs.removeAll()
+        captureTimestamps.removeAll()
+        loadedLightTableEXIFURLs.removeAll()
         compareImages.removeAll()
         cullingUndoStack.removeAll()
         exitCompareMode()

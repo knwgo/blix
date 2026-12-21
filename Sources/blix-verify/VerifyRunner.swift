@@ -108,6 +108,22 @@ struct VerifyRunner {
                 && (synEXIF?[kCGImagePropertyExifISOSpeedRatings] as? [Int]) == [160],
             "LibRawDecoder.synthesizeImageIOProperties produces valid TIFF/EXIF dictionary"
         )
+        try check(
+            RAWLoader.extractEXIFISO(from: synEXIF) == 160
+                && RAWLoader.extractEXIFISO(from: [kCGImagePropertyExifRecommendedExposureIndex: 800]) == 800
+                && RAWLoader.extractEXIFISO(from: [kCGImagePropertyExifISOSpeedRatings: [0]]) == nil,
+            "RAWLoader.extractEXIFISO extracts standard and EXIF 2.3 ISO tags"
+        )
+        let nefFrame = FilmFrame(url: URL(fileURLWithPath: "/tmp/中文批次/_DSC0001.nef"), frameNumber: 1)
+        let rawFrame = FilmFrame(url: URL(fileURLWithPath: "/tmp/中文批次/IMG001.raw"), frameNumber: 2)
+        try check(
+            nefFrame.rawRebateStamp(iso: 400) == "NEF  ISO 400"
+                && nefFrame.rawRebateStamp(iso: nil) == "NEF  RAW"
+                && nefFrame.rawRebateStamp(iso: 0) == "NEF  RAW"
+                && rawFrame.rawRebateStamp(iso: 1600) == "RAW  ISO 1600"
+                && rawFrame.rawRebateStamp(iso: nil) == "RAW",
+            "FilmFrame.rawRebateStamp formats uppercase RAW format + EXIF ISO cleanly"
+        )
         if LibRawDecoder.shared.isAvailable {
             let ver = LibRawDecoder.shared.versionString ?? ""
             try check(ver.hasPrefix("0.22"), "LibRaw dynamic bridge loaded expected 0.22.x release (got '\(ver)')")

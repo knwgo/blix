@@ -124,6 +124,17 @@ public struct FilmFrame: Identifiable, Sendable {
     public var frameCode: String {
         String(format: "%02dA", frameNumber)
     }
+
+    /// Uppercase 35mm rebate secondary stamp for undeveloped/original RAW frames,
+    /// e.g. "NEF  ISO 400" (or "NEF  RAW" when EXIF ISO is unavailable).
+    public func rawRebateStamp(iso: Int?) -> String {
+        let rawExt = url.pathExtension.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let formatCode = rawExt.isEmpty ? "RAW" : rawExt
+        if let iso, iso > 0 {
+            return "\(formatCode)  ISO \(iso)"
+        }
+        return formatCode == "RAW" ? "RAW" : "\(formatCode)  RAW"
+    }
 }
 
 public struct FilmRoll: Codable, Identifiable, Equatable, Sendable {
