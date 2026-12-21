@@ -55,7 +55,8 @@ Built for camera RAW files (`NEF`, `ARW`, `CR2/CR3`, `RAF`, `DNG`, `ORF`, `RW2`,
 Discrete crystal-cluster grain across ISO-graded profiles, with four independently toggleable physical simulations in Settings — multi-layer RGB color dye clouds, natural tone-density grain distribution, optical micro-softening (MTF), and shadow-lift grain boost.
 
 <p align="center">
-  <img src="docs/screenshots/grain-settings.png" width="474" alt="Physical film grain simulation settings" />
+  <img src="docs/screenshots/grain-showcase.jpg" width="820" alt="3× optical detail comparison of physical silver halide grain across tonal zones" /><br />
+  <sub>Nikon Z7 II RAW (_GOO4443.NEF) · Kodak Gold 200 · Classic 400 Silver Halide Grain · 3× OFF vs. GRAIN across Highlights, Midtones, Shadows &amp; Deep Shadows</sub>
 </p>
 
 ---
