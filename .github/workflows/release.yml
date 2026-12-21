@@ -1,0 +1,88 @@
+name: Release macOS App
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release version tag (e.g. v0.0.1)'
+        required: true
+        default: 'v0.0.1'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Show Swift version
+        run: swift --version
+
+      - name: Build LibRaw fallback library
+        run: ./scripts/build-libraw.sh
+
+      - name: Run verification suite
+        run: swift run blix-verify
+
+      - name: Build and package Blix.app
+        env:
+          TAG_NAME: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          VERSION="${TAG_NAME#v}"
+          APP_VERSION="$VERSION" ./scripts/build-app.sh
+          ARCHIVE="blix-${TAG_NAME}-macos-arm64.zip"
+          ditto -c -k --sequesterRsrc --keepParent Blix.app "$ARCHIVE"
+          shasum -a 256 "$ARCHIVE" > "${ARCHIVE}.sha256"
+          echo "ARCHIVE=$ARCHIVE" >> "$GITHUB_ENV"
+          echo "TAG_NAME=$TAG_NAME" >> "$GITHUB_ENV"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG_NAME }}
+          name: Blix ${{ env.TAG_NAME }}
+          generate_release_notes: true
+          files: |
+            ${{ env.ARCHIVE }}
+            ${{ env.ARCHIVE }}.sha256
+
+      - name: Mirror Release to CNB
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+        run: |
+          if [ -z "$CNB_TOKEN" ]; then
+            echo "CNB_TOKEN not configured; skipping CNB release publish."
+            exit 0
+          fi
+          git fetch --force origin +refs/heads/main:refs/remotes/origin/main --tags
+          push_cnb() {
+            for attempt in 1 2 3; do
+              if git push "https://cnb:${CNB_TOKEN}@cnb.cool/kaynw/blix.git" "$@" --force; then
+                return 0
+              fi
+              echo "CNB push failed (attempt ${attempt}/3), retrying in 3s..."
+              sleep 3
+            done
+            return 1
+          }
+          push_cnb refs/remotes/origin/main:refs/heads/main
+          push_cnb "refs/tags/${TAG_NAME}"
+
+          gh release view "$TAG_NAME" --json body -q .body > release_notes.md || true
+          python3 scripts/publish-cnb-release.py \
+            --repo kaynw/blix \
+            --tag "$TAG_NAME" \
+            --name "Blix ${TAG_NAME}" \
+            --body-file release_notes.md \
+            --target-commitish "$(git rev-parse HEAD)" \
+            --asset "${ARCHIVE}" \
+            --asset "${ARCHIVE}.sha256"
