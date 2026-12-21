@@ -216,13 +216,19 @@ final class EditorViewModel: ObservableObject {
     @Published var developedThumbnails: [URL: NSImage] = [:]
     @Published var loupeImage: NSImage?
     @Published var loupeImageURL: URL?
+    @Published var fullResLoupeImage: NSImage?
+    @Published var fullResLoupeImageURL: URL?
     @Published var developedLoupeImage: NSImage?
     @Published var developedLoupeImageURL: URL?
+    @Published var developedFullResLoupeImage: NSImage?
+    @Published var developedFullResLoupeURL: URL?
     @Published var isRenderingLoupeDeveloped: Bool = false
+    @Published var isUpgradingLightTableHQ: Bool = false
     @Published var isLightTableShowDeveloped: Bool = true {
         didSet {
             if isLoupeMode, let url = selectedItemURL {
                 loadDevelopedLoupeIfNeeded(for: url)
+                scheduleLightTableFullResUpgrade(for: url, immediate: isOpticalLoupeActive)
             }
         }
     }
@@ -241,6 +247,7 @@ final class EditorViewModel: ObservableObject {
                     } else {
                         loupeImage = nil
                         loupeImageURL = nil
+                        clearLightTableFullRes()
                         developedLoupeImage = nil
                         developedLoupeImageURL = nil
                     }
@@ -288,11 +295,14 @@ final class EditorViewModel: ObservableObject {
     private var developedThumbnailTask: Task<Void, Never>?
     private var rollDevelopedThumbnailsTask: Task<Void, Never>?
     private var loupePreviewTask: Task<Void, Never>?
+    private var loupeFullResTask: Task<Void, Never>?
     private var loupePrefetchTask: Task<Void, Never>?
     private var compareLoadTask: Task<Void, Never>?
+    private var compareFullResTask: Task<Void, Never>?
     private var autoAdvanceTask: Task<Void, Never>?
     private var loupeImageCache: [URL: NSImage] = [:]
     private var loupeImageLRU: [URL] = []
+    private var developedFullResLoupeEdits: EditParameters?
     private var captureTimestamps: [URL: Date] = [:]
     private var loadedLightTableEXIFURLs: Set<URL> = []
     private var cullingUndoStack: [(url: URL, previousFlag: PickFlag)] = []
@@ -545,6 +555,8 @@ final class EditorViewModel: ObservableObject {
         rollStore.setActiveRoll(id)
         workspaceMode = .contactSheet
         loupeImage = nil
+        loupeImageURL = nil
+        clearLightTableFullRes()
 
         guard roll.isAvailable else {
             libraryItems = []
@@ -612,6 +624,8 @@ final class EditorViewModel: ObservableObject {
             libraryItems = []
             selectedItemURL = nil
             loupeImage = nil
+            loupeImageURL = nil
+            clearLightTableFullRes()
             currentActiveURL = nil
             metadata = nil
             previewGeneration &+= 1
@@ -685,6 +699,8 @@ final class EditorViewModel: ObservableObject {
             if let sel = selectedItemURL, trashedSet.contains(sel) {
                 selectedItemURL = libraryItems.first?.url
                 loupeImage = nil
+                loupeImageURL = nil
+                clearLightTableFullRes()
                 if isLoupeMode, let firstURL = selectedItemURL {
                     loadLoupePreview(for: firstURL)
                 }
@@ -905,8 +921,35 @@ final class EditorViewModel: ObservableObject {
         }
     }
 
+    func isLightTableHQReady(for item: FilmFrame) -> Bool {
+        if isLightTableShowDeveloped && item.hasEdits {
+            return developedFullResLoupeURL == item.url && developedFullResLoupeImage != nil
+        }
+        return fullResLoupeImageURL == item.url && fullResLoupeImage != nil
+    }
+
+    private func clearLightTableFullRes() {
+        loupeFullResTask?.cancel()
+        loupeFullResTask = nil
+        fullResLoupeImage = nil
+        fullResLoupeImageURL = nil
+        developedFullResLoupeImage = nil
+        developedFullResLoupeURL = nil
+        developedFullResLoupeEdits = nil
+        isUpgradingLightTableHQ = false
+    }
+
     func loadLoupePreview(for url: URL) {
         loupePreviewTask?.cancel()
+        if fullResLoupeImageURL != url {
+            fullResLoupeImage = nil
+            fullResLoupeImageURL = nil
+        }
+        if developedFullResLoupeURL != url {
+            developedFullResLoupeImage = nil
+            developedFullResLoupeURL = nil
+            developedFullResLoupeEdits = nil
+        }
 
         // Instant hit from 3200px LRU prefetch cache (zero spinner, zero flash during rapid culling)
         if let cached = loupeImageCache[url] {
@@ -924,6 +967,7 @@ final class EditorViewModel: ObservableObject {
             }
             prefetchLoupePreviews(around: url)
             loadDevelopedLoupeIfNeeded(for: url)
+            scheduleLightTableFullResUpgrade(for: url, immediate: isOpticalLoupeActive)
             return
         }
 
@@ -962,6 +1006,172 @@ final class EditorViewModel: ObservableObject {
             }
         }
         loadDevelopedLoupeIfNeeded(for: url)
+        scheduleLightTableFullResUpgrade(for: url, immediate: isOpticalLoupeActive)
+    }
+
+    /// Background full-resolution HQ upgrade for the active Light Table frame (both Original RAW
+    /// and Developed edits). Keeps rapid arrow-key culling instant via a brief settle debounce,
+    /// then upgrades the single active frame to full native sensor resolution (capped at GPU limit).
+    func scheduleLightTableFullResUpgrade(for url: URL, immediate: Bool = false) {
+        loupeFullResTask?.cancel()
+        loupeFullResTask = nil
+
+        guard workspaceMode == .contactSheet,
+              (isLoupeMode || isFocusCullingMode),
+              !isCompareMode else {
+            isUpgradingLightTableHQ = false
+            return
+        }
+
+        let edits = catalogStore.record(for: url).edits
+        let wantDeveloped = isLightTableShowDeveloped && edits != EditParameters()
+
+        if wantDeveloped {
+            if developedFullResLoupeURL == url,
+               developedFullResLoupeEdits == edits,
+               developedFullResLoupeImage != nil {
+                isUpgradingLightTableHQ = false
+                return
+            }
+            guard let engine = renderEngine else {
+                isUpgradingLightTableHQ = false
+                return
+            }
+            let lut = resolveLUT(for: edits.filmLUT)
+            let grainPhysics = settings.grainPhysics
+            let loader = rawLoader
+            let reusableFullTex: MTLTexture? = (currentActiveURL == url) ? fullResTexture : nil
+            let settleNs: UInt64 = immediate ? 30_000_000 : 220_000_000
+
+            loupeFullResTask = Task.detached(priority: .utility) {
+                if settleNs > 0 {
+                    try? await Task.sleep(nanoseconds: settleNs)
+                }
+                if Task.isCancelled { return }
+
+                let stillValid = await MainActor.run { () -> Bool in
+                    guard self.workspaceMode == .contactSheet,
+                          (self.isLoupeMode || self.isFocusCullingMode),
+                          !self.isCompareMode,
+                          self.selectedItemURL == url,
+                          self.isLightTableShowDeveloped else {
+                        return false
+                    }
+                    self.isUpgradingLightTableHQ = true
+                    return true
+                }
+                guard stillValid else { return }
+
+                do {
+                    let fullTex: MTLTexture
+                    if let reused = reusableFullTex {
+                        fullTex = reused
+                    } else {
+                        fullTex = try loader.decodeToLinearTexture(
+                            url: url,
+                            maxLongEdge: nil,
+                            device: engine.device,
+                            ciContext: engine.backgroundCIContext,
+                            commandQueue: engine.backgroundCommandQueue
+                        )
+                    }
+                    if Task.isCancelled { return }
+
+                    let renderedTex = try engine.render(
+                        source: fullTex,
+                        params: edits,
+                        lut: lut,
+                        targetMaxLongEdge: nil,
+                        storageMode: .private,
+                        grainPhysics: grainPhysics,
+                        grainSeed: RenderEngine.grainSeed(for: url)
+                    )
+                    if Task.isCancelled { return }
+
+                    guard let srgbSpace = CGColorSpace(name: CGColorSpace.sRGB),
+                          let extSRGB = CGColorSpace(name: CGColorSpace.extendedSRGB),
+                          var ciImage = CIImage(mtlTexture: renderedTex, options: [.colorSpace: extSRGB]) else {
+                        await MainActor.run {
+                            if self.selectedItemURL == url { self.isUpgradingLightTableHQ = false }
+                        }
+                        return
+                    }
+                    let w = CGFloat(renderedTex.width)
+                    let h = CGFloat(renderedTex.height)
+                    ciImage = ciImage.transformed(by: CGAffineTransform(scaleX: 1, y: -1).translatedBy(x: 0, y: -h))
+
+                    guard let cgImage = engine.backgroundCIContext.createCGImage(
+                        ciImage,
+                        from: CGRect(x: 0, y: 0, width: w, height: h),
+                        format: .RGBA8,
+                        colorSpace: srgbSpace
+                    ) else {
+                        await MainActor.run {
+                            if self.selectedItemURL == url { self.isUpgradingLightTableHQ = false }
+                        }
+                        return
+                    }
+                    if Task.isCancelled { return }
+
+                    let size = NSSize(width: cgImage.width, height: cgImage.height)
+                    await MainActor.run {
+                        guard self.selectedItemURL == url else { return }
+                        if self.isLightTableShowDeveloped && self.catalogStore.record(for: url).edits == edits {
+                            self.developedFullResLoupeImage = NSImage(cgImage: cgImage, size: size)
+                            self.developedFullResLoupeURL = url
+                            self.developedFullResLoupeEdits = edits
+                        }
+                        self.isUpgradingLightTableHQ = false
+                    }
+                } catch {
+                    await MainActor.run {
+                        if self.selectedItemURL == url {
+                            self.isUpgradingLightTableHQ = false
+                        }
+                    }
+                }
+            }
+        } else {
+            if fullResLoupeImageURL == url && fullResLoupeImage != nil {
+                isUpgradingLightTableHQ = false
+                return
+            }
+            let loader = rawLoader
+            let settleNs: UInt64 = immediate ? 0 : 110_000_000
+            loupeFullResTask = Task.detached(priority: .utility) {
+                if settleNs > 0 {
+                    try? await Task.sleep(nanoseconds: settleNs)
+                }
+                if Task.isCancelled { return }
+
+                let stillValid = await MainActor.run { () -> Bool in
+                    guard self.workspaceMode == .contactSheet,
+                          (self.isLoupeMode || self.isFocusCullingMode),
+                          !self.isCompareMode,
+                          self.selectedItemURL == url else {
+                        return false
+                    }
+                    self.isUpgradingLightTableHQ = true
+                    return true
+                }
+                guard stillValid else { return }
+
+                let cgImg = loader.loadFullResPreview(from: url, maxPixelSize: RenderEngine.maxTextureDimension)
+                if Task.isCancelled { return }
+
+                await MainActor.run {
+                    guard self.selectedItemURL == url else { return }
+                    if let cgImg {
+                        self.fullResLoupeImage = NSImage(
+                            cgImage: cgImg,
+                            size: NSSize(width: cgImg.width, height: cgImg.height)
+                        )
+                        self.fullResLoupeImageURL = url
+                    }
+                    self.isUpgradingLightTableHQ = false
+                }
+            }
+        }
     }
 
     private func prefetchLoupePreviews(around url: URL) {
@@ -1118,6 +1328,9 @@ final class EditorViewModel: ObservableObject {
               let idx = list.firstIndex(where: { $0.url == current }) else {
             return
         }
+        loupeFullResTask?.cancel()
+        loupeFullResTask = nil
+        isUpgradingLightTableHQ = false
 
         // Detect burst group via EXIF timestamps (<= 8s interval between adjacent frames, up to 4 frames)
         let loader = rawLoader
@@ -1188,6 +1401,9 @@ final class EditorViewModel: ObservableObject {
     func exitCompareMode() {
         compareLoadTask?.cancel()
         compareLoadTask = nil
+        compareFullResTask?.cancel()
+        compareFullResTask = nil
+        compareImages.removeAll()
         guard !compareURLs.isEmpty else { return }
         if compareFocusIndex < compareURLs.count {
             let active = compareURLs[compareFocusIndex]
@@ -1197,6 +1413,9 @@ final class EditorViewModel: ObservableObject {
         }
         compareURLs = []
         compareFocusIndex = 0
+        if isLoupeMode, let url = selectedItemURL {
+            scheduleLightTableFullResUpgrade(for: url, immediate: isOpticalLoupeActive)
+        }
     }
 
     func eliminateFromCompare(at index: Int) {
@@ -1242,30 +1461,54 @@ final class EditorViewModel: ObservableObject {
     }
 
     private func loadCompareImages(for urls: [URL]) {
-        var missing: [URL] = []
+        var missingFast: [URL] = []
         for u in urls {
             if let cached = loupeImageCache[u] {
-                compareImages[u] = cached
+                if compareImages[u] == nil {
+                    compareImages[u] = cached
+                }
             } else if let thumb = thumbnails[u], compareImages[u] == nil {
                 compareImages[u] = thumb
-                missing.append(u)
+                missingFast.append(u)
             } else if compareImages[u] == nil {
-                missing.append(u)
+                missingFast.append(u)
             }
         }
-        guard !missing.isEmpty else { return }
 
         let loader = rawLoader
-        compareLoadTask?.cancel()
-        compareLoadTask = Task.detached(priority: .userInitiated) {
-            for targetURL in missing {
+        if !missingFast.isEmpty {
+            compareLoadTask?.cancel()
+            compareLoadTask = Task.detached(priority: .userInitiated) {
+                for targetURL in missingFast {
+                    if Task.isCancelled { return }
+                    if let cgImg = loader.loadThumbnail(from: targetURL, maxPixelSize: 3200) {
+                        let size = NSSize(width: cgImg.width, height: cgImg.height)
+                        await MainActor.run {
+                            let nsImg = NSImage(cgImage: cgImg, size: size)
+                            self.cacheLoupeImage(nsImg, for: targetURL)
+                            if self.compareURLs.contains(targetURL), self.compareImages[targetURL] == nil || self.compareImages[targetURL] === self.thumbnails[targetURL] {
+                                self.compareImages[targetURL] = nsImg
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Upgrade all 2-4 active compare frames to full native resolution for razor-sharp 4x/8x synced loupe focus culling
+        let targets = compareURLs
+        guard !targets.isEmpty else { return }
+        compareFullResTask?.cancel()
+        compareFullResTask = Task.detached(priority: .utility) {
+            for targetURL in targets {
                 if Task.isCancelled { return }
-                if let cgImg = loader.loadThumbnail(from: targetURL, maxPixelSize: 3200) {
+                if let cgImg = loader.loadFullResPreview(from: targetURL, maxPixelSize: RenderEngine.maxTextureDimension) {
+                    if Task.isCancelled { return }
                     let size = NSSize(width: cgImg.width, height: cgImg.height)
                     await MainActor.run {
-                        let nsImg = NSImage(cgImage: cgImg, size: size)
-                        self.cacheLoupeImage(nsImg, for: targetURL)
-                        self.compareImages[targetURL] = nsImg
+                        if self.compareURLs.contains(targetURL) {
+                            self.compareImages[targetURL] = NSImage(cgImage: cgImg, size: size)
+                        }
                     }
                 }
             }
@@ -1363,7 +1606,7 @@ final class EditorViewModel: ObservableObject {
                 let nsImgSize = NSSize(width: cgImage.width, height: cgImage.height)
                 await MainActor.run {
                     let nsImg = NSImage(cgImage: cgImage, size: nsImgSize)
-                    if self.developedLoupeCache.count >= 24, let firstKey = self.developedLoupeCache.keys.first {
+                    if self.developedLoupeCache.count >= 10, let firstKey = self.developedLoupeCache.keys.first {
                         self.developedLoupeCache.removeValue(forKey: firstKey)
                     }
                     self.developedLoupeCache[url] = (edits, nsImg)
@@ -1561,6 +1804,7 @@ final class EditorViewModel: ObservableObject {
         guard !isRejected(url) else { return }
         loupePreviewTask?.cancel()
         developedLoupeTask?.cancel()
+        clearLightTableFullRes()
         if let oldURL = selectedItemURL, oldURL != url {
             let list = darkroomItems
             if let oldIdx = list.firstIndex(where: { $0.url == oldURL }),
@@ -1894,6 +2138,11 @@ final class EditorViewModel: ObservableObject {
         catalogStore.update(url: url, edits: params)
         hasDirtyEdits = false
         developedLoupeCache.removeValue(forKey: url)
+        if developedFullResLoupeURL == url {
+            developedFullResLoupeImage = nil
+            developedFullResLoupeURL = nil
+            developedFullResLoupeEdits = nil
+        }
         let edited = params != EditParameters()
         if let idx = libraryItems.firstIndex(where: { $0.url == url }) {
             if libraryItems[idx].hasEdits != edited || libraryItems[idx].isPrinted {
@@ -2106,6 +2355,12 @@ final class EditorViewModel: ObservableObject {
     func toggleOpticalLoupe() {
         guard !isCropping else { return }
         isOpticalLoupeActive.toggle()
+        if isOpticalLoupeActive,
+           workspaceMode == .contactSheet,
+           (isLoupeMode || isFocusCullingMode),
+           let url = selectedItemURL {
+            scheduleLightTableFullResUpgrade(for: url, immediate: true)
+        }
         BlixFeedback.shared.play(.loupeClick)
     }
 
@@ -2127,6 +2382,8 @@ final class EditorViewModel: ObservableObject {
         developedThumbnailTask?.cancel()
         rollDevelopedThumbnailsTask?.cancel()
         developedLoupeImage = nil
+        developedLoupeImageURL = nil
+        clearLightTableFullRes()
         loupeImageCache.removeAll()
         loupeImageLRU.removeAll()
         captureDates.removeAll()

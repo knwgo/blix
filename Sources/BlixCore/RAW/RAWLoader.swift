@@ -460,8 +460,9 @@ public final class RAWLoader: Sendable {
         return texture
     }
 
-    /// Extracts a fast embedded JPEG thumbnail (falling back to LibRaw embedded JPEG / draft decode)
-    /// for Light Table grid & loupe previews.
+    /// Extracts a fast embedded JPEG thumbnail (falling back to full RAW thumbnail / LibRaw / draft decode)
+    /// for Light Table grid, filmstrip & instant loupe previews. Automatically rejects tiny postage-stamp
+    /// EXIF thumbnails (e.g. 160x120 in stitched panorama DNGs) and re-renders from the RAW image.
     public func loadThumbnail(from url: URL, maxPixelSize: Int = 480) -> CGImage? {
         guard FileManager.default.fileExists(atPath: url.path),
               Self.isSupportedRAW(url: url) else {
@@ -469,21 +470,35 @@ public final class RAWLoader: Sendable {
         }
 
         let safeMaxPixel = max(64, min(maxPixelSize, RenderEngine.maxTextureDimension))
+        let minAcceptable = safeMaxPixel >= 1200 ? 1200 : max(64, Int(Double(safeMaxPixel) * 0.65))
         let srcOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
         if let source = CGImageSourceCreateWithURL(url as CFURL, srcOptions as CFDictionary) {
-            let options: [CFString: Any] = [
+            let fastOptions: [CFString: Any] = [
                 kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
                 kCGImageSourceCreateThumbnailFromImageAlways: false,
                 kCGImageSourceThumbnailMaxPixelSize: safeMaxPixel,
                 kCGImageSourceCreateThumbnailWithTransform: true
             ]
-            if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+            let fastImg = CGImageSourceCreateThumbnailAtIndex(source, 0, fastOptions as CFDictionary)
+            if let cgImage = fastImg, max(cgImage.width, cgImage.height) >= minAcceptable {
                 return cgImage
+            }
+
+            let alwaysOptions: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceThumbnailMaxPixelSize: safeMaxPixel,
+                kCGImageSourceCreateThumbnailWithTransform: true
+            ]
+            if let rendered = CGImageSourceCreateThumbnailAtIndex(source, 0, alwaysOptions as CFDictionary) {
+                return rendered
+            }
+            if let fastImg {
+                return fastImg
             }
         }
 
         // Fast fallback for RAWs unsupported by macOS ImageIO: LibRaw embedded JPEG extraction (or half-size decode)
-        if LibRawDecoder.shared.canUseAsFallback, let lrThumb = LibRawDecoder.shared.extractThumbnail(from: url, maxPixelSize: maxPixelSize) {
+        if LibRawDecoder.shared.canUseAsFallback, let lrThumb = LibRawDecoder.shared.extractThumbnail(from: url, maxPixelSize: safeMaxPixel) {
             return lrThumb
         }
 
@@ -491,9 +506,83 @@ public final class RAWLoader: Sendable {
         guard let rawFilter = CIRAWFilter(imageURL: url) else { return nil }
         let nativeLong = max(rawFilter.nativeSize.width, rawFilter.nativeSize.height)
         if nativeLong > 0 {
-            rawFilter.scaleFactor = Float(min(1.0, Double(maxPixelSize) / Double(nativeLong)))
+            rawFilter.scaleFactor = Float(min(1.0, Double(safeMaxPixel) / Double(nativeLong)))
         }
         rawFilter.isDraftModeEnabled = true
+        guard let ciImg = rawFilter.outputImage else { return nil }
+        let ctx = CIContext(options: [.useSoftwareRenderer: false])
+        return ctx.createCGImage(ciImg, from: ciImg.extent)
+    }
+
+    /// Loads the highest native-resolution display preview (up to `maxPixelSize`, default `16384px`)
+    /// for Light Table HQ display and Compare Mode optical loupe inspection.
+    /// Uses full-resolution embedded previews when they cover >= 90% of native sensor resolution
+    /// (e.g. Nikon Z7 II 8256x5504 in ~120ms), and transparently falls back to full RAW decoding
+    /// when a camera embeds only a reduced preview (e.g. Sony 1616px ARW or 160px panorama DNG).
+    public func loadFullResPreview(
+        from url: URL,
+        maxPixelSize: Int = RenderEngine.maxTextureDimension
+    ) -> CGImage? {
+        guard FileManager.default.fileExists(atPath: url.path),
+              Self.isSupportedRAW(url: url) else {
+            return nil
+        }
+
+        let safeMax = max(256, min(maxPixelSize, RenderEngine.maxTextureDimension))
+        let srcOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        if let source = CGImageSourceCreateWithURL(url as CFURL, srcOptions as CFDictionary) {
+            var expectedLong = 0
+            if let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] {
+                let tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any]
+                let orientation = (props[kCGImagePropertyOrientation] as? Int)
+                    ?? (tiff?[kCGImagePropertyTIFFOrientation] as? Int)
+                let rawW = props[kCGImagePropertyPixelWidth] as? Int ?? 0
+                let rawH = props[kCGImagePropertyPixelHeight] as? Int ?? 0
+                if rawW > 0 && rawH > 0 {
+                    let oriented = Self.orientedDimensions(rawWidth: rawW, rawHeight: rawH, orientation: orientation)
+                    expectedLong = min(safeMax, max(oriented.width, oriented.height))
+                }
+            }
+
+            let fastOptions: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
+                kCGImageSourceCreateThumbnailFromImageAlways: false,
+                kCGImageSourceThumbnailMaxPixelSize: safeMax,
+                kCGImageSourceCreateThumbnailWithTransform: true
+            ]
+            let fastImg = CGImageSourceCreateThumbnailAtIndex(source, 0, fastOptions as CFDictionary)
+            if let cg = fastImg {
+                let gotLong = max(cg.width, cg.height)
+                let threshold = expectedLong > 0 ? Int(Double(expectedLong) * 0.90) : 4000
+                if gotLong >= threshold {
+                    return cg
+                }
+            }
+
+            let fullOptions: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceThumbnailMaxPixelSize: safeMax,
+                kCGImageSourceCreateThumbnailWithTransform: true
+            ]
+            if let fullCG = CGImageSourceCreateThumbnailAtIndex(source, 0, fullOptions as CFDictionary) {
+                return fullCG
+            }
+            if let fastImg {
+                return fastImg
+            }
+        }
+
+        if LibRawDecoder.shared.canUseAsFallback,
+           let lrImg = LibRawDecoder.shared.extractThumbnail(from: url, maxPixelSize: safeMax) {
+            return lrImg
+        }
+
+        guard let rawFilter = CIRAWFilter(imageURL: url) else { return nil }
+        let nativeLong = max(rawFilter.nativeSize.width, rawFilter.nativeSize.height)
+        if nativeLong > 0 {
+            rawFilter.scaleFactor = Float(min(1.0, Double(safeMax) / Double(nativeLong)))
+        }
+        rawFilter.isDraftModeEnabled = false
         guard let ciImg = rawFilter.outputImage else { return nil }
         let ctx = CIContext(options: [.useSoftwareRenderer: false])
         return ctx.createCGImage(ciImg, from: ciImg.extent)

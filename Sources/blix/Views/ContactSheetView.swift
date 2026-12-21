@@ -427,6 +427,20 @@ struct ContactSheetView: View {
                 viewModel.toggleOpticalLoupe()
             }
 
+            if !viewModel.isCompareMode, let item = viewModel.selectedLibraryItem {
+                if viewModel.isUpgradingLightTableHQ {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else if viewModel.isLightTableHQReady(for: item) {
+                    Text("HQ")
+                        .font(.system(size: 8, weight: .bold, design: .monospaced))
+                        .foregroundStyle(BlixTheme.pickEmerald)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(BlixTheme.pickEmerald.opacity(0.15), in: Capsule())
+                }
+            }
+
             BlixPillButton(
                 settings.t(.exitQuickCullBtn),
                 icon: "xmark",
@@ -1050,12 +1064,21 @@ struct ContactSheetView: View {
                 }
 
                 if let item = viewModel.selectedLibraryItem {
+                    let fullDevImg = (viewModel.isLightTableShowDeveloped && viewModel.developedFullResLoupeURL == item.url)
+                        ? viewModel.developedFullResLoupeImage
+                        : nil
                     let devImg = (viewModel.isLightTableShowDeveloped && viewModel.developedLoupeImageURL == item.url)
                         ? viewModel.developedLoupeImage
                         : nil
+                    let fullHiImg = (viewModel.fullResLoupeImageURL == item.url) ? viewModel.fullResLoupeImage : nil
                     let hiImg = (viewModel.loupeImageURL == item.url) ? viewModel.loupeImage : nil
                     let devFallback = viewModel.isLightTableShowDeveloped ? viewModel.developedThumbnails[item.url] : nil
-                    let displayImg = devImg ?? hiImg ?? devFallback ?? viewModel.thumbnails[item.url]
+                    let displayImg: NSImage? = {
+                        if viewModel.isLightTableShowDeveloped && item.hasEdits {
+                            return fullDevImg ?? devImg ?? devFallback ?? fullHiImg ?? hiImg ?? viewModel.thumbnails[item.url]
+                        }
+                        return fullHiImg ?? hiImg ?? viewModel.thumbnails[item.url]
+                    }()
                     if viewModel.isLightTableLit {
                         let appliedStock = viewModel.isLightTableShowDeveloped ? viewModel.appliedFilmStock(for: item.url) : nil
                         SingleSlideLightTableView(
@@ -1182,8 +1205,21 @@ struct ContactSheetView: View {
                                 Button(mag.label) {
                                     viewModel.loupeMagnification = mag
                                     viewModel.isOpticalLoupeActive = true
+                                    viewModel.scheduleLightTableFullResUpgrade(for: item.url, immediate: true)
                                 }
                             }
+                        }
+
+                        if viewModel.isUpgradingLightTableHQ {
+                            ProgressView()
+                                .controlSize(.mini)
+                        } else if viewModel.isLightTableHQReady(for: item) {
+                            Text("HQ")
+                                .font(.system(size: 8, weight: .bold, design: .monospaced))
+                                .foregroundStyle(BlixTheme.pickEmerald)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background(BlixTheme.pickEmerald.opacity(0.15), in: Capsule())
                         }
                     }
 
@@ -1339,6 +1375,7 @@ private struct LightTableLoupeView: View {
             ZStack {
                 Image(nsImage: image)
                     .resizable()
+                    .interpolation(.high)
                     .aspectRatio(contentMode: .fit)
                     .frame(width: fittedSize.width, height: fittedSize.height)
                     .padding(mountPad)
@@ -1355,22 +1392,21 @@ private struct LightTableLoupeView: View {
                     let mag = magnification.factor
                     let relX = max(0, min(fittedSize.width, pt.x - imageOrigin.x))
                     let relY = max(0, min(fittedSize.height, pt.y - imageOrigin.y))
-                    let zoomedW = fittedSize.width * mag
-                    let zoomedH = fittedSize.height * mag
                     let lensSize = loupeDiameter - 12
 
                     ZStack {
-                        // Zoomed optical glass interior
+                        // Zoomed optical glass interior: zero-copy CGImage sub-rect crop for razor-sharp
+                        // 1:1 sensor detail at 2x/4x/8x without allocating massive full-image backing layers.
                         ZStack {
                             (isLightTableLit ? Color(red: 0.078, green: 0.078, blue: 0.090) : BlixTheme.obsidianBg)
-                            Image(nsImage: image)
-                                .resizable()
-                                .frame(width: zoomedW, height: zoomedH)
-                                .offset(
-                                    x: zoomedW * 0.5 - relX * mag,
-                                    y: zoomedH * 0.5 - relY * mag
-                                )
-                                .opacity(isRejected ? 0.45 : 1.0)
+                            loupeLensContent(
+                                fittedSize: fittedSize,
+                                relX: relX,
+                                relY: relY,
+                                mag: mag,
+                                lensSize: lensSize
+                            )
+                            .opacity(isRejected ? 0.45 : 1.0)
                         }
                         .frame(width: lensSize, height: lensSize)
                         .clipShape(Circle())
@@ -1439,6 +1475,62 @@ private struct LightTableLoupeView: View {
                     syncedNormalizedPoint?.wrappedValue = nil
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func loupeLensContent(
+        fittedSize: CGSize,
+        relX: CGFloat,
+        relY: CGFloat,
+        mag: CGFloat,
+        lensSize: CGFloat
+    ) -> some View {
+        let zoomedW = fittedSize.width * mag
+        let zoomedH = fittedSize.height * mag
+        if fittedSize.width > 1,
+           fittedSize.height > 1,
+           let cgImg = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
+           cgImg.width > 0,
+           cgImg.height > 0 {
+            let pxW = CGFloat(cgImg.width)
+            let pxH = CGFloat(cgImg.height)
+            let centerPxX = (relX / fittedSize.width) * pxW
+            let centerPxY = (relY / fittedSize.height) * pxH
+            let spanPxW = (lensSize / zoomedW) * pxW
+            let spanPxH = (lensSize / zoomedH) * pxH
+
+            let ix0 = max(0, Int(floor(centerPxX - spanPxW * 0.5)))
+            let iy0 = max(0, Int(floor(centerPxY - spanPxH * 0.5)))
+            let ix1 = min(cgImg.width, Int(ceil(centerPxX + spanPxW * 0.5)))
+            let iy1 = min(cgImg.height, Int(ceil(centerPxY + spanPxH * 0.5)))
+
+            if ix1 > ix0, iy1 > iy0,
+               let cropped = cgImg.cropping(to: CGRect(x: ix0, y: iy0, width: ix1 - ix0, height: iy1 - iy0)) {
+                let ptPerPxX = zoomedW / pxW
+                let ptPerPxY = zoomedH / pxH
+                let drawW = CGFloat(ix1 - ix0) * ptPerPxX
+                let drawH = CGFloat(iy1 - iy0) * ptPerPxY
+                let cropCenterX = (CGFloat(ix0) + CGFloat(ix1)) * 0.5
+                let cropCenterY = (CGFloat(iy0) + CGFloat(iy1)) * 0.5
+                let offsetX = (cropCenterX - centerPxX) * ptPerPxX
+                let offsetY = (cropCenterY - centerPxY) * ptPerPxY
+
+                Image(decorative: cropped, scale: 1.0)
+                    .resizable()
+                    .interpolation(.high)
+                    .frame(width: drawW, height: drawH)
+                    .offset(x: offsetX, y: offsetY)
+            }
+        } else {
+            Image(nsImage: image)
+                .resizable()
+                .interpolation(.high)
+                .frame(width: zoomedW, height: zoomedH)
+                .offset(
+                    x: zoomedW * 0.5 - relX * mag,
+                    y: zoomedH * 0.5 - relY * mag
+                )
         }
     }
 
