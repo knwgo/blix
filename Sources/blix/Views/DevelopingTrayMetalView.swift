@@ -1,6 +1,7 @@
 import SwiftUI
 import MetalKit
 import AppKit
+import CoreImage
 import QuartzCore
 import BlixCore
 
@@ -114,7 +115,20 @@ struct DevelopingTrayMetalView: NSViewRepresentable {
         func updateImage(_ nsImage: NSImage) {
             guard uploadedImage !== nsImage, let device = device else { return }
             var rect = CGRect(origin: .zero, size: nsImage.size)
-            guard let cgImage = nsImage.cgImage(forProposedRect: &rect, context: nil, hints: nil) else { return }
+            guard var cgImage = nsImage.cgImage(forProposedRect: &rect, context: nil, hints: nil) else { return }
+
+            // Downscale very large exports (e.g. 45MP–100MP or 16384px panoramas) before uploading
+            // to the ~760px tray view to prevent excessive VRAM use and Metal texture limit errors.
+            let maxTrayEdge = min(2400, RenderEngine.maxTextureDimension(for: device))
+            let longEdge = max(cgImage.width, cgImage.height)
+            if longEdge > maxTrayEdge {
+                let scale = CGFloat(maxTrayEdge) / CGFloat(longEdge)
+                let ci = CIImage(cgImage: cgImage).transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+                let ctx = CIContext(options: [.useSoftwareRenderer: false])
+                if let scaled = ctx.createCGImage(ci, from: ci.extent) {
+                    cgImage = scaled
+                }
+            }
 
             let loader = MTKTextureLoader(device: device)
             let options: [MTKTextureLoader.Option: Any] = [

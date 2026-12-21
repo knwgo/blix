@@ -661,15 +661,17 @@ public final class LibRawDecoder: @unchecked Sendable {
         let srcH = Int(decoded.height)
         let colors = Int(decoded.colors)
 
+        let maxTexDim = RenderEngine.maxTextureDimension(for: device)
+        let capEdge = maxLongEdge.map { max(1, min($0, maxTexDim)) } ?? maxTexDim
         let outW: Int
         let outH: Int
-        if let maxEdge = maxLongEdge, max(srcW, srcH) > maxEdge {
-            let scale = Double(maxEdge) / Double(max(srcW, srcH))
-            outW = max(1, Int((Double(srcW) * scale).rounded()))
-            outH = max(1, Int((Double(srcH) * scale).rounded()))
+        if max(srcW, srcH) > capEdge {
+            let scale = Double(capEdge) / Double(max(srcW, srcH))
+            outW = min(maxTexDim, max(1, Int((Double(srcW) * scale).rounded(.down))))
+            outH = min(maxTexDim, max(1, Int((Double(srcH) * scale).rounded(.down))))
         } else {
-            outW = srcW
-            outH = srcH
+            outW = max(1, srcW)
+            outH = max(1, srcH)
         }
 
         let totalEV = decoded.baselineExposureEV + Self.exposureCalibrationEV
@@ -725,7 +727,12 @@ public final class LibRawDecoder: @unchecked Sendable {
         let (pipeline, fallbackQueue) = try getMetalResources(for: device)
         let queue = preferredQueue ?? fallbackQueue
 
-        guard let srcBuffer = device.makeBuffer(bytes: srcBytes, length: byteCount, options: .storageModeShared) else {
+        let maxTexDim = RenderEngine.maxTextureDimension(for: device)
+        guard byteCount > 0,
+              byteCount <= device.maxBufferLength,
+              outWidth >= 1, outHeight >= 1,
+              outWidth <= maxTexDim, outHeight <= maxTexDim,
+              let srcBuffer = device.makeBuffer(bytes: srcBytes, length: byteCount, options: .storageModeShared) else {
             throw RAWLoaderError.textureCreationFailed
         }
 

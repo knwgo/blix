@@ -365,10 +365,13 @@ public final class RAWLoader: Sendable {
             throw RAWLoaderError.rawDecodeFailed(url)
         }
 
+        let maxTexDim = RenderEngine.maxTextureDimension(for: device)
+        let effectiveMaxEdge = maxLongEdge.map { max(1, min($0, maxTexDim)) } ?? maxTexDim
+
         let nativeSize = rawFilter.nativeSize
         let nativeLong = max(nativeSize.width, nativeSize.height)
-        if let maxEdge = maxLongEdge, nativeLong > 0 {
-            let scale = min(1.0, Double(maxEdge) / Double(nativeLong))
+        if nativeLong > 0 {
+            let scale = min(1.0, Double(effectiveMaxEdge) / Double(nativeLong))
             rawFilter.scaleFactor = Float(scale)
         } else {
             rawFilter.scaleFactor = 1.0
@@ -390,13 +393,30 @@ public final class RAWLoader: Sendable {
             throw RAWLoaderError.rawDecodeFailed(url)
         }
 
-        let extent = outputImage.extent
-        let outWidth = max(1, Int(extent.width.rounded()))
-        let outHeight = max(1, Int(extent.height.rounded()))
+        var extent = outputImage.extent
+        guard extent.width > 0, extent.height > 0 else {
+            throw RAWLoaderError.rawDecodeFailed(url)
+        }
 
-        // Normalize origin to (0, 0) and flip Y so Metal texture row 0 is top of image
+        // Normalize origin to (0, 0)
         outputImage = outputImage
             .transformed(by: CGAffineTransform(translationX: -extent.origin.x, y: -extent.origin.y))
+
+        // Defense-in-depth: guarantee texture dimensions never exceed the Metal 2D GPU ceiling
+        // (e.g. panoramas >16384px, Float scaleFactor rounding, or linear DNGs that ignore scaleFactor).
+        var outWidth = max(1, Int(extent.width.rounded()))
+        var outHeight = max(1, Int(extent.height.rounded()))
+        if outWidth > maxTexDim || outHeight > maxTexDim {
+            let clampScale = Double(maxTexDim) / max(Double(extent.width), Double(extent.height))
+            outputImage = outputImage.transformed(by: CGAffineTransform(scaleX: clampScale, y: clampScale))
+            extent = outputImage.extent
+            outputImage = outputImage.transformed(by: CGAffineTransform(translationX: -extent.origin.x, y: -extent.origin.y))
+            outWidth = min(maxTexDim, max(1, Int(floor(extent.width))))
+            outHeight = min(maxTexDim, max(1, Int(floor(extent.height))))
+        }
+
+        // Flip Y so Metal texture row 0 is top of image
+        outputImage = outputImage
             .transformed(by: CGAffineTransform(scaleX: 1, y: -1).translatedBy(x: 0, y: -extent.height))
 
         let desc = MTLTextureDescriptor.texture2DDescriptor(
@@ -448,12 +468,13 @@ public final class RAWLoader: Sendable {
             return nil
         }
 
+        let safeMaxPixel = max(64, min(maxPixelSize, RenderEngine.maxTextureDimension))
         let srcOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
         if let source = CGImageSourceCreateWithURL(url as CFURL, srcOptions as CFDictionary) {
             let options: [CFString: Any] = [
                 kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
                 kCGImageSourceCreateThumbnailFromImageAlways: false,
-                kCGImageSourceThumbnailMaxPixelSize: max(64, maxPixelSize),
+                kCGImageSourceThumbnailMaxPixelSize: safeMaxPixel,
                 kCGImageSourceCreateThumbnailWithTransform: true
             ]
             if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {

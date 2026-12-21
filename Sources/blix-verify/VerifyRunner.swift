@@ -52,6 +52,20 @@ struct VerifyRunner {
         let sqOutDims = RenderEngine.computeOutputDimensions(sourceWidth: 3072, sourceHeight: 2048, geometry: squareCropGeo, targetMaxLongEdge: 2048)
         try check(sqOutDims.width == 2048 && sqOutDims.height == 2048, "Decoded 3072x2048 produces exact 2048x2048 1:1 export (got \(sqOutDims))")
 
+        // Oversized panorama (>16384px Metal 2D texture ceiling) safely clamps while preserving aspect ratio
+        let panoDims = RenderEngine.computeOutputDimensions(sourceWidth: 19849, sourceHeight: 5877, geometry: GeometrySettings(), targetMaxLongEdge: nil)
+        try check(
+            panoDims.width == RenderEngine.maxTextureDimension
+                && panoDims.height > 4800 && panoDims.height <= 4900,
+            "19849x5877 panorama caps cleanly to Metal maxTextureDimension (got \(panoDims))"
+        )
+        let panoCrop = GeometrySettings(cropX: 0.25, cropY: 0.0, cropWidth: 0.5, cropHeight: 1.0, aspectRatio: .free)
+        let panoCropDims = RenderEngine.computeOutputDimensions(sourceWidth: 19849, sourceHeight: 5877, geometry: panoCrop, targetMaxLongEdge: nil)
+        try check(
+            panoCropDims.width == 8192 && panoCropDims.height == panoDims.height,
+            "Cropped 19849x5877 panorama computes consistent post-GPU-cap dimensions (got \(panoCropDims))"
+        )
+
         var rotCropGeo = GeometrySettings(rotationSteps90: 0, cropX: 0.10, cropY: 0.20, cropWidth: 0.50, cropHeight: 0.30, aspectRatio: .ratio3x2)
         rotCropGeo.rotate90(clockwise: true)
         try check(

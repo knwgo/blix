@@ -267,6 +267,17 @@ public final class RenderEngine: @unchecked Sendable {
         self.dummyLeakTexture = dummyLeak
     }
 
+    /// Hardware 2D `MTLTexture` dimension ceiling on Apple Silicon / modern macOS GPUs.
+    public static let maxTextureDimension: Int = 16384
+
+    /// Returns the hardware-supported maximum 2D `MTLTexture` width/height for `device`.
+    public static func maxTextureDimension(for device: MTLDevice) -> Int {
+        if device.supportsFamily(.apple3) || device.supportsFamily(.mac2) {
+            return 16384
+        }
+        return 8192
+    }
+
     /// Exact inscribed zoom factor `k <= 1` that keeps all 4 corners inside `[0, 1]^2` after rotating by `degrees`.
     public static func straightenInscribedScale(aspect: Double, degrees: Float) -> Double {
         let rad = abs(Double(degrees)) * Double.pi / 180.0
@@ -306,18 +317,32 @@ public final class RenderEngine: @unchecked Sendable {
             return nil
         }
         let needed = Int((nativeLong * Double(targetEdge) / effectiveNativeLong).rounded(.up))
-        return needed >= Int(nativeLong) ? nil : max(targetEdge, needed)
+        if needed >= Int(nativeLong) || needed >= Self.maxTextureDimension {
+            return nil
+        }
+        return max(targetEdge, needed)
     }
 
     public static func computeOutputDimensions(
         sourceWidth: Int,
         sourceHeight: Int,
         geometry: GeometrySettings,
-        targetMaxLongEdge: Int? = nil
+        targetMaxLongEdge: Int? = nil,
+        maxTextureDimension: Int = RenderEngine.maxTextureDimension
     ) -> (width: Int, height: Int) {
+        let texCap = max(1, maxTextureDimension)
+        var cappedSrcW = Double(max(1, sourceWidth))
+        var cappedSrcH = Double(max(1, sourceHeight))
+        let srcLong = max(cappedSrcW, cappedSrcH)
+        if srcLong > Double(texCap) {
+            let srcScale = Double(texCap) / srcLong
+            cappedSrcW *= srcScale
+            cappedSrcH *= srcScale
+        }
+
         let isSwapped = (geometry.rotationSteps90 % 2) != 0
-        let rotW = Double(isSwapped ? sourceHeight : sourceWidth)
-        let rotH = Double(isSwapped ? sourceWidth : sourceHeight)
+        let rotW = isSwapped ? cappedSrcH : cappedSrcW
+        let rotH = isSwapped ? cappedSrcW : cappedSrcH
 
         let cropW = max(0.05, Double(geometry.cropWidth))
         let cropH = max(0.05, Double(geometry.cropHeight))
@@ -325,16 +350,18 @@ public final class RenderEngine: @unchecked Sendable {
         var outW = rotW * cropW
         var outH = rotH * cropH
 
-        if let maxEdge = targetMaxLongEdge {
-            let currentLong = max(outW, outH)
-            if currentLong > 0 {
-                let scale = min(1.0, Double(maxEdge) / currentLong)
-                outW *= scale
-                outH *= scale
-            }
+        let capEdge = targetMaxLongEdge.map { max(1, min($0, texCap)) } ?? texCap
+        let currentLong = max(outW, outH)
+        if currentLong > Double(capEdge) {
+            let scale = Double(capEdge) / currentLong
+            outW *= scale
+            outH *= scale
         }
 
-        return (max(1, Int(outW.rounded())), max(1, Int(outH.rounded())))
+        return (
+            min(texCap, max(1, Int(outW.rounded()))),
+            min(texCap, max(1, Int(outH.rounded())))
+        )
     }
 
     /// Deterministic per-photo grain seed derived from the file name (FNV-1a 32-bit, non-zero)
@@ -364,7 +391,8 @@ public final class RenderEngine: @unchecked Sendable {
             sourceWidth: source.width,
             sourceHeight: source.height,
             geometry: params.geometry,
-            targetMaxLongEdge: targetMaxLongEdge
+            targetMaxLongEdge: targetMaxLongEdge,
+            maxTextureDimension: Self.maxTextureDimension(for: device)
         )
 
         let wantMipmaps = generateMipmaps && (dims.width > 1 || dims.height > 1)
@@ -462,7 +490,8 @@ public final class RenderEngine: @unchecked Sendable {
                 sourceWidth: source.width,
                 sourceHeight: source.height,
                 geometry: params.geometry,
-                targetMaxLongEdge: nil
+                targetMaxLongEdge: nil,
+                maxTextureDimension: Self.maxTextureDimension(for: self.device)
             )
 
             let glowDims = Self.computeGlowDimensions(dims: dims)
