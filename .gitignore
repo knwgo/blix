@@ -20,3 +20,5 @@ Vendor/
 # External reference assets & local uncompressed master plates (excluded from Git)
 HaldCLUT/
 materials/
+coscli_output/
+coscli.log
