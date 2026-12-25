@@ -7,12 +7,16 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release version tag (e.g. v0.0.1)'
+        description: 'Release version tag (e.g. v0.0.5)'
         required: true
-        default: 'v0.0.1'
+        default: 'v0.0.5'
 
 permissions:
   contents: write
+
+concurrency:
+  group: sync-cnb
+  cancel-in-progress: false
 
 jobs:
   build-and-release:
@@ -38,11 +42,24 @@ jobs:
         run: |
           VERSION="${TAG_NAME#v}"
           APP_VERSION="$VERSION" ./scripts/build-app.sh
+
+          FIXED_DMG="Blix-macos-arm64.dmg"
+          VERSIONED_DMG="blix-${TAG_NAME}-macos-arm64.dmg"
           ARCHIVE="blix-${TAG_NAME}-macos-arm64.zip"
+
+          ./scripts/package-dmg.sh Blix.app "$FIXED_DMG"
+          cp "$FIXED_DMG" "$VERSIONED_DMG"
+          shasum -a 256 "$VERSIONED_DMG" > "${VERSIONED_DMG}.sha256"
+
           ditto -c -k --sequesterRsrc --keepParent Blix.app "$ARCHIVE"
           shasum -a 256 "$ARCHIVE" > "${ARCHIVE}.sha256"
-          echo "ARCHIVE=$ARCHIVE" >> "$GITHUB_ENV"
-          echo "TAG_NAME=$TAG_NAME" >> "$GITHUB_ENV"
+
+          {
+            echo "TAG_NAME=$TAG_NAME"
+            echo "FIXED_DMG=$FIXED_DMG"
+            echo "VERSIONED_DMG=$VERSIONED_DMG"
+            echo "ARCHIVE=$ARCHIVE"
+          } >> "$GITHUB_ENV"
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -51,6 +68,9 @@ jobs:
           name: Blix ${{ env.TAG_NAME }}
           generate_release_notes: true
           files: |
+            ${{ env.FIXED_DMG }}
+            ${{ env.VERSIONED_DMG }}
+            ${{ env.VERSIONED_DMG }}.sha256
             ${{ env.ARCHIVE }}
             ${{ env.ARCHIVE }}.sha256
 
@@ -84,5 +104,8 @@ jobs:
             --name "Blix ${TAG_NAME}" \
             --body-file release_notes.md \
             --target-commitish "$(git rev-parse HEAD)" \
+            --asset "${FIXED_DMG}" \
+            --asset "${VERSIONED_DMG}" \
+            --asset "${VERSIONED_DMG}.sha256" \
             --asset "${ARCHIVE}" \
             --asset "${ARCHIVE}.sha256"

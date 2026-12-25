@@ -8,6 +8,7 @@ struct MainView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isDropTargeted = false
     @State private var welcomeEntered = false
+    @State private var isWindowFullScreen = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -187,13 +188,17 @@ struct MainView: View {
             }
             .help(settings.t(.settings))
         }
-        .padding(.leading, 78)
+        .padding(.leading, isWindowFullScreen ? 16 : 78)
         .padding(.trailing, 14)
         .frame(height: 38)
         .background(
             ZStack {
                 BlixTheme.panelBg
-                WindowTitlebarInteractionView()
+                WindowTitlebarInteractionView(onFullScreenChange: { isFS in
+                    if isWindowFullScreen != isFS {
+                        isWindowFullScreen = isFS
+                    }
+                })
             }
         )
     }
@@ -663,30 +668,174 @@ struct MainView: View {
 // MARK: - Native macOS Titlebar Drag & Double-Click Zoom/Minimize
 
 private struct WindowTitlebarInteractionView: NSViewRepresentable {
+    var onFullScreenChange: (Bool) -> Void
+
     func makeNSView(context: Context) -> TitlebarHitView {
-        TitlebarHitView()
+        let view = TitlebarHitView()
+        view.onFullScreenChange = onFullScreenChange
+        return view
     }
 
-    func updateNSView(_ nsView: TitlebarHitView, context: Context) {}
+    func updateNSView(_ nsView: TitlebarHitView, context: Context) {
+        nsView.onFullScreenChange = onFullScreenChange
+    }
 
     final class TitlebarHitView: NSView {
-        override var mouseDownCanMoveWindow: Bool { true }
+        private static let toolbarIdentifier = NSToolbar.Identifier("blix.unifiedCompactToolbar")
+
+        var onFullScreenChange: ((Bool) -> Void)?
+        private weak var observedWindow: NSWindow?
+        private var windowObservers: [NSObjectProtocol] = []
+        private var currentFullScreenState = false
+
+        override var mouseDownCanMoveWindow: Bool {
+            !(self.window?.styleMask.contains(.fullScreen) ?? false)
+        }
+
+        deinit {
+            removeWindowObservers()
+        }
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            guard let window = self.window else { return }
-            if window.toolbar == nil {
-                let toolbar = NSToolbar(identifier: "blix.unifiedCompactToolbar")
-                toolbar.showsBaselineSeparator = false
-                window.toolbar = toolbar
+
+            if observedWindow !== self.window {
+                removeWindowObservers()
+                if let window = self.window {
+                    installWindowObservers(for: window)
+                }
+            }
+
+            if let window = self.window {
+                syncWindowChrome(for: window, asyncStateNotification: true)
+            }
+        }
+
+        private func installWindowObservers(for window: NSWindow) {
+            observedWindow = window
+            let center = NotificationCenter.default
+
+            windowObservers = [
+                center.addObserver(
+                    forName: NSWindow.willEnterFullScreenNotification,
+                    object: window,
+                    queue: nil
+                ) { [weak self, weak window] _ in
+                    let work = {
+                        guard let self, let window else { return }
+                        self.syncWindowChrome(for: window, forceFullScreen: true)
+                    }
+                    if Thread.isMainThread {
+                        work()
+                    } else {
+                        DispatchQueue.main.async(execute: work)
+                    }
+                },
+                center.addObserver(
+                    forName: NSWindow.didEnterFullScreenNotification,
+                    object: window,
+                    queue: nil
+                ) { [weak self, weak window] _ in
+                    let work = {
+                        guard let self, let window else { return }
+                        self.syncWindowChrome(for: window, forceFullScreen: true)
+                    }
+                    if Thread.isMainThread {
+                        work()
+                    } else {
+                        DispatchQueue.main.async(execute: work)
+                    }
+                },
+                center.addObserver(
+                    forName: NSWindow.willExitFullScreenNotification,
+                    object: window,
+                    queue: nil
+                ) { [weak self, weak window] _ in
+                    let work = {
+                        guard let self, let window else { return }
+                        window.titleVisibility = .hidden
+                        window.titlebarAppearsTransparent = true
+                        self.notifyFullScreenChange(false)
+                    }
+                    if Thread.isMainThread {
+                        work()
+                    } else {
+                        DispatchQueue.main.async(execute: work)
+                    }
+                },
+                center.addObserver(
+                    forName: NSWindow.didExitFullScreenNotification,
+                    object: window,
+                    queue: nil
+                ) { [weak self, weak window] _ in
+                    let work = {
+                        guard let self, let window else { return }
+                        self.syncWindowChrome(for: window, forceFullScreen: false)
+                    }
+                    if Thread.isMainThread {
+                        work()
+                    } else {
+                        DispatchQueue.main.async(execute: work)
+                    }
+                }
+            ]
+        }
+
+        private func removeWindowObservers() {
+            let center = NotificationCenter.default
+            for observer in windowObservers {
+                center.removeObserver(observer)
+            }
+            windowObservers.removeAll()
+            observedWindow = nil
+        }
+
+        private func syncWindowChrome(
+            for window: NSWindow,
+            forceFullScreen: Bool? = nil,
+            asyncStateNotification: Bool = false
+        ) {
+            let isFullScreen = forceFullScreen ?? window.styleMask.contains(.fullScreen)
+
+            if isFullScreen {
+                if window.toolbar != nil {
+                    window.toolbar = nil
+                }
+                window.titleVisibility = .hidden
+                window.titlebarAppearsTransparent = true
+                notifyFullScreenChange(true, asyncOnMain: asyncStateNotification)
+            } else {
+                if window.toolbar == nil {
+                    let toolbar = NSToolbar(identifier: Self.toolbarIdentifier)
+                    toolbar.showsBaselineSeparator = false
+                    window.toolbar = toolbar
+                }
+                window.toolbar?.showsBaselineSeparator = false
                 window.toolbarStyle = .unifiedCompact
                 window.titleVisibility = .hidden
                 window.titlebarAppearsTransparent = true
+                notifyFullScreenChange(false, asyncOnMain: asyncStateNotification)
+            }
+        }
+
+        private func notifyFullScreenChange(_ isFullScreen: Bool, asyncOnMain: Bool = false) {
+            currentFullScreenState = isFullScreen
+            if asyncOnMain || !Thread.isMainThread {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.onFullScreenChange?(self.currentFullScreenState)
+                }
+            } else {
+                onFullScreenChange?(currentFullScreenState)
             }
         }
 
         override func mouseDown(with event: NSEvent) {
             guard let window = self.window else {
+                super.mouseDown(with: event)
+                return
+            }
+            if window.styleMask.contains(.fullScreen) {
                 super.mouseDown(with: event)
                 return
             }

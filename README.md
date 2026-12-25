@@ -7,7 +7,9 @@
     <code>macOS 14.0+ (Apple Silicon)</code> · <code>Swift &amp; Metal 原生</code> · <code>69 款内置胶片</code> · <code>免费开源 MIT</code>
   </p>
   <p>
-    <a href="https://cnb.cool/kaynw/blix/-/releases"><strong>国内高速下载（CNB）</strong></a>
+    <a href="https://blixfilm.app"><strong>官方网站（blixfilm.app）</strong></a>
+    &nbsp;｜&nbsp;
+    <a href="https://cnb.cool/kaynw/blix/-/releases/latest/download/Blix-macos-arm64.dmg"><strong>国内高速直链下载（.dmg）</strong></a>
     &nbsp;｜&nbsp;
     <a href="https://github.com/knwgo/blix/releases/latest"><strong>GitHub Releases</strong></a>
   </p>
@@ -19,14 +21,26 @@
 
 ## 下载与安装
 
-1. 下载最新的 `blix-v*-macos-arm64.zip`：[**国内高速镜像（CNB）**](https://cnb.cool/kaynw/blix/-/releases) ｜ [**GitHub Releases**](https://github.com/knwgo/blix/releases/latest)。
-2. 解压后将 `Blix.app` 拖入「应用程序（Applications）」文件夹。
+### 方式一：安装包下载（推荐）
+
+1. 前往官网 [**blixfilm.app**](https://blixfilm.app)，或直接点击下载最新安装包：[**国内高速直链（CNB .dmg）**](https://cnb.cool/kaynw/blix/-/releases/latest/download/Blix-macos-arm64.dmg) ｜ [**海外直链（GitHub .dmg）**](https://github.com/knwgo/blix/releases/latest/download/Blix-macos-arm64.dmg)（历史版本与校验码见 [CNB Releases](https://cnb.cool/kaynw/blix/-/releases) / [GitHub Releases](https://github.com/knwgo/blix/releases/latest)）。
+2. 双击打开 `Blix-macos-arm64.dmg`，将 `Blix` 拖入右侧「Applications（应用程序）」文件夹。
 
 > [!IMPORTANT]
-> **首次打开必看**：应用暂未购买 Apple 开发者公证，双击打开时 macOS 可能会提示<strong>「已损坏，无法打开」</strong>或<strong>「无法验证开发者」</strong>。打开系统自带的<strong>「终端（Terminal）」</strong>，复制粘贴下面这行命令并按回车，即可正常打开使用：
+> **首次打开必看**：应用免费开源、暂未购买 Apple 开发者公证，首次打开时 macOS 可能会提示<strong>「已损坏，无法打开」</strong>或<strong>「无法验证开发者」</strong>。可双击安装包内的 `首次打不开点我.html` 查看指引并一键复制修复命令，或打开系统自带的<strong>「终端（Terminal）」</strong>，复制粘贴下面这行命令并按回车，即可自动解除限制并启动 Blix：
 > ```bash
-> xattr -cr /Applications/Blix.app
+> xattr -cr /Applications/Blix.app && open /Applications/Blix.app
 > ```
+
+### 方式二：终端一行命令自动安装 / 更新（免手动解压与解锁）
+
+打开系统「终端（Terminal）」，复制粘贴以下任一命令回车，自动从国内高速源下载安装至「应用程序」并直接启动：
+
+```bash
+curl -fsSL https://blixfilm.app/install.sh | bash
+```
+
+*(纯国内备用脚本源：`curl -fsSL https://cnb.cool/kaynw/blix/-/git/raw/main/site/install.sh | bash`)*
 
 ---
 
@@ -50,8 +64,8 @@
 - **暗房显影与镜头质感**：提供暗房 CMY 滤色头与色温/色调双模式、曝光、对比度、HDR 高光与阴影恢复、RGB 影调曲线、高光暗部染色、清晰度、锐度与复古去锐化、光学暗角。
 
 <p align="center">
-  <img src="docs/screenshots/darkroom-optics.jpg" width="820" alt="暗房光学与胶片氛围实机对照：高光光晕、黑柔氛围与胶片灰雾" /><br />
-  <sub>Nikon RAW 无 LUT 线性原片直出对照 · 高光光晕（Halation）/ 黑柔氛围（Black Mist）/ 胶片灰雾（Film Fade）</sub>
+  <img src="docs/screenshots/darkroom-optics.jpg" width="820" alt="胶片乳剂与暗房光学实机对照：高光光晕、黑柔氛围与胶片灰雾" /><br />
+  <sub>Nikon Z7 II RAW 实机显影对照 · 高光光晕（Kodak Vision3 500T）/ 黑柔氛围（Kodak Portra 400）/ 胶片灰雾（Blix Print 200）</sub>
 </p>
 
 ---
@@ -60,8 +74,8 @@
 基于离散银盐晶粒结构与多档位感光度预设，还原不同感光度胶片的颗粒质感，并在偏好设置中开放四项独立的物理仿真控制——红绿蓝分层彩色颗粒、亮暗部真实颗粒分布、胶片光学微柔化（MTF），以及提亮暗部增强颗粒。
 
 <p align="center">
-  <img src="docs/screenshots/grain-showcase.jpg" width="820" alt="多维物理胶片颗粒在不同明暗层次下的 3× 细节放大对比" /><br />
-  <sub>Nikon Z7 II RAW · Kodak Gold 200 · Classic 400 银盐颗粒 · 亮部高光 / 平滑中灰 / 冷调阴影 / 深暗部 3× 局部对比</sub>
+  <img src="docs/screenshots/grain-showcase.jpg" width="820" alt="物理银盐颗粒在亮部高光、平滑中灰、冷调阴影与静谧暗部下的 3× 细节对比" /><br />
+  <sub>Nikon Z7 II RAW · Kodak Gold 200 · Classic 400 银盐颗粒 · 亮部高光 / 平滑中灰 / 冷调阴影 / 静谧暗部 3× 局部对比</sub>
 </p>
 
 ---
@@ -84,8 +98,8 @@
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/sample-print.jpg" width="820" alt="Blix 冲印样片 Edition #0216" /><br />
-  <sub>冲印样片 · Nikon Z7 II RAW · Kodak Portra 800 · Edition #0216（复合自然漏光 · 轻微显影斑驳）</sub>
+  <img src="docs/screenshots/sample-print.jpg" width="820" alt="Blix 冲印样片 Edition #0058" /><br />
+  <sub>冲印样片 · Nikon Z7 II RAW · Kodak Portra 800 · Edition #0058（后盖密封条漏光 · 过片拖影）</sub>
 </p>
 
 ---

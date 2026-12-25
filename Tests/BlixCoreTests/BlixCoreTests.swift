@@ -118,15 +118,19 @@ final class BlixCoreTests: XCTestCase {
     }
 
     func testEndToEndNikonNEFPipelineAndJPEGExport() throws {
-        let nefURL = URL(fileURLWithPath: "/Users/wangkai71/go/blix/_GOO4760.NEF")
-        guard FileManager.default.fileExists(atPath: nefURL.path) else {
-            throw XCTSkip("_GOO4760.NEF not present in workspace")
+        let workspaceDir = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        let envRAW: URL? = ProcessInfo.processInfo.environment["BLIX_TEST_RAW"].flatMap { path in
+            guard !path.isEmpty, FileManager.default.fileExists(atPath: path) else { return nil }
+            return URL(fileURLWithPath: path)
+        }
+        guard let nefURL = envRAW ?? LibraryScanner.scan(urls: [workspaceDir], recursive: false).first else {
+            throw XCTSkip("No sample RAW file present in workspace (set BLIX_TEST_RAW to run)")
         }
 
         let loader = RAWLoader()
         let meta = try loader.loadMetadata(from: nefURL)
-        XCTAssertEqual(meta.width, 8256)
-        XCTAssertEqual(meta.height, 5504)
+        XCTAssertGreaterThan(meta.width, 1000)
+        XCTAssertGreaterThan(meta.height, 1000)
 
         let engine = try RenderEngine()
         let proxy = try loader.decodeToLinearTexture(

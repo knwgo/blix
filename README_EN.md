@@ -7,9 +7,11 @@
     <code>macOS 14.0+ (Apple Silicon)</code> · <code>Native Swift &amp; Metal</code> · <code>69 Film Stocks</code> · <code>Open Source (MIT)</code>
   </p>
   <p>
-    <a href="https://github.com/knwgo/blix/releases/latest"><strong>Download on GitHub</strong></a>
+    <a href="https://blixfilm.app"><strong>Official Website (blixfilm.app)</strong></a>
     &nbsp;｜&nbsp;
-    <a href="https://cnb.cool/kaynw/blix/-/releases"><strong>China Mirror (CNB)</strong></a>
+    <a href="https://github.com/knwgo/blix/releases/latest/download/Blix-macos-arm64.dmg"><strong>Direct Download (.dmg)</strong></a>
+    &nbsp;｜&nbsp;
+    <a href="https://cnb.cool/kaynw/blix/-/releases/latest/download/Blix-macos-arm64.dmg"><strong>China Mirror (CNB)</strong></a>
   </p>
   <br />
   <img src="docs/screenshots/blix.jpg" width="860" alt="Blix darkroom workspace" />
@@ -19,14 +21,26 @@
 
 ## Download & Install
 
-1. Download the latest `blix-v*-macos-arm64.zip` from [**GitHub Releases**](https://github.com/knwgo/blix/releases/latest) (China mirror: [**CNB Releases**](https://cnb.cool/kaynw/blix/-/releases)).
-2. Unzip it and drag `Blix.app` into your `/Applications` folder.
+### Option 1: Download `.dmg` Installer (Recommended)
+
+1. Visit [**blixfilm.app**](https://blixfilm.app), or download the latest installer directly: [**Direct Download (GitHub .dmg)**](https://github.com/knwgo/blix/releases/latest/download/Blix-macos-arm64.dmg) ｜ [**China Mirror (CNB .dmg)**](https://cnb.cool/kaynw/blix/-/releases/latest/download/Blix-macos-arm64.dmg) (historical releases & SHA-256 checksums: [GitHub Releases](https://github.com/knwgo/blix/releases/latest) / [CNB Releases](https://cnb.cool/kaynw/blix/-/releases)).
+2. Open `Blix-macos-arm64.dmg` and drag `Blix` into the `Applications` folder on the right.
 
 > [!IMPORTANT]
-> **First-Time Launch on macOS**: Because the app is not yet notarized with an Apple Developer certificate, macOS may say `"Blix.app is damaged"` or `"cannot be verified"`. Open the **Terminal** app, paste this command, press **Return**, and then open `Blix.app` normally:
+> **First-Time Launch on macOS**: Because Blix is free and open-source without paid Apple Developer notarization yet, macOS may say `"Blix is damaged and can’t be opened"` or `"Apple could not verify Blix"`. Double-click `首次打不开点我.html` inside the DMG (includes an English toggle and one-click copy), or open **Terminal**, paste the command below, and press **Return** to unlock and launch Blix automatically:
 > ```bash
-> xattr -cr /Applications/Blix.app
+> xattr -cr /Applications/Blix.app && open /Applications/Blix.app
 > ```
+
+### Option 2: One-Line Terminal Install / Update (Auto-Unlock)
+
+Open **Terminal**, paste the command below, and press **Return** to automatically download, install into `/Applications`, clear Gatekeeper quarantine, and launch Blix:
+
+```bash
+curl -fsSL https://blixfilm.app/install.sh | bash
+```
+
+*(China mirror script source: `curl -fsSL https://cnb.cool/kaynw/blix/-/git/raw/main/site/install.sh | bash`)*
 
 ---
 
@@ -50,8 +64,8 @@ Built for camera RAW files (`NEF`, `ARW`, `CR2/CR3`, `RAF`, `DNG`, `ORF`, `RW2`,
 - **Darkroom Developing & Lens Character**: CMY Dichroic Color Head & Temp/Tint modes, Exposure, Contrast, HDR Highlights & Shadows recovery, RGB Tone Curves, Split Toning, Clarity, Sharpness & Vintage De-sharpening, and Lens Vignette.
 
 <p align="center">
-  <img src="docs/screenshots/darkroom-optics.jpg" width="820" alt="Darkroom optics OFF vs. ON comparison across three RAWs: Halation, Black Mist, and Film Fade" /><br />
-  <sub>Scene-referred linear Nikon RAW (no LUT) · OFF vs. ON comparison for Highlight Halation, Black Mist, and Film Fade</sub>
+  <img src="docs/screenshots/darkroom-optics.jpg" width="820" alt="Film stocks and darkroom optics OFF vs. ON comparison: Halation, Black Mist, and Film Fade" /><br />
+  <sub>Nikon Z7 II RAW · OFF vs. ON — Halation (Kodak Vision3 500T) · Black Mist (Kodak Portra 400) · Film Fade (Blix Print 200)</sub>
 </p>
 
 ---
@@ -60,7 +74,7 @@ Built for camera RAW files (`NEF`, `ARW`, `CR2/CR3`, `RAF`, `DNG`, `ORF`, `RW2`,
 Discrete crystal-cluster grain across ISO-graded profiles, with four independently toggleable physical simulations in Settings — multi-layer RGB color dye clouds, natural tone-density grain distribution, optical micro-softening (MTF), and shadow-lift grain boost.
 
 <p align="center">
-  <img src="docs/screenshots/grain-showcase.jpg" width="820" alt="3× optical detail comparison of physical silver halide grain across tonal zones" /><br />
+  <img src="docs/screenshots/grain-showcase.jpg" width="820" alt="3× detail comparison of physical silver halide grain across Highlights, Midtones, Shadows, and Deep Shadows" /><br />
   <sub>Nikon Z7 II RAW · Kodak Gold 200 · Classic 400 Silver Halide Grain · 3× OFF vs. GRAIN across Highlights, Midtones, Shadows &amp; Deep Shadows</sub>
 </p>
 
@@ -84,8 +98,8 @@ Paired with subtle procedural mechanical audio (bath agitation, viewing lamp swi
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/sample-print.jpg" width="820" alt="Blix sample print Edition #0216" /><br />
-  <sub>Sample Print · Nikon Z7 II RAW · Kodak Portra 800 · Edition #0216 (Multi-Path Door Seal Leak + Advance Streak · Subtle Uneven Bath)</sub>
+  <img src="docs/screenshots/sample-print.jpg" width="820" alt="Blix sample print Edition #0058" /><br />
+  <sub>Sample Print · Nikon Z7 II RAW · Kodak Portra 800 · Edition #0058 (Door Seal Leak + Advance Streak)</sub>
 </p>
 
 ---

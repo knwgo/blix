@@ -1867,7 +1867,7 @@ struct VerifyRunner {
             if r > 0.01 || g > 0.01 || b > 0.01 { nonZero += 1 }
         }
         try check(nonZero > 10, "Non-black output")
-        print("[PASS] 5a. Metal GPU render pipeline on _GOO4760.NEF (\(rendered.width)x\(rendered.height))")
+        print("[PASS] 5a. Metal GPU render pipeline on \(nefURL.lastPathComponent) (\(rendered.width)x\(rendered.height))")
 
         let exporter = JPEGExporter()
         let tempDir = FileManager.default.temporaryDirectory

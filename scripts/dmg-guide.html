@@ -1,0 +1,784 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-lang="zh">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Blix 首次打开安装指引 · First-Time Launch Guide</title>
+  <style>
+    :root {
+      --bg: #121214;
+      --surface: #18181B;
+      --surface-elevated: #202025;
+      --recess: #0C0C0E;
+      --text: #F2EFE9;
+      --text-muted: #9E9A91;
+      --text-dim: #6E6B64;
+      --amber: #D98A3C;
+      --amber-bright: #E89D50;
+      --amber-soft: rgba(217, 138, 60, 0.14);
+      --amber-border: rgba(217, 138, 60, 0.34);
+      --ruby: #C94A38;
+      --ruby-soft: rgba(201, 74, 56, 0.14);
+      --ruby-border: rgba(201, 74, 56, 0.32);
+      --emerald: #43AD6B;
+      --emerald-soft: rgba(67, 173, 107, 0.16);
+      --emerald-border: rgba(67, 173, 107, 0.42);
+      --hairline: rgba(255, 255, 255, 0.08);
+      --hairline-strong: rgba(255, 255, 255, 0.14);
+      --ui-font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+      --mono-font: "SF Mono", ui-monospace, Menlo, Monaco, Consolas, monospace;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html, body {
+      background-color: var(--bg);
+      color: var(--text);
+      font-family: var(--ui-font);
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+      line-height: 1.6;
+      min-height: 100vh;
+    }
+
+    body {
+      background-image:
+        radial-gradient(ellipse 680px 260px at 50% 0%, rgba(201, 74, 56, 0.09), transparent 72%),
+        radial-gradient(ellipse 520px 220px at 50% 8%, rgba(217, 138, 60, 0.07), transparent 70%);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 32px 20px 36px;
+    }
+
+    [data-lang="zh"] .en-only {
+      display: none !important;
+    }
+
+    [data-lang="en"] .zh-only {
+      display: none !important;
+    }
+
+    .shell {
+      width: 100%;
+      max-width: 680px;
+    }
+
+    /* Top bar */
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 20px;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 11px;
+    }
+
+    .brand-mark {
+      width: 34px;
+      height: 34px;
+      border-radius: 9px;
+      background: linear-gradient(155deg, #232328 0%, #151518 100%);
+      border: 1px solid var(--hairline-strong);
+      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.07);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .brand-text {
+      display: flex;
+      flex-direction: column;
+      line-height: 1.2;
+    }
+
+    .brand-name {
+      font-size: 15px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      color: var(--text);
+    }
+
+    .brand-sub {
+      font-size: 11px;
+      font-family: var(--mono-font);
+      letter-spacing: 0.06em;
+      color: var(--text-muted);
+      margin-top: 2px;
+    }
+
+    .lang-btn {
+      appearance: none;
+      background: var(--surface);
+      border: 1px solid var(--hairline-strong);
+      color: var(--text-muted);
+      font-family: var(--ui-font);
+      font-size: 12.5px;
+      font-weight: 600;
+      padding: 6px 12px;
+      border-radius: 8px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      transition: border-color 0.15s ease, background-color 0.15s ease, transform 0.1s ease;
+    }
+
+    .lang-btn:hover {
+      background: var(--surface-elevated);
+      border-color: rgba(255, 255, 255, 0.22);
+    }
+
+    .lang-btn:active {
+      transform: translateY(1px);
+    }
+
+    .lang-div {
+      color: var(--text-dim);
+      font-weight: 400;
+    }
+
+    [data-lang="zh"] .lang-opt-zh,
+    [data-lang="en"] .lang-opt-en {
+      color: var(--amber-bright);
+    }
+
+    /* Main darkroom sheet */
+    .sheet {
+      background: var(--surface);
+      border: 1px solid var(--hairline);
+      border-radius: 16px;
+      box-shadow: 0 22px 54px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+      overflow: hidden;
+    }
+
+    .hero {
+      padding: 26px 28px 22px;
+      border-bottom: 1px solid var(--hairline);
+      background: linear-gradient(180deg, rgba(255, 255, 255, 0.02) 0%, rgba(255, 255, 255, 0) 100%);
+    }
+
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font-family: var(--mono-font);
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.07em;
+      text-transform: uppercase;
+      color: var(--amber-bright);
+      background: var(--amber-soft);
+      border: 1px solid var(--amber-border);
+      padding: 3px 10px;
+      border-radius: 999px;
+      margin-bottom: 12px;
+    }
+
+    .eyebrow-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--ruby);
+      box-shadow: 0 0 8px var(--ruby);
+    }
+
+    h1 {
+      font-size: 22px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      color: var(--text);
+      margin-bottom: 8px;
+    }
+
+    .lead {
+      font-size: 13.5px;
+      color: var(--text-muted);
+      line-height: 1.65;
+    }
+
+    .steps {
+      padding: 22px 28px 26px;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+
+    .step-card {
+      background: rgba(12, 12, 14, 0.46);
+      border: 1px solid var(--hairline);
+      border-radius: 12px;
+      padding: 18px 20px;
+    }
+
+    .step-card.step-featured {
+      background: linear-gradient(180deg, rgba(217, 138, 60, 0.05) 0%, rgba(12, 12, 14, 0.55) 100%);
+      border-color: rgba(217, 138, 60, 0.25);
+    }
+
+    .step-header {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-bottom: 9px;
+    }
+
+    .step-num {
+      font-family: var(--mono-font);
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      padding: 2px 8px;
+      border-radius: 5px;
+      background: var(--surface-elevated);
+      border: 1px solid var(--hairline-strong);
+      color: var(--text);
+    }
+
+    .step-featured .step-num {
+      background: var(--ruby-soft);
+      border-color: var(--ruby-border);
+      color: #F4A599;
+    }
+
+    .step-title {
+      font-size: 15.5px;
+      font-weight: 650;
+      color: var(--text);
+    }
+
+    .step-desc {
+      font-size: 13.5px;
+      color: var(--text-muted);
+      line-height: 1.65;
+    }
+
+    .step-desc strong {
+      color: var(--text);
+      font-weight: 600;
+    }
+
+    .inline-code {
+      font-family: var(--mono-font);
+      font-size: 12px;
+      color: var(--text);
+      background: rgba(255, 255, 255, 0.07);
+      border: 1px solid rgba(255, 255, 255, 0.09);
+      padding: 1px 6px;
+      border-radius: 5px;
+    }
+
+    /* Visual drag diagram */
+    .drag-diagram {
+      margin-top: 13px;
+      padding: 11px 16px;
+      background: var(--recess);
+      border: 1px solid var(--hairline);
+      border-radius: 9px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 18px;
+      font-size: 12.5px;
+      color: var(--text);
+    }
+
+    .diag-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 600;
+    }
+
+    .diag-arrow {
+      color: var(--amber);
+      font-family: var(--mono-font);
+      font-size: 13px;
+      letter-spacing: 0.1em;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    /* Command block & primary copy button */
+    .cmd-box {
+      margin-top: 14px;
+      background: var(--recess);
+      border: 1px solid var(--hairline-strong);
+      border-radius: 10px;
+      padding: 13px 15px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      overflow-x: auto;
+    }
+
+    .cmd-prompt {
+      font-family: var(--mono-font);
+      font-size: 12.5px;
+      color: var(--amber);
+      user-select: none;
+      flex-shrink: 0;
+    }
+
+    .cmd-code {
+      font-family: var(--mono-font);
+      font-size: 13px;
+      color: var(--text);
+      white-space: nowrap;
+      flex: 1;
+      user-select: all;
+      letter-spacing: 0.01em;
+    }
+
+    .copy-btn {
+      margin-top: 12px;
+      width: 100%;
+      appearance: none;
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      background: linear-gradient(180deg, #E29446 0%, #C8792D 100%);
+      color: #121110;
+      font-family: var(--ui-font);
+      font-size: 14.5px;
+      font-weight: 700;
+      letter-spacing: 0.01em;
+      padding: 13px 18px;
+      border-radius: 10px;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 9px;
+      box-shadow: 0 6px 18px rgba(217, 138, 60, 0.25), inset 0 1px 0 rgba(255, 255, 255, 0.32);
+      transition: filter 0.15s ease, transform 0.1s ease, background 0.2s ease, color 0.2s ease, border-color 0.2s ease;
+    }
+
+    .copy-btn:hover {
+      filter: brightness(1.06);
+    }
+
+    .copy-btn:active {
+      transform: translateY(1px);
+    }
+
+    .copy-btn.is-copied {
+      background: var(--emerald-soft);
+      border-color: var(--emerald-border);
+      color: #7CE0A1;
+      box-shadow: none;
+    }
+
+    .copy-btn svg {
+      flex-shrink: 0;
+    }
+
+    .copy-btn .icon-check {
+      display: none;
+    }
+
+    .copy-btn.is-copied .icon-copy {
+      display: none;
+    }
+
+    .copy-btn.is-copied .icon-check {
+      display: inline-block;
+    }
+
+    /* Quick 3-pill terminal guide */
+    .terminal-hints {
+      margin-top: 14px;
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+    }
+
+    .hint-pill {
+      background: rgba(255, 255, 255, 0.03);
+      border: 1px solid var(--hairline);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 12px;
+      color: var(--text-muted);
+      line-height: 1.45;
+    }
+
+    .hint-step {
+      display: block;
+      font-family: var(--mono-font);
+      font-size: 10.5px;
+      font-weight: 600;
+      color: var(--amber);
+      margin-bottom: 2px;
+    }
+
+    kbd {
+      font-family: var(--mono-font);
+      font-size: 11px;
+      color: var(--text);
+      background: rgba(255, 255, 255, 0.08);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-bottom-width: 2px;
+      border-radius: 4px;
+      padding: 0 5px;
+    }
+
+    .reassure-note {
+      margin-top: 12px;
+      font-size: 12px;
+      color: var(--text-dim);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    /* Footer */
+    .footer {
+      padding: 15px 28px;
+      background: rgba(10, 10, 12, 0.55);
+      border-top: 1px solid var(--hairline);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+      font-size: 12px;
+      color: var(--text-dim);
+    }
+
+    .footer-links {
+      display: inline-flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 14px;
+    }
+
+    .footer-links a {
+      color: var(--text-muted);
+      text-decoration: none;
+      transition: color 0.15s ease;
+    }
+
+    .footer-links a:hover {
+      color: var(--amber-bright);
+      text-decoration: underline;
+    }
+
+    .footer-sep {
+      color: rgba(255, 255, 255, 0.14);
+      user-select: none;
+    }
+
+    @media (max-width: 580px) {
+      body {
+        padding: 18px 12px 24px;
+      }
+      .hero, .steps, .footer {
+        padding-left: 18px;
+        padding-right: 18px;
+      }
+      .terminal-hints {
+        grid-template-columns: 1fr;
+      }
+      h1 {
+        font-size: 19px;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+            <circle cx="12" cy="12" r="9" stroke="#D98A3C" stroke-width="1.6"/>
+            <circle cx="12" cy="12" r="4.2" stroke="#F2EFE9" stroke-width="1.4"/>
+            <circle cx="16.4" cy="7.6" r="1.4" fill="#C94A38"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <span class="brand-name">BLIX</span>
+          <span class="brand-sub zh-only">5000K 胶片暗房 · macOS 安装向导</span>
+          <span class="brand-sub en-only">5000K Film Darkroom · macOS Setup</span>
+        </div>
+      </div>
+
+      <button type="button" class="lang-btn" id="langToggle" aria-label="切换语言 / Switch Language">
+        <span class="lang-opt lang-opt-zh">中文</span>
+        <span class="lang-div">/</span>
+        <span class="lang-opt lang-opt-en">EN</span>
+      </button>
+    </header>
+
+    <main class="sheet">
+      <section class="hero">
+        <div class="eyebrow">
+          <span class="eyebrow-dot"></span>
+          <span class="zh-only">BLIX LAB · 首次安装两步向导</span>
+          <span class="en-only">BLIX LAB · 2-STEP FIRST LAUNCH GUIDE</span>
+        </div>
+
+        <h1 class="zh-only">首次打开提示「已损坏」或「无法验证」？</h1>
+        <h1 class="en-only">macOS Blocked Blix on First Launch?</h1>
+
+        <p class="lead zh-only">
+          Blix 是免费开源的 macOS 原生胶片暗房应用（100% 本地离线渲染）。因暂未购买 Apple 年度付费开发者公证，首次打开下载的安装包时可能触发 macOS Gatekeeper 提示，按下面两步操作即可永久解除。
+        </p>
+        <p class="lead en-only">
+          Blix is a free, open-source native film darkroom for macOS (100% local offline GPU rendering). Because the app is not notarized with a paid Apple Developer certificate yet, macOS Gatekeeper may block the first launch — follow the two steps below to unlock it permanently.
+        </p>
+      </section>
+
+      <div class="steps">
+        <!-- Step 1 -->
+        <section class="step-card">
+          <div class="step-header">
+            <span class="step-num">STEP 01</span>
+            <h2 class="step-title zh-only">先将 Blix 拖入「应用程序」文件夹</h2>
+            <h2 class="step-title en-only">Drag Blix into Your Applications Folder</h2>
+          </div>
+
+          <p class="step-desc zh-only">
+            先在刚打开的 DMG 安装窗口中，将 <span class="inline-code">Blix</span> 图标拖入右侧 <span class="inline-code">Applications</span>（应用程序）文件夹。
+          </p>
+          <p class="step-desc en-only">
+            In the DMG installer window you just opened, drag the <span class="inline-code">Blix</span> icon into the <span class="inline-code">Applications</span> folder on the right.
+          </p>
+
+          <div class="drag-diagram" aria-hidden="true">
+            <span class="diag-item">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
+                <rect x="3" y="3" width="18" height="18" rx="4.5" stroke="#D98A3C" stroke-width="1.6"/>
+                <circle cx="12" cy="12" r="4" stroke="#F2EFE9" stroke-width="1.5"/>
+              </svg>
+              Blix.app
+            </span>
+            <span class="diag-arrow">
+              <span class="zh-only">拖入 ──▶</span>
+              <span class="en-only">DRAG ──▶</span>
+            </span>
+            <span class="diag-item">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
+                <path d="M3 7.5C3 6.4 3.9 5.5 5 5.5H9.4L11.4 7.5H19C20.1 7.5 21 8.4 21 9.5V17.5C21 18.6 20.1 19.5 19 19.5H5C3.9 19.5 3 18.6 3 17.5V7.5Z" stroke="#F2EFE9" stroke-width="1.5"/>
+              </svg>
+              Applications
+            </span>
+          </div>
+        </section>
+
+        <!-- Step 2 -->
+        <section class="step-card step-featured">
+          <div class="step-header">
+            <span class="step-num">STEP 02</span>
+            <h2 class="step-title zh-only">一键复制命令，解除限制并直接启动 Blix</h2>
+            <h2 class="step-title en-only">One-Click Copy to Unlock &amp; Launch Blix</h2>
+          </div>
+
+          <p class="step-desc zh-only">
+            首次打开若 macOS 提示<strong>「Blix 已损坏，无法打开」</strong>或<strong>「无法验证开发者」</strong>（因暂未购买 Apple 付费公证，应用本身安全开源），点击下方大按钮<strong>一键复制修复并启动命令</strong>，打开系统自带的<strong>「终端（Terminal）」</strong>（可按 <kbd>⌘ Cmd</kbd> + <kbd>空格</kbd> 搜索 <span class="inline-code">终端</span> 或 <span class="inline-code">Terminal</span>），粘贴并按回车，即可自动解除限制并直接启动 Blix：
+          </p>
+          <p class="step-desc en-only">
+            If macOS warns that <strong>“Blix is damaged and can’t be opened”</strong> or <strong>“Apple could not verify Blix”</strong> (only because paid Apple notarization isn’t enabled yet — the app is safe and open-source), click the large button below to <strong>copy the fix &amp; launch command</strong>, open <strong>Terminal</strong> (press <kbd>⌘ Cmd</kbd> + <kbd>Space</kbd> and search <span class="inline-code">Terminal</span>), paste, and press Return to unlock and launch Blix immediately:
+          </p>
+
+          <div class="cmd-box" id="cmdBox" title="Click to select command">
+            <span class="cmd-prompt">$</span>
+            <code class="cmd-code" id="unlockCmd">xattr -cr /Applications/Blix.app &amp;&amp; open /Applications/Blix.app</code>
+          </div>
+
+          <button type="button" class="copy-btn" id="copyBtn">
+            <svg class="icon-copy" width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <rect x="9" y="9" width="11" height="11" rx="2.2" stroke="currentColor" stroke-width="2"/>
+              <path d="M5 15V6.2C5 5.54 5.54 5 6.2 5H15" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+            </svg>
+            <svg class="icon-check" width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M5 12.5L9.6 17L19 7.5" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span id="copyLabelZh" class="zh-only">一键复制修复并启动命令</span>
+            <span id="copyLabelEn" class="en-only">Copy Unlock &amp; Launch Command</span>
+          </button>
+
+          <div class="terminal-hints">
+            <div class="hint-pill">
+              <span class="hint-step">01 · SPOTLIGHT</span>
+              <span class="zh-only">按 <kbd>⌘</kbd> + <kbd>空格</kbd> 输入<strong>终端</strong>并回车</span>
+              <span class="en-only">Press <kbd>⌘</kbd> + <kbd>Space</kbd>, type <strong>Terminal</strong>, hit Return</span>
+            </div>
+            <div class="hint-pill">
+              <span class="hint-step">02 · PASTE</span>
+              <span class="zh-only">在终端按 <kbd>⌘</kbd> + <kbd>V</kbd> 粘贴上方命令</span>
+              <span class="en-only">Press <kbd>⌘</kbd> + <kbd>V</kbd> in Terminal to paste</span>
+            </div>
+            <div class="hint-pill">
+              <span class="hint-step">03 · LAUNCH</span>
+              <span class="zh-only">按 <kbd>回车 Return</kbd> 自动启动 Blix</span>
+              <span class="en-only">Press <kbd>Return</kbd> — Blix opens right away</span>
+            </div>
+          </div>
+
+          <p class="reassure-note">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <circle cx="12" cy="12" r="9" stroke="#6E6B64" stroke-width="1.6"/>
+              <path d="M12 8V12.5M12 16H12.01" stroke="#9E9A91" stroke-width="1.8" stroke-linecap="round"/>
+            </svg>
+            <span class="zh-only">只需首次执行一次，无需输入开机密码；之后随时可从「启动台」或「应用程序」直接双击打开。</span>
+            <span class="en-only">Only needed once (no admin password required). Future launches open normally from Launchpad or Applications.</span>
+          </p>
+        </section>
+      </div>
+
+      <footer class="footer">
+        <span class="zh-only">Blix · MIT 开源胶片暗房（macOS 14+ Apple Silicon）</span>
+        <span class="en-only">Blix · MIT Open-Source Film Darkroom (macOS 14+ Apple Silicon)</span>
+
+        <nav class="footer-links" aria-label="Blix Links">
+          <a href="https://blixfilm.app" target="_blank" rel="noopener noreferrer">
+            <span class="zh-only">官方网站 blixfilm.app</span>
+            <span class="en-only">Website (blixfilm.app)</span>
+          </a>
+          <span class="footer-sep">·</span>
+          <a href="https://cnb.cool/kaynw/blix" target="_blank" rel="noopener noreferrer">
+            <span class="zh-only">CNB 国内镜像</span>
+            <span class="en-only">CNB Mirror</span>
+          </a>
+          <span class="footer-sep">·</span>
+          <a href="https://github.com/knwgo/blix" target="_blank" rel="noopener noreferrer">GitHub</a>
+        </nav>
+      </footer>
+    </main>
+  </div>
+
+  <script>
+    (function () {
+      var UNLOCK_CMD = 'xattr -cr /Applications/Blix.app && open /Applications/Blix.app';
+      var root = document.documentElement;
+      var langToggle = document.getElementById('langToggle');
+      var copyBtn = document.getElementById('copyBtn');
+      var cmdBox = document.getElementById('cmdBox');
+      var unlockCmdEl = document.getElementById('unlockCmd');
+      var labelZh = document.getElementById('copyLabelZh');
+      var labelEn = document.getElementById('copyLabelEn');
+      var resetTimer = null;
+
+      var LABELS = {
+        idleZh: '一键复制修复并启动命令',
+        idleEn: 'Copy Unlock & Launch Command',
+        copiedZh: '已复制！现在打开「终端」粘贴回车即可',
+        copiedEn: 'Copied! Now open Terminal, paste, and press Return',
+        selectZh: '已选中命令，请按 Cmd + C 复制后粘贴到「终端」',
+        selectEn: 'Command selected — press Cmd + C to copy into Terminal'
+      };
+
+      function setLang(lang) {
+        var next = lang === 'en' ? 'en' : 'zh';
+        root.setAttribute('data-lang', next);
+        root.setAttribute('lang', next === 'en' ? 'en' : 'zh-CN');
+      }
+
+      langToggle.addEventListener('click', function () {
+        var current = root.getAttribute('data-lang') || 'zh';
+        setLang(current === 'zh' ? 'en' : 'zh');
+      });
+
+      function copyViaTextarea(text) {
+        var ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.top = '-9999px';
+        ta.style.left = '-9999px';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        ta.setSelectionRange(0, text.length);
+        var ok = false;
+        try {
+          ok = document.execCommand('copy');
+        } catch (err) {
+          ok = false;
+        }
+        document.body.removeChild(ta);
+        return ok;
+      }
+
+      function selectCodeText() {
+        if (!unlockCmdEl || !window.getSelection || !document.createRange) {
+          return;
+        }
+        var range = document.createRange();
+        range.selectNodeContents(unlockCmdEl);
+        var sel = window.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+
+      function showCopyFeedback(copiedOk) {
+        if (resetTimer) {
+          clearTimeout(resetTimer);
+        }
+        copyBtn.classList.add('is-copied');
+        if (copiedOk) {
+          labelZh.textContent = LABELS.copiedZh;
+          labelEn.textContent = LABELS.copiedEn;
+        } else {
+          labelZh.textContent = LABELS.selectZh;
+          labelEn.textContent = LABELS.selectEn;
+        }
+        resetTimer = setTimeout(function () {
+          copyBtn.classList.remove('is-copied');
+          labelZh.textContent = LABELS.idleZh;
+          labelEn.textContent = LABELS.idleEn;
+        }, 4200);
+      }
+
+      function performCopy() {
+        var isFileUrl = window.location.protocol === 'file:';
+        if (isFileUrl || !navigator.clipboard || !window.isSecureContext) {
+          if (copyViaTextarea(UNLOCK_CMD)) {
+            showCopyFeedback(true);
+            return;
+          }
+        }
+
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+          navigator.clipboard.writeText(UNLOCK_CMD).then(function () {
+            showCopyFeedback(true);
+          }).catch(function () {
+            if (copyViaTextarea(UNLOCK_CMD)) {
+              showCopyFeedback(true);
+            } else {
+              selectCodeText();
+              showCopyFeedback(false);
+            }
+          });
+          return;
+        }
+
+        if (copyViaTextarea(UNLOCK_CMD)) {
+          showCopyFeedback(true);
+        } else {
+          selectCodeText();
+          showCopyFeedback(false);
+        }
+      }
+
+      copyBtn.addEventListener('click', performCopy);
+      cmdBox.addEventListener('click', selectCodeText);
+    })();
+  </script>
+</body>
+</html>

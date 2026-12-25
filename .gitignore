@@ -17,5 +17,6 @@ Vendor/
 .AppleDouble
 .LSOverride
 
-# External reference assets (not required at runtime)
+# External reference assets & local uncompressed master plates (excluded from Git)
 HaldCLUT/
+materials/
