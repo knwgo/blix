@@ -243,7 +243,7 @@ public final class LibRawDecoder: @unchecked Sendable {
             paths.append(exeDir.appendingPathComponent("../Frameworks/\(libName)").standardized.path)
             paths.append(exeDir.appendingPathComponent(libName).path)
 
-            // Walk up from SwiftPM `.build/arm64-apple-macosx/{debug,release}/...` to workspace `Vendor/libraw`
+            // Walk up from SwiftPM `.build/{arm64,x86_64}-apple-macosx/{debug,release}/...` to workspace `Vendor/libraw`
             var cursor = exeDir
             for _ in 0..<6 {
                 paths.append(cursor.appendingPathComponent("Vendor/libraw/\(libName)").path)
@@ -765,11 +765,8 @@ public final class LibRawDecoder: @unchecked Sendable {
         encoder.setBytes(&uniforms, length: MemoryLayout<ConvertUniforms>.stride, index: 1)
         encoder.setTexture(dstTexture, index: 0)
 
-        let w = pipeline.threadExecutionWidth
-        let h = max(1, pipeline.maxTotalThreadsPerThreadgroup / w)
-        let tgSize = MTLSize(width: w, height: h, depth: 1)
-        let gridSize = MTLSize(width: outWidth, height: outHeight, depth: 1)
-        encoder.dispatchThreads(gridSize, threadsPerThreadgroup: tgSize)
+        let disp = RenderEngine.dispatchSizes(for: pipeline, width: outWidth, height: outHeight)
+        encoder.dispatchThreadgroups(disp.groups, threadsPerThreadgroup: disp.threadsPerGroup)
         encoder.endEncoding()
 
         cmdBuf.commit()

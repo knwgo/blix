@@ -551,10 +551,17 @@ public enum ShaderSource {
 
     // MARK: - Main Compute Kernel
 
+    inline float4 sampleCurve1D(texture1d<float, access::read> curveTex, float x) {
+        float pos = clamp(x, 0.0f, 1.0f) * 1023.0f;
+        uint i0 = min(uint(pos), 1023u);
+        uint i1 = min(i0 + 1u, 1023u);
+        return mix(curveTex.read(i0), curveTex.read(i1), pos - float(i0));
+    }
+
     kernel void blix_process(
         texture2d<float, access::sample> srcTex [[texture(0)]],
         texture2d<float, access::write> dstTex [[texture(1)]],
-        texture1d<float, access::sample> curveTex [[texture(2)]],
+        texture1d<float, access::read> curveTex [[texture(2)]],
         texture3d<float, access::read> lutTex [[texture(3)]],
         texture2d<float, access::sample> leakTex [[texture(4)]],
         constant ProcessUniforms& u [[buffer(0)]],
@@ -880,14 +887,14 @@ public enum ShaderSource {
         float3 srgbClamped = clamp(srgbFull, 0.0f, 1.0f);
         float3 gamutDelta = srgbFull - srgbClamped;
 
-        // Curves (1D LUT: R, G, B, Master with half-texel center alignment + linear gamut continuation)
-        float mR = curveTex.sample(linearSampler, (srgbClamped.r * 1023.0f + 0.5f) / 1024.0f).a;
-        float mG = curveTex.sample(linearSampler, (srgbClamped.g * 1023.0f + 0.5f) / 1024.0f).a;
-        float mB = curveTex.sample(linearSampler, (srgbClamped.b * 1023.0f + 0.5f) / 1024.0f).a;
+        // Curves (1D LUT: R, G, B, Master with exact 32-bit float interpolation + linear gamut continuation)
+        float mR = sampleCurve1D(curveTex, srgbClamped.r).a;
+        float mG = sampleCurve1D(curveTex, srgbClamped.g).a;
+        float mB = sampleCurve1D(curveTex, srgbClamped.b).a;
         float3 curvedRGB = float3(
-            curveTex.sample(linearSampler, (clamp(mR, 0.0f, 1.0f) * 1023.0f + 0.5f) / 1024.0f).r,
-            curveTex.sample(linearSampler, (clamp(mG, 0.0f, 1.0f) * 1023.0f + 0.5f) / 1024.0f).g,
-            curveTex.sample(linearSampler, (clamp(mB, 0.0f, 1.0f) * 1023.0f + 0.5f) / 1024.0f).b
+            sampleCurve1D(curveTex, mR).r,
+            sampleCurve1D(curveTex, mG).g,
+            sampleCurve1D(curveTex, mB).b
         );
         float3 srgb = curvedRGB + gamutDelta;
 

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Builds unmodified LibRaw (LGPL 2.1 / CDDL 1.0) as libraw_r.dylib and
-# Blix's MIT-licensed C bridge libblix_libraw.dylib for macOS arm64.
+# Blix's MIT-licensed C bridge libblix_libraw.dylib as macOS Universal 2 (arm64 + x86_64).
 # Uses only Apple Command Line Tools (clang++) and macOS system zlib (-lz).
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -21,11 +21,19 @@ LIBRAW_DYLIB="$OUT_DIR/libraw_r.dylib"
 BRIDGE_DYLIB="$OUT_DIR/libblix_libraw.dylib"
 
 BRIDGE_HASH="$(shasum -a 256 "$BRIDGE_SRC" | awk '{print $1}')"
-EXPECTED_STAMP="${LIBRAW_VERSION}:${LIBRAW_SHA256}:${BRIDGE_HASH}"
+EXPECTED_STAMP="${LIBRAW_VERSION}:${LIBRAW_SHA256}:${BRIDGE_HASH}:universal-arm64-x86_64"
 
-if [[ "${1:-}" != "--force" && -f "$LIBRAW_DYLIB" && -f "$BRIDGE_DYLIB" && -f "$STAMP_FILE" ]]; then
+has_universal_slices() {
+    local bin="$1"
+    [[ -f "$bin" ]] || return 1
+    local archs
+    archs="$(lipo -archs "$bin" 2>/dev/null || true)"
+    [[ " $archs " == *" arm64 "* && " $archs " == *" x86_64 "* ]]
+}
+
+if [[ "${1:-}" != "--force" && -f "$STAMP_FILE" ]] && has_universal_slices "$LIBRAW_DYLIB" && has_universal_slices "$BRIDGE_DYLIB"; then
     if [[ "$(cat "$STAMP_FILE")" == "$EXPECTED_STAMP" ]]; then
-        echo "LibRaw ${LIBRAW_VERSION} dylibs up to date at $OUT_DIR"
+        echo "LibRaw ${LIBRAW_VERSION} universal dylibs up to date at $OUT_DIR"
         exit 0
     fi
 fi
@@ -53,10 +61,11 @@ if [[ ! -d "$SRC_DIR" ]]; then
 fi
 
 NCPU="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
-COMMON_CXXFLAGS="-O3 -arch arm64 -mmacosx-version-min=14.0 -fPIC -DUSE_ZLIB -I. -w"
+COMMON_CXXFLAGS="-O3 -arch arm64 -arch x86_64 -mmacosx-version-min=14.0 -fPIC -DUSE_ZLIB -I. -w"
 
-if [[ ! -f "$LIBRAW_DYLIB" || "${1:-}" == "--force" ]]; then
-    echo "Compiling LibRaw ${LIBRAW_VERSION} (libraw_r.dylib, arm64, -j${NCPU})..."
+if [[ "${1:-}" == "--force" ]] || ! has_universal_slices "$LIBRAW_DYLIB"; then
+    echo "Compiling LibRaw ${LIBRAW_VERSION} (libraw_r.dylib, arm64 + x86_64, -j${NCPU})..."
+    rm -rf "$SRC_DIR/object" "$SRC_DIR/lib"
     mkdir -p "$SRC_DIR/object" "$SRC_DIR/lib"
     (
         cd "$SRC_DIR"
@@ -64,7 +73,7 @@ if [[ ! -f "$LIBRAW_DYLIB" || "${1:-}" == "--force" ]]; then
             CC="clang" \
             CXX="clang++" \
             CFLAGS="$COMMON_CXXFLAGS" >/dev/null
-        clang++ -shared -arch arm64 -mmacosx-version-min=14.0 \
+        clang++ -shared -arch arm64 -arch x86_64 -mmacosx-version-min=14.0 \
             -Wl,-install_name,@rpath/libraw_r.dylib \
             -o "$LIBRAW_DYLIB" \
             object/*.mt.o -lz
@@ -72,8 +81,8 @@ if [[ ! -f "$LIBRAW_DYLIB" || "${1:-}" == "--force" ]]; then
     codesign --force --sign - "$LIBRAW_DYLIB" >/dev/null 2>&1 || true
 fi
 
-echo "Compiling Blix LibRaw bridge (libblix_libraw.dylib)..."
-clang++ -std=c++17 -O3 -arch arm64 -mmacosx-version-min=14.0 \
+echo "Compiling Blix LibRaw bridge (libblix_libraw.dylib, arm64 + x86_64)..."
+clang++ -std=c++17 -O3 -arch arm64 -arch x86_64 -mmacosx-version-min=14.0 \
     -shared -fPIC -fvisibility=hidden \
     -I"$SRC_DIR" \
     -Wl,-install_name,@rpath/libblix_libraw.dylib \
@@ -92,4 +101,5 @@ cp -f "$SRC_DIR/LICENSE.CDDL" "$OUT_DIR/LICENSE.CDDL"
 
 printf "%s" "$EXPECTED_STAMP" > "$STAMP_FILE"
 ls -lh "$LIBRAW_DYLIB" "$BRIDGE_DYLIB"
-echo "Built LibRaw ${LIBRAW_VERSION} successfully."
+lipo -info "$LIBRAW_DYLIB" "$BRIDGE_DYLIB"
+echo "Built Universal LibRaw ${LIBRAW_VERSION} successfully."

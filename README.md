@@ -4,12 +4,12 @@
   <p><strong>简体中文</strong> ｜ <a href="README_EN.md">English</a></p>
   <p>原生 macOS 胶片暗房应用——专为相机 RAW 原片打造的选片、胶片调色与暗房冲印体验。</p>
   <p>
-    <code>macOS 14.0+ (Apple Silicon)</code> · <code>Swift &amp; Metal 原生</code> · <code>69 款内置胶片</code> · <code>免费开源 MIT</code>
+    <code>macOS 14.0+ (Apple 芯片 &amp; Intel)</code> · <code>Swift &amp; Metal 原生</code> · <code>69 款内置胶片</code> · <code>免费开源 MIT</code>
   </p>
   <p>
     <a href="https://blixfilm.app"><strong>官方网站（blixfilm.app）</strong></a>
     &nbsp;｜&nbsp;
-    <a href="https://cnb.cool/kaynw/blix/-/releases/latest/download/Blix-macos-arm64.dmg"><strong>国内高速直链下载（.dmg）</strong></a>
+    <a href="https://cnb.cool/kaynw/blix/-/releases/latest/download/Blix-macos-universal.dmg"><strong>国内高速直链下载（.dmg）</strong></a>
     &nbsp;｜&nbsp;
     <a href="https://github.com/knwgo/blix/releases/latest"><strong>GitHub Releases</strong></a>
   </p>
@@ -23,8 +23,8 @@
 
 ### 方式一：安装包下载（推荐）
 
-1. 前往官网 [**blixfilm.app**](https://blixfilm.app)，或直接点击下载最新安装包：[**国内高速直链（CNB .dmg）**](https://cnb.cool/kaynw/blix/-/releases/latest/download/Blix-macos-arm64.dmg) ｜ [**海外直链（GitHub .dmg）**](https://github.com/knwgo/blix/releases/latest/download/Blix-macos-arm64.dmg)（历史版本与校验码见 [CNB Releases](https://cnb.cool/kaynw/blix/-/releases) / [GitHub Releases](https://github.com/knwgo/blix/releases/latest)）。
-2. 双击打开 `Blix-macos-arm64.dmg`，将 `Blix` 拖入右侧「Applications（应用程序）」文件夹。
+1. 前往官网 [**blixfilm.app**](https://blixfilm.app)，或直接点击下载最新安装包：[**国内高速直链（CNB .dmg）**](https://cnb.cool/kaynw/blix/-/releases/latest/download/Blix-macos-universal.dmg) ｜ [**海外直链（GitHub .dmg）**](https://github.com/knwgo/blix/releases/latest/download/Blix-macos-universal.dmg)（历史版本与校验码见 [CNB Releases](https://cnb.cool/kaynw/blix/-/releases) / [GitHub Releases](https://github.com/knwgo/blix/releases/latest)）。
+2. 双击打开 `Blix-macos-universal.dmg`，将 `Blix` 拖入右侧「Applications（应用程序）」文件夹。
 
 > [!IMPORTANT]
 > **首次打开必看**：应用免费开源、暂未购买 Apple 开发者公证，首次打开时 macOS 可能会提示<strong>「已损坏，无法打开」</strong>或<strong>「无法验证开发者」</strong>。可双击安装包内的 `首次打不开点我.html` 查看指引并一键复制修复命令，或打开系统自带的<strong>「终端（Terminal）」</strong>，复制粘贴下面这行命令并按回车，即可自动解除限制并启动 Blix：
@@ -113,7 +113,7 @@ curl -fsSL https://blixfilm.app/install.sh | bash
 
 ## 技术栈与从源码构建
 
-使用 **Swift**、**SwiftUI**、**Metal** 与 **Core Image** 原生构建（搭配按需动态加载的 **LibRaw 0.22** 新机身 RAW 兜底库，构建时由 Apple Command Line Tools 自动编译，无需 Homebrew），支持 macOS 14.0+（Apple Silicon）。
+使用 **Swift**、**SwiftUI**、**Metal** 与 **Core Image** 原生构建（搭配按需动态加载的 **LibRaw 0.22** 新机身 RAW 兜底库，构建时由 Apple Command Line Tools 自动编译，无需 Homebrew），支持 macOS 14.0+（Apple 芯片与 Intel 通用二进制）。
 
 ```bash
 git clone https://cnb.cool/kaynw/blix.git

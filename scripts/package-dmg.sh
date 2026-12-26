@@ -4,13 +4,13 @@ set -euo pipefail
 if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
     echo "Usage: ./scripts/package-dmg.sh [APP_PATH] [OUTPUT_DMG]"
     echo "  APP_PATH    Path to Blix.app bundle (default: ./Blix.app)"
-    echo "  OUTPUT_DMG  Destination .dmg file   (default: ./Blix-macos-arm64.dmg)"
+    echo "  OUTPUT_DMG  Destination .dmg file   (default: ./Blix-macos-universal.dmg)"
     exit 0
 fi
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_PATH="${1:-./Blix.app}"
-OUTPUT_DMG="${2:-./Blix-macos-arm64.dmg}"
+OUTPUT_DMG="${2:-./Blix-macos-universal.dmg}"
 GUIDE_HTML="$ROOT_DIR/scripts/dmg-guide.html"
 GUIDE_FILENAME="首次打不开点我.html"
 VOL_NAME="Blix"

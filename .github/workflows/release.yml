@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release version tag (e.g. v0.0.5)'
+        description: 'Release version tag (e.g. v0.0.6)'
         required: true
-        default: 'v0.0.5'
+        default: 'v0.0.6'
 
 permissions:
   contents: write
@@ -33,21 +33,31 @@ jobs:
       - name: Build LibRaw fallback library
         run: ./scripts/build-libraw.sh
 
-      - name: Run verification suite
-        run: swift run blix-verify
+      - name: Run verification suite (arm64 & x86_64)
+        run: |
+          swift run blix-verify
+          swift build --triple x86_64-apple-macosx14.0 --product blix-verify
+          if arch -x86_64 /usr/bin/true 2>/dev/null; then
+            X86_VERIFY="$(swift build --triple x86_64-apple-macosx14.0 --show-bin-path)/blix-verify"
+            arch -x86_64 "$X86_VERIFY"
+          else
+            echo "Rosetta 2 not installed on runner; verified x86_64 compilation cleanly."
+          fi
 
-      - name: Build and package Blix.app
+      - name: Build and package Universal Blix.app
         env:
           TAG_NAME: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
           VERSION="${TAG_NAME#v}"
           APP_VERSION="$VERSION" ./scripts/build-app.sh
 
-          FIXED_DMG="Blix-macos-arm64.dmg"
-          VERSIONED_DMG="blix-${TAG_NAME}-macos-arm64.dmg"
-          ARCHIVE="blix-${TAG_NAME}-macos-arm64.zip"
+          FIXED_DMG="Blix-macos-universal.dmg"
+          LEGACY_FIXED_DMG="Blix-macos-arm64.dmg"
+          VERSIONED_DMG="blix-${TAG_NAME}-macos-universal.dmg"
+          ARCHIVE="blix-${TAG_NAME}-macos-universal.zip"
 
           ./scripts/package-dmg.sh Blix.app "$FIXED_DMG"
+          cp "$FIXED_DMG" "$LEGACY_FIXED_DMG"
           cp "$FIXED_DMG" "$VERSIONED_DMG"
           shasum -a 256 "$VERSIONED_DMG" > "${VERSIONED_DMG}.sha256"
 
@@ -57,6 +67,7 @@ jobs:
           {
             echo "TAG_NAME=$TAG_NAME"
             echo "FIXED_DMG=$FIXED_DMG"
+            echo "LEGACY_FIXED_DMG=$LEGACY_FIXED_DMG"
             echo "VERSIONED_DMG=$VERSIONED_DMG"
             echo "ARCHIVE=$ARCHIVE"
           } >> "$GITHUB_ENV"
@@ -69,6 +80,7 @@ jobs:
           generate_release_notes: true
           files: |
             ${{ env.FIXED_DMG }}
+            ${{ env.LEGACY_FIXED_DMG }}
             ${{ env.VERSIONED_DMG }}
             ${{ env.VERSIONED_DMG }}.sha256
             ${{ env.ARCHIVE }}
@@ -105,6 +117,7 @@ jobs:
             --body-file release_notes.md \
             --target-commitish "$(git rev-parse HEAD)" \
             --asset "${FIXED_DMG}" \
+            --asset "${LEGACY_FIXED_DMG}" \
             --asset "${VERSIONED_DMG}" \
             --asset "${VERSIONED_DMG}.sha256" \
             --asset "${ARCHIVE}" \

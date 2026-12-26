@@ -237,6 +237,7 @@ public final class JPEGExporter: @unchecked Sendable {
             params: params,
             lut: lut,
             targetMaxLongEdge: maxTargetEdge,
+            storageMode: .private,
             blindRecipe: blindRecipe,
             grainPhysics: grainPhysics,
             grainSeed: grainSeed

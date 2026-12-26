@@ -138,6 +138,30 @@ struct VerifyRunner {
                 && rawFrame.rawRebateStamp(iso: nil) == "RAW",
             "FilmFrame.rawRebateStamp formats uppercase RAW format + EXIF ISO cleanly"
         )
+        // Cross-arch IEEE-754 HalfFloat codec validation
+        for sample: Float in [-0.468, -0.18, 0.0, 0.0001, 0.04, 0.18, 0.5, 1.0, 2.6, 12.0, 65504.0] {
+            let bits = HalfFloat.toBits(sample)
+            let rt = HalfFloat.toFloat(bits)
+            try check(abs(rt - sample) <= max(1e-3, abs(sample) * 1e-3), "HalfFloat round-trip for \(sample) -> \(rt)")
+        }
+        try check(HalfFloat.toFloat(HalfFloat.toBits(Float.infinity)).isInfinite && HalfFloat.toFloat(HalfFloat.toBits(Float.nan)).isNaN,
+                  "HalfFloat preserves Inf and NaN")
+        #if arch(arm64)
+        for u in 0...Int(UInt16.max) {
+            let bits = UInt16(u)
+            let hw = Float(Swift.Float16(bitPattern: bits))
+            let sw = HalfFloat.toFloat(bits)
+            if hw.isNaN {
+                try check(sw.isNaN, "HalfFloat NaN mismatch at 0x\(String(bits, radix: 16))")
+            } else {
+                try check(sw.bitPattern == hw.bitPattern, "HalfFloat toFloat mismatch at 0x\(String(bits, radix: 16)): \(sw) vs \(hw)")
+                let rtBits = HalfFloat.toBits(hw)
+                let hwBits = Swift.Float16(hw).bitPattern
+                try check(rtBits == hwBits, "HalfFloat toBits mismatch at 0x\(String(bits, radix: 16)): \(rtBits) vs \(hwBits)")
+            }
+        }
+        #endif
+
         if LibRawDecoder.shared.isAvailable {
             let ver = LibRawDecoder.shared.versionString ?? ""
             try check(ver.hasPrefix("0.22"), "LibRaw dynamic bridge loaded expected 0.22.x release (got '\(ver)')")
@@ -311,9 +335,9 @@ struct VerifyRunner {
             hdrDesc.usage = [.shaderRead]
             let hdrTex = engine.device.makeTexture(descriptor: hdrDesc)!
             var rawPixels = [UInt16](repeating: 0, count: w * h * 4)
-            let ridgeVal = Float16(2.6).bitPattern
-            let grooveVal = Float16(1.4).bitPattern
-            let oneVal = Float16(1.0).bitPattern
+            let ridgeVal = HalfFloat.toBits(2.6)
+            let grooveVal = HalfFloat.toBits(1.4)
+            let oneVal = HalfFloat.toBits(1.0)
             for y in 0..<h {
                 for x in 0..<w {
                     let idx = (y * w + x) * 4
@@ -334,8 +358,8 @@ struct VerifyRunner {
 
             let ridgeIdx = (32 * w + 16) * 4
             let grooveIdx = (32 * w + 48) * 4
-            let ridgeOut = Float(Float16(bitPattern: outPixels[ridgeIdx]))
-            let grooveOut = Float(Float16(bitPattern: outPixels[grooveIdx]))
+            let ridgeOut = HalfFloat.toFloat(outPixels[ridgeIdx])
+            let grooveOut = HalfFloat.toFloat(outPixels[grooveIdx])
             try check(ridgeOut < 0.98 && grooveOut < 0.98, "HDR highlights recovered below clipping (ridge=\(ridgeOut), groove=\(grooveOut))")
             try check(ridgeOut > grooveOut + 0.02, "HDR highlight detail separated monotonically (ridge=\(ridgeOut) > groove=\(grooveOut))")
             print("[PASS] 7. HDR Highlight Recovery (ridge=\(String(format: "%.3f", ridgeOut)) > groove=\(String(format: "%.3f", grooveOut)))")
@@ -350,7 +374,7 @@ struct VerifyRunner {
                 desc.usage = [.shaderRead]
                 let tex = engine.device.makeTexture(descriptor: desc)!
                 var px = [UInt16](repeating: 0, count: w * h * 4)
-                let rh = Float16(r).bitPattern, gh = Float16(g).bitPattern, bh = Float16(b).bitPattern, ah = Float16(1.0).bitPattern
+                let rh = HalfFloat.toBits(r), gh = HalfFloat.toBits(g), bh = HalfFloat.toBits(b), ah = HalfFloat.toBits(1.0)
                 for i in stride(from: 0, to: px.count, by: 4) {
                     px[i] = rh; px[i + 1] = gh; px[i + 2] = bh; px[i + 3] = ah
                 }
@@ -363,7 +387,7 @@ struct VerifyRunner {
                 let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: width, height: height, mipmapped: false)
                 desc.usage = [.shaderRead]
                 let tex = engine.device.makeTexture(descriptor: desc)!
-                let hv = Float16(v).bitPattern, ah = Float16(1.0).bitPattern
+                let hv = HalfFloat.toBits(v), ah = HalfFloat.toBits(1.0)
                 var row = [UInt16](repeating: 0, count: width * 4)
                 for i in stride(from: 0, to: row.count, by: 4) { row[i] = hv; row[i + 1] = hv; row[i + 2] = hv; row[i + 3] = ah }
                 for y in 0..<height {
@@ -380,14 +404,14 @@ struct VerifyRunner {
                 let n = px.count / 4
                 var sum: Float = 0
                 for i in stride(from: 0, to: px.count, by: 4) {
-                    let r = Float(Float16(bitPattern: px[i]))
+                    let r = HalfFloat.toFloat(px[i])
                     try check(!r.isNaN, nanLabel)
                     sum += r
                 }
                 let mean = sum / Float(n)
                 var v: Float = 0
                 for i in stride(from: 0, to: px.count, by: 4) {
-                    let d = Float(Float16(bitPattern: px[i])) - mean
+                    let d = HalfFloat.toFloat(px[i]) - mean
                     v += d * d
                 }
                 return (mean, sqrt(v / Float(n)))
@@ -396,7 +420,7 @@ struct VerifyRunner {
                 var px = [UInt16](repeating: 0, count: w * h * 4)
                 tex.getBytes(&px, bytesPerRow: w * 8, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
                 let idx = (32 * w + 32) * 4
-                return (Float(Float16(bitPattern: px[idx])), Float(Float16(bitPattern: px[idx + 1])), Float(Float16(bitPattern: px[idx + 2])))
+                return (HalfFloat.toFloat(px[idx]), HalfFloat.toFloat(px[idx + 1]), HalfFloat.toFloat(px[idx + 2]))
             }
 
             // 8a. Shadows lift deep shadow without washing out midtones
@@ -472,7 +496,7 @@ struct VerifyRunner {
             var vigPx = [UInt16](repeating: 0, count: w * h * 4)
             vigTex.getBytes(&vigPx, bytesPerRow: w * 8, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
             let cornerIdx = (2 * w + 2) * 4
-            let vigCorner = Float(Float16(bitPattern: vigPx[cornerIdx]))
+            let vigCorner = HalfFloat.toFloat(vigPx[cornerIdx])
             try check(abs(vigCenter - lumaBase) < 0.02, "Vignette preserves center (\(lumaBase) vs \(vigCenter))")
             try check(vigCorner < vigCenter - 0.12, "Vignette darkens corner (\(vigCorner) < \(vigCenter))")
 
@@ -488,12 +512,12 @@ struct VerifyRunner {
             let edgeSize = 128
             let edgeDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: edgeSize, height: edgeSize, mipmapped: false)
             edgeDesc.usage = [.shaderRead]
-            edgeDesc.storageMode = .shared
+            edgeDesc.storageMode = engine.device.hasUnifiedMemory ? .shared : .managed
             let edgeTex = try XCTUnwrapCompat(engine.device.makeTexture(descriptor: edgeDesc))
             var edgeBytes = [UInt16](repeating: 0, count: edgeSize * edgeSize * 4)
-            let leftF16 = Float16(0.04).bitPattern
-            let rightF16 = Float16(0.35).bitPattern
-            let oneF16 = Float16(1.0).bitPattern
+            let leftF16 = HalfFloat.toBits(0.04)
+            let rightF16 = HalfFloat.toBits(0.35)
+            let oneF16 = HalfFloat.toBits(1.0)
             for y in 0..<edgeSize {
                 for x in 0..<edgeSize {
                     let val = x < (edgeSize / 2) ? leftF16 : rightF16
@@ -511,7 +535,7 @@ struct VerifyRunner {
             func readRowLuma(_ tex: MTLTexture, y: Int) -> [Float] {
                 var px = [UInt16](repeating: 0, count: edgeSize * 4)
                 tex.getBytes(&px, bytesPerRow: edgeSize * 8, from: MTLRegionMake2D(0, y, edgeSize, 1), mipmapLevel: 0)
-                return (0..<edgeSize).map { Float(Float16(bitPattern: px[$0 * 4])) }
+                return (0..<edgeSize).map { HalfFloat.toFloat(px[$0 * 4]) }
             }
 
             for clarVal: Float in [1.0, -1.0] {
@@ -540,7 +564,7 @@ struct VerifyRunner {
             let hiW = 4096, hiH = 32
             let hiDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: hiW, height: hiH, mipmapped: false)
             hiDesc.usage = [.shaderRead]
-            hiDesc.storageMode = .shared
+            hiDesc.storageMode = engine.device.hasUnifiedMemory ? .shared : .managed
             let hiEdgeTex = try XCTUnwrapCompat(engine.device.makeTexture(descriptor: hiDesc))
             var hiBytes = [UInt16](repeating: 0, count: hiW * hiH * 4)
             for y in 0..<hiH {
@@ -556,7 +580,7 @@ struct VerifyRunner {
             let hiDesharpOut = try engine.render(source: hiEdgeTex, params: desharpParams, lut: nil)
             var hiRowPx = [UInt16](repeating: 0, count: hiW * 4)
             hiDesharpOut.getBytes(&hiRowPx, bytesPerRow: hiW * 8, from: MTLRegionMake2D(0, hiH / 2, hiW, 1), mipmapLevel: 0)
-            let hiRow = (0..<hiW).map { Float(Float16(bitPattern: hiRowPx[$0 * 4])) }
+            let hiRow = (0..<hiW).map { HalfFloat.toFloat(hiRowPx[$0 * 4]) }
             for x in (hiW / 2 - 20)..<(hiW / 2 + 20) {
                 try check(hiRow[x] <= hiRow[x + 1] + 1e-4,
                           "High-res 4096px De-sharpen -1.0 must be strictly monotonic without grid ghosting at x=\(x)")
@@ -565,8 +589,8 @@ struct VerifyRunner {
             // Mid-frequency stripe texture (6px bars: 0.14 vs 0.24 linear) verifying both +1.0 and -1.0 Clarity work
             let stripeTex = try XCTUnwrapCompat(engine.device.makeTexture(descriptor: edgeDesc))
             var stripeBytes = [UInt16](repeating: 0, count: edgeSize * edgeSize * 4)
-            let loBar = Float16(0.14).bitPattern
-            let hiBar = Float16(0.24).bitPattern
+            let loBar = HalfFloat.toBits(0.14)
+            let hiBar = HalfFloat.toBits(0.24)
             for y in 0..<edgeSize {
                 for x in 0..<edgeSize {
                     let val = ((x / 6) % 2 == 0) ? loBar : hiBar
@@ -620,7 +644,7 @@ struct VerifyRunner {
                 d.usage = [.shaderRead]
                 let t = try XCTUnwrapCompat(engine.device.makeTexture(descriptor: d))
                 var px = [UInt16](repeating: 0, count: vw * vh * 4)
-                let g16 = Float16(0.18).bitPattern
+                let g16 = HalfFloat.toBits(0.18)
                 for i in stride(from: 0, to: px.count, by: 4) {
                     px[i] = g16; px[i + 1] = g16; px[i + 2] = g16; px[i + 3] = oneF16
                 }
@@ -628,8 +652,8 @@ struct VerifyRunner {
                 let out = try engine.render(source: t, params: vigParams, lut: nil)
                 var outPx = [UInt16](repeating: 0, count: vw * vh * 4)
                 out.getBytes(&outPx, bytesPerRow: vw * 8, from: MTLRegionMake2D(0, 0, vw, vh), mipmapLevel: 0)
-                let cVal = Float(Float16(bitPattern: outPx[((vh / 2) * vw + (vw / 2)) * 4]))
-                let kVal = Float(Float16(bitPattern: outPx[0]))
+                let cVal = HalfFloat.toFloat(outPx[((vh / 2) * vw + (vw / 2)) * 4])
+                let kVal = HalfFloat.toFloat(outPx[0])
                 return kVal / max(cVal, 1e-4)
             }
             let vigRatio1x1 = try vignetteCornerRatio(width: 128, height: 128)
@@ -645,8 +669,8 @@ struct VerifyRunner {
             // 8m. Positive Sharpness suppresses flat-wall micro-noise while boosting real edges
             let flatNoiseTex = try XCTUnwrapCompat(engine.device.makeTexture(descriptor: edgeDesc))
             var noiseBytes = [UInt16](repeating: 0, count: edgeSize * edgeSize * 4)
-            let nLo = Float16(0.180).bitPattern
-            let nHi = Float16(0.181).bitPattern
+            let nLo = HalfFloat.toBits(0.180)
+            let nHi = HalfFloat.toBits(0.181)
             for y in 0..<edgeSize {
                 for x in 0..<edgeSize {
                     let v = ((x + y) % 2 == 0) ? nLo : nHi
@@ -724,9 +748,9 @@ struct VerifyRunner {
                     out.getBytes(&px, bytesPerRow: w * 8, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
                     var peakChannelDelta: Float = 0
                     for i in stride(from: 0, to: px.count, by: 4) {
-                        let r = Float(Float16(bitPattern: px[i]))
-                        let g = Float(Float16(bitPattern: px[i + 1]))
-                        let b = Float(Float16(bitPattern: px[i + 2]))
+                        let r = HalfFloat.toFloat(px[i])
+                        let g = HalfFloat.toFloat(px[i + 1])
+                        let b = HalfFloat.toFloat(px[i + 2])
                         try check(!r.isNaN && !g.isNaN && !b.isNaN, "LightLeak seed \(s) must not produce NaN")
                         let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
                         try check(lum >= lumaBase - 0.02, "LightLeak seed \(s) must be strictly additive (no black-bar NaN artifact: \(lum) < \(lumaBase))")
@@ -782,9 +806,9 @@ struct VerifyRunner {
             var coreGOverR: [Float] = []
             var edgeGOverR: [Float] = []
             for i in stride(from: 0, to: physPx.count, by: 4) {
-                let r = Float(Float16(bitPattern: physPx[i]))
-                let g = Float(Float16(bitPattern: physPx[i + 1]))
-                let b = Float(Float16(bitPattern: physPx[i + 2]))
+                let r = HalfFloat.toFloat(physPx[i])
+                let g = HalfFloat.toFloat(physPx[i + 1])
+                let b = HalfFloat.toFloat(physPx[i + 2])
                 let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
                 if lum > 0.85 && r > 0.90 {
                     coreGOverR.append(g / max(r, 1e-4))
@@ -817,16 +841,16 @@ struct VerifyRunner {
             var minPhysLum: Float = 999
             var maxPhysLum: Float = -999
             for i in stride(from: 0, to: lgPx.count, by: 4) {
-                let r0 = Float(Float16(bitPattern: physBigPx[i]))
-                let g0 = Float(Float16(bitPattern: physBigPx[i + 1]))
-                let b0 = Float(Float16(bitPattern: physBigPx[i + 2]))
+                let r0 = HalfFloat.toFloat(physBigPx[i])
+                let g0 = HalfFloat.toFloat(physBigPx[i + 1])
+                let b0 = HalfFloat.toFloat(physBigPx[i + 2])
                 let lum0 = 0.2126 * r0 + 0.7152 * g0 + 0.0722 * b0
                 if lum0 < minPhysLum { minPhysLum = lum0 }
                 if lum0 > maxPhysLum { maxPhysLum = lum0 }
                 if lum0 > lumaBase + 0.10 && lum0 < 0.80 {
-                    let r1 = Float(Float16(bitPattern: lgPx[i]))
-                    let g1 = Float(Float16(bitPattern: lgPx[i + 1]))
-                    let b1 = Float(Float16(bitPattern: lgPx[i + 2]))
+                    let r1 = HalfFloat.toFloat(lgPx[i])
+                    let g1 = HalfFloat.toFloat(lgPx[i + 1])
+                    let b1 = HalfFloat.toFloat(lgPx[i + 2])
                     let d = Double(0.2126 * (r1 - r0) + 0.7152 * (g1 - g0) + 0.0722 * (b1 - b0))
                     leakDiffSq += d * d
                     leakDiffN += 1
@@ -865,9 +889,9 @@ struct VerifyRunner {
                 for x in 0..<256 {
                     var acc: Float = 0
                     for dy in 0..<2 { for dx in 0..<2 {
-                        acc += Float(Float16(bitPattern: grainPx[((y * 2 + dy) * 512 + x * 2 + dx) * 4]))
+                        acc += HalfFloat.toFloat(grainPx[((y * 2 + dy) * 512 + x * 2 + dx) * 4])
                     } }
-                    boxed[(y * 256 + x) * 4] = Float16(acc / 4).bitPattern
+                    boxed[(y * 256 + x) * 4] = HalfFloat.toBits(acc / 4)
                 }
             }
             let boxedStd = try patchStats(boxed, nanLabel: "Boxed grain must not be NaN").stdR
@@ -912,9 +936,9 @@ struct VerifyRunner {
             var sumCrossDiff: Float = 0
             let seedPxCount = 128 * 128
             for i in stride(from: 0, to: gSeedA1.count, by: 4) {
-                let a1 = Float(Float16(bitPattern: gSeedA1[i]))
-                let a2 = Float(Float16(bitPattern: gSeedA2[i]))
-                let b1 = Float(Float16(bitPattern: gSeedB[i]))
+                let a1 = HalfFloat.toFloat(gSeedA1[i])
+                let a2 = HalfFloat.toFloat(gSeedA2[i])
+                let b1 = HalfFloat.toFloat(gSeedB[i])
                 maxSameDiff = max(maxSameDiff, abs(a1 - a2))
                 sumCrossDiff += abs(a1 - b1)
             }
@@ -931,8 +955,8 @@ struct VerifyRunner {
                 var diffCount = 0
                 for py in 0..<size {
                     for px in 0..<(size - 1) {
-                        let a = Float(Float16(bitPattern: patch[(py * size + px) * 4]))
-                        let b = Float(Float16(bitPattern: patch[(py * size + px + 1) * 4]))
+                        let a = HalfFloat.toFloat(patch[(py * size + px) * 4])
+                        let b = HalfFloat.toFloat(patch[(py * size + px + 1) * 4])
                         let d = a - b
                         diffSqSum += d * d
                         diffCount += 1
@@ -1023,8 +1047,8 @@ struct VerifyRunner {
             specDesc.usage = [.shaderRead]
             let specTex = try XCTUnwrapCompat(engine.device.makeTexture(descriptor: specDesc))
             var specBytes = [UInt16](repeating: 0, count: specW * specH * 4)
-            let darkBg16 = Float16(0.02).bitPattern
-            let brightWire16 = Float16(1.20).bitPattern
+            let darkBg16 = HalfFloat.toBits(0.02)
+            let brightWire16 = HalfFloat.toBits(1.20)
             // x = 1020..1021 sits deliberately between 512px single-tap centers (which fall at x = 2, 6, 10, ..., 1018, 1022)
             for y in 0..<specH {
                 for x in 0..<specW {
@@ -1042,8 +1066,8 @@ struct VerifyRunner {
             try check(thinHaloOut.mipmapLevelCount > 5, "generateMipmaps: true builds full mipmap chain (\(thinHaloOut.mipmapLevelCount) levels)")
             var haloRowPx = [UInt16](repeating: 0, count: specW * 4)
             thinHaloOut.getBytes(&haloRowPx, bytesPerRow: specW * 8, from: MTLRegionMake2D(0, specH / 2, specW, 1), mipmapLevel: 0)
-            let haloNeighborR = Float(Float16(bitPattern: haloRowPx[1026 * 4]))
-            let haloNeighborB = Float(Float16(bitPattern: haloRowPx[1026 * 4 + 2]))
+            let haloNeighborR = HalfFloat.toFloat(haloRowPx[1026 * 4])
+            let haloNeighborB = HalfFloat.toFloat(haloRowPx[1026 * 4 + 2])
             try check(haloNeighborR > haloNeighborB + 0.025,
                       "Area-prefiltered halation_extract captures off-grid 2px specular wire (\(haloNeighborR) vs \(haloNeighborB))")
 
@@ -1054,7 +1078,7 @@ struct VerifyRunner {
             var stPx = [UInt16](repeating: 0, count: w * h * 4)
             straightOut.getBytes(&stPx, bytesPerRow: w * 8, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
             for (cx, cy) in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)] {
-                let cVal = Float(Float16(bitPattern: stPx[(cy * w + cx) * 4]))
+                let cVal = HalfFloat.toFloat(stPx[(cy * w + cx) * 4])
                 try check(cVal > 0.35, "Straighten 12° corner (\(cx),\(cy)) must be auto-inscribed with zero black border (got \(cVal))")
             }
             let straightHist = engine.computeHistogram(from: straightOut)
@@ -1069,7 +1093,7 @@ struct VerifyRunner {
             silDesc.usage = [.shaderRead]
             let silTex = try XCTUnwrapCompat(engine.device.makeTexture(descriptor: silDesc))
             var silBytes = [UInt16](repeating: 0, count: 128 * 128 * 4)
-            let mid16 = Float16(0.22).bitPattern
+            let mid16 = HalfFloat.toBits(0.22)
             for y in 0..<128 {
                 let v = (y < 26) ? mid16 : UInt16(0) // 20% midtone sky, 80% black silhouette
                 for x in 0..<128 {
@@ -1123,9 +1147,9 @@ struct VerifyRunner {
             var bwBlindPx = [UInt16](repeating: 0, count: w * h * 4)
             bwBlindOut.getBytes(&bwBlindPx, bytesPerRow: w * 8, from: MTLRegionMake2D(0, 0, w * 1, h), mipmapLevel: 0)
             for i in stride(from: 0, to: bwBlindPx.count, by: 4) {
-                let r = Float(Float16(bitPattern: bwBlindPx[i]))
-                let g = Float(Float16(bitPattern: bwBlindPx[i + 1]))
-                let b = Float(Float16(bitPattern: bwBlindPx[i + 2]))
+                let r = HalfFloat.toFloat(bwBlindPx[i])
+                let g = HalfFloat.toFloat(bwBlindPx[i + 1])
+                let b = HalfFloat.toFloat(bwBlindPx[i + 2])
                 try check(abs(r - g) < 1e-3 && abs(g - b) < 1e-3,
                           "B&W blind develop must stay pure monochrome on bright dust/scratches (\(r), \(g), \(b))")
             }
@@ -1134,9 +1158,9 @@ struct VerifyRunner {
             let scratchBaseOut = try engine.render(source: grayTex, params: EditParameters(), lut: nil)
             var scratchBasePx = [UInt16](repeating: 0, count: w * h * 4)
             scratchBaseOut.getBytes(&scratchBasePx, bytesPerRow: w * 8, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
-            let baseLum0 = 0.2126 * Float(Float16(bitPattern: scratchBasePx[0]))
-                         + 0.7152 * Float(Float16(bitPattern: scratchBasePx[1]))
-                         + 0.0722 * Float(Float16(bitPattern: scratchBasePx[2]))
+            let baseLum0 = 0.2126 * HalfFloat.toFloat(scratchBasePx[0])
+                         + 0.7152 * HalfFloat.toFloat(scratchBasePx[1])
+                         + 0.0722 * HalfFloat.toFloat(scratchBasePx[2])
 
             var visibleScratchSeeds = 0
             var nonUniformSeeds = 0
@@ -1158,9 +1182,9 @@ struct VerifyRunner {
                 var activeCount = 0
                 var peakDelta: Float = 0
                 for p in stride(from: 0, to: sPx.count, by: 4) {
-                    let r = Float(Float16(bitPattern: sPx[p]))
-                    let g = Float(Float16(bitPattern: sPx[p + 1]))
-                    let b = Float(Float16(bitPattern: sPx[p + 2]))
+                    let r = HalfFloat.toFloat(sPx[p])
+                    let g = HalfFloat.toFloat(sPx[p + 1])
+                    let b = HalfFloat.toFloat(sPx[p + 2])
                     try check(r.isFinite && g.isFinite && b.isFinite, "Scratch pixel must be finite (seed=\(sSeed))")
                     let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
                     let d = abs(lum - baseLum0)
@@ -1193,9 +1217,9 @@ struct VerifyRunner {
                     var bwPx = [UInt16](repeating: 0, count: w * h * 4)
                     bwOut.getBytes(&bwPx, bytesPerRow: w * 8, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
                     for p in stride(from: 0, to: bwPx.count, by: 16) {
-                        let r = Float(Float16(bitPattern: bwPx[p]))
-                        let g = Float(Float16(bitPattern: bwPx[p + 1]))
-                        let b = Float(Float16(bitPattern: bwPx[p + 2]))
+                        let r = HalfFloat.toFloat(bwPx[p])
+                        let g = HalfFloat.toFloat(bwPx[p + 1])
+                        let b = HalfFloat.toFloat(bwPx[p + 2])
                         try check(abs(r - g) < 1e-3 && abs(g - b) < 1e-3,
                                   "B&W physical scratch must stay strictly monochrome (\(r), \(g), \(b))")
                     }
@@ -1251,8 +1275,8 @@ struct VerifyRunner {
                 sd.usage = [.shaderRead]
                 let st = try XCTUnwrapCompat(engine.device.makeTexture(descriptor: sd))
                 var bytes = [UInt16](repeating: 0, count: sw * sh * 4)
-                let bg16 = Float16(0.02).bitPattern
-                let pk16 = Float16(peakLinear).bitPattern
+                let bg16 = HalfFloat.toBits(0.02)
+                let pk16 = HalfFloat.toBits(peakLinear)
                 for y in 0..<sh {
                     for x in 0..<sw {
                         let dx = x - sw / 2, dy = y - sh / 2
@@ -1275,15 +1299,15 @@ struct VerifyRunner {
                 var row = [UInt16](repeating: 0, count: sw * 4)
                 out.getBytes(&row, bytesPerRow: sw * 8, from: MTLRegionMake2D(0, sh / 2, sw, 1), mipmapLevel: 0)
                 let bgIdx = 4 * 4 // far dark background
-                let bgR = Float(Float16(bitPattern: row[bgIdx]))
-                let bgG = Float(Float16(bitPattern: row[bgIdx + 1]))
-                let bgB = Float(Float16(bitPattern: row[bgIdx + 2]))
+                let bgR = HalfFloat.toFloat(row[bgIdx])
+                let bgG = HalfFloat.toFloat(row[bgIdx + 1])
+                let bgB = HalfFloat.toFloat(row[bgIdx + 2])
                 let idx = (sw / 2 + 16) * 4 // 10px outside the lamp edge
                 return (
-                    Float(Float16(bitPattern: row[idx])) - bgR,
-                    Float(Float16(bitPattern: row[idx + 1])) - bgG,
-                    Float(Float16(bitPattern: row[idx + 2])) - bgB,
-                    Float(Float16(bitPattern: row[idx + 3]))
+                    HalfFloat.toFloat(row[idx]) - bgR,
+                    HalfFloat.toFloat(row[idx + 1]) - bgG,
+                    HalfFloat.toFloat(row[idx + 2]) - bgB,
+                    HalfFloat.toFloat(row[idx + 3])
                 )
             }
             let h1 = try measureSpotHalo(peakLinear: 1.0)
@@ -1322,8 +1346,8 @@ struct VerifyRunner {
                 var sum: Float = 0
                 var bright = 0, dark = 0
                 for i in stride(from: 0, to: bPx.count, by: 4) {
-                    let bL = 0.2126 * Float(Float16(bitPattern: bPx[i])) + 0.7152 * Float(Float16(bitPattern: bPx[i + 1])) + 0.0722 * Float(Float16(bitPattern: bPx[i + 2]))
-                    let dL = 0.2126 * Float(Float16(bitPattern: dPx[i])) + 0.7152 * Float(Float16(bitPattern: dPx[i + 1])) + 0.0722 * Float(Float16(bitPattern: dPx[i + 2]))
+                    let bL = 0.2126 * HalfFloat.toFloat(bPx[i]) + 0.7152 * HalfFloat.toFloat(bPx[i + 1]) + 0.0722 * HalfFloat.toFloat(bPx[i + 2])
+                    let dL = 0.2126 * HalfFloat.toFloat(dPx[i]) + 0.7152 * HalfFloat.toFloat(dPx[i + 1]) + 0.0722 * HalfFloat.toFloat(dPx[i + 2])
                     let diff = dL - bL
                     sum += diff
                     if diff > 0.02 { bright += 1 }
@@ -1385,7 +1409,7 @@ struct VerifyRunner {
             for y in 0..<h {
                 for x in 0..<w {
                     let i = (y * w + x) * 4
-                    let d = abs(Float(Float16(bitPattern: crPx[i])) - Float(Float16(bitPattern: cbPx[i])))
+                    let d = abs(HalfFloat.toFloat(crPx[i]) - HalfFloat.toFloat(cbPx[i]))
                     if y < 5 { topEdgeMaxDiff = max(topEdgeMaxDiff, d) }
                     if y >= h / 4 && y <= (3 * h) / 4 { centerMaxDiff = max(centerMaxDiff, d) }
                 }
@@ -1430,9 +1454,9 @@ struct VerifyRunner {
                 for rx in 0..<rampW {
                     let t = 0.70 + Float(rx) * 0.05 // 0.70 .. 2.20
                     let idx = (ry * rampW + rx) * 4
-                    rampBytes[idx]     = Float16(t * 1.00).bitPattern
-                    rampBytes[idx + 1] = Float16(t * 0.62).bitPattern
-                    rampBytes[idx + 2] = Float16(t * 0.18).bitPattern
+                    rampBytes[idx]     = HalfFloat.toBits(t * 1.00)
+                    rampBytes[idx + 1] = HalfFloat.toBits(t * 0.62)
+                    rampBytes[idx + 2] = HalfFloat.toBits(t * 0.18)
                     rampBytes[idx + 3] = oneF16
                 }
             }
@@ -1452,9 +1476,9 @@ struct VerifyRunner {
                 var prevR: Float = -1
                 for rx in 0..<rampW {
                     let idx = (midRow * rampW + rx) * 4
-                    let r = Float(Float16(bitPattern: outPx[idx]))
-                    let g = Float(Float16(bitPattern: outPx[idx + 1]))
-                    let b = Float(Float16(bitPattern: outPx[idx + 2]))
+                    let r = HalfFloat.toFloat(outPx[idx])
+                    let g = HalfFloat.toFloat(outPx[idx + 1])
+                    let b = HalfFloat.toFloat(outPx[idx + 2])
                     let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
                     if rx > 0 {
                         let tVal = 0.70 + Float(rx) * 0.05
@@ -1518,9 +1542,9 @@ struct VerifyRunner {
                 let n = side * side
                 var sumRB: Float = 0, sumY: Float = 0
                 for i in 0..<n {
-                    let r = Float(Float16(bitPattern: px[i * 4]))
-                    let g = Float(Float16(bitPattern: px[i * 4 + 1]))
-                    let b = Float(Float16(bitPattern: px[i * 4 + 2]))
+                    let r = HalfFloat.toFloat(px[i * 4])
+                    let g = HalfFloat.toFloat(px[i * 4 + 1])
+                    let b = HalfFloat.toFloat(px[i * 4 + 2])
                     sumRB += (r - b)
                     sumY += (0.2126 * r + 0.7152 * g + 0.0722 * b)
                 }
@@ -1531,18 +1555,18 @@ struct VerifyRunner {
                 for y in 0..<side {
                     for x in 0..<side {
                         let i = (y * side + x) * 4
-                        let r = Float(Float16(bitPattern: px[i]))
-                        let g = Float(Float16(bitPattern: px[i + 1]))
-                        let b = Float(Float16(bitPattern: px[i + 2]))
+                        let r = HalfFloat.toFloat(px[i])
+                        let g = HalfFloat.toFloat(px[i + 1])
+                        let b = HalfFloat.toFloat(px[i + 2])
                         let rb = r - b
                         let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
                         varRB += (rb - meanRB) * (rb - meanRB)
                         varY += (lum - meanY) * (lum - meanY)
                         if x + 1 < side {
                             let j = i + 4
-                            let r2 = Float(Float16(bitPattern: px[j]))
-                            let g2 = Float(Float16(bitPattern: px[j + 1]))
-                            let b2 = Float(Float16(bitPattern: px[j + 2]))
+                            let r2 = HalfFloat.toFloat(px[j])
+                            let g2 = HalfFloat.toFloat(px[j + 1])
+                            let b2 = HalfFloat.toFloat(px[j + 2])
                             let drb = (r2 - b2) - rb
                             let dy = (0.2126 * r2 + 0.7152 * g2 + 0.0722 * b2) - lum
                             diffRB += drb * drb
@@ -1563,9 +1587,9 @@ struct VerifyRunner {
                     for ch in 0..<3 {
                         var acc: Float = 0
                         for dy in 0..<2 { for dx in 0..<2 {
-                            acc += Float(Float16(bitPattern: cg4k[((y * 2 + dy) * 512 + x * 2 + dx) * 4 + ch]))
+                            acc += HalfFloat.toFloat(cg4k[((y * 2 + dy) * 512 + x * 2 + dx) * 4 + ch])
                         } }
-                        cg4kBox[(y * 256 + x) * 4 + ch] = Float16(acc * 0.25).bitPattern
+                        cg4kBox[(y * 256 + x) * 4 + ch] = HalfFloat.toBits(acc * 0.25)
                     }
                     cg4kBox[(y * 256 + x) * 4 + 3] = oneF16
                 }
@@ -1595,9 +1619,9 @@ struct VerifyRunner {
             hDesc.usage = [.shaderRead]
             let hScene = try XCTUnwrapCompat(engine.device.makeTexture(descriptor: hDesc))
             var hBytes = [UInt16](repeating: 0, count: hw * hh * 4)
-            let bgH16 = Float16(0.03).bitPattern
-            let lampH16 = Float16(12.0).bitPattern
-            let winH16 = Float16(3.0).bitPattern
+            let bgH16 = HalfFloat.toBits(0.03)
+            let lampH16 = HalfFloat.toBits(12.0)
+            let winH16 = HalfFloat.toBits(3.0)
             for y in 0..<hh {
                 for x in 0..<hw {
                     let dx = x - 110, dy = y - 128
@@ -1621,9 +1645,9 @@ struct VerifyRunner {
             let hOutTex = try engine.render(source: hScene, params: hTestP, lut: nil)
             var hOutRow = [UInt16](repeating: 0, count: hw * 4)
             hOutTex.getBytes(&hOutRow, bytesPerRow: hw * 8, from: MTLRegionMake2D(0, 128, hw, 1), mipmapLevel: 0)
-            let hBgR = Float(Float16(bitPattern: hOutRow[8 * 4]))
-            let lampHaloDeltaR = Float(Float16(bitPattern: hOutRow[(110 + 11) * 4])) - hBgR
-            let winHaloDeltaR = Float(Float16(bitPattern: hOutRow[(400 + 6) * 4])) - hBgR
+            let hBgR = HalfFloat.toFloat(hOutRow[8 * 4])
+            let lampHaloDeltaR = HalfFloat.toFloat(hOutRow[(110 + 11) * 4]) - hBgR
+            let winHaloDeltaR = HalfFloat.toFloat(hOutRow[(400 + 6) * 4]) - hBgR
             try check(lampHaloDeltaR > winHaloDeltaR * 1.40,
                       "Linear-energy halation gives 12x compact lamp distinctly stronger halo than 3x window (lamp=\(lampHaloDeltaR) vs win=\(winHaloDeltaR))")
 
@@ -1643,7 +1667,7 @@ struct VerifyRunner {
                 wUneven.getBytes(&wuPx, bytesPerRow: w * 8, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
                 var minWhite: Float = 2.0
                 for i in stride(from: 0, to: wuPx.count, by: 4) {
-                    minWhite = min(minWhite, Float(Float16(bitPattern: wuPx[i])))
+                    minWhite = min(minWhite, HalfFloat.toFloat(wuPx[i]))
                 }
                 try check(minWhite > wBase - 0.015,
                           "Uneven development style \(uStyle) protects paper white from greying (base=\(wBase), min=\(minWhite))")
@@ -1653,7 +1677,7 @@ struct VerifyRunner {
                 gUneven.getBytes(&guPx, bytesPerRow: w * 8, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
                 var minG: Float = 2.0, maxG: Float = -1.0
                 for i in stride(from: 0, to: guPx.count, by: 4) {
-                    let v = Float(Float16(bitPattern: guPx[i]))
+                    let v = HalfFloat.toFloat(guPx[i])
                     minG = min(minG, v); maxG = max(maxG, v)
                 }
                 try check(maxG - minG > 0.035,
@@ -1731,10 +1755,10 @@ struct VerifyRunner {
             linDesc.usage = [.shaderRead]
             let wideGamutTex = try XCTUnwrapCompat(engine.device.makeTexture(descriptor: linDesc))
             // Out-of-sRGB-gamut Display P3 emerald green in extendedLinearSRGB: (-0.18, 0.83, -0.063) -> pure P3 ~(0, 0.80, 0)
-            let rP3 = Float16(-0.18).bitPattern
-            let gP3 = Float16(0.83).bitPattern
-            let bP3 = Float16(-0.063).bitPattern
-            let aOne = Float16(1.0).bitPattern
+            let rP3 = HalfFloat.toBits(-0.18)
+            let gP3 = HalfFloat.toBits(0.83)
+            let bP3 = HalfFloat.toBits(-0.063)
+            let aOne = HalfFloat.toBits(1.0)
             var wgBytes = [UInt16](repeating: 0, count: srcW * srcH * 4)
             for i in stride(from: 0, to: wgBytes.count, by: 4) {
                 wgBytes[i] = rP3; wgBytes[i + 1] = gP3; wgBytes[i + 2] = bP3; wgBytes[i + 3] = aOne
@@ -1860,14 +1884,31 @@ struct VerifyRunner {
         rendered.getBytes(&pixels, bytesPerRow: rendered.width * 8, from: MTLRegionMake2D(0, 0, rendered.width, rendered.height), mipmapLevel: 0)
         var nonZero = 0
         for i in stride(from: 0, to: pixels.count, by: 400) {
-            let r = Float(Float16(bitPattern: pixels[i]))
-            let g = Float(Float16(bitPattern: pixels[i + 1]))
-            let b = Float(Float16(bitPattern: pixels[i + 2]))
+            let r = HalfFloat.toFloat(pixels[i])
+            let g = HalfFloat.toFloat(pixels[i + 1])
+            let b = HalfFloat.toFloat(pixels[i + 2])
             try check(!r.isNaN && !g.isNaN && !b.isNaN, "No NaN pixels")
             if r > 0.01 || g > 0.01 || b > 0.01 { nonZero += 1 }
         }
         try check(nonZero > 10, "Non-black output")
-        print("[PASS] 5a. Metal GPU render pipeline on \(nefURL.lastPathComponent) (\(rendered.width)x\(rendered.height))")
+
+        // Discrete-GPU compatibility check: verify .managed output + blit.synchronize(resource:) parity
+        let managedRendered = try engine.render(source: proxy, params: params, lut: portraLUT, storageMode: .managed)
+        try check(managedRendered.storageMode == .managed && managedRendered.width == rendered.width && managedRendered.height == rendered.height,
+                  "Managed texture dimensions & storageMode")
+        var managedPixels = [UInt16](repeating: 0, count: managedRendered.width * managedRendered.height * 4)
+        managedRendered.getBytes(&managedPixels, bytesPerRow: managedRendered.width * 8, from: MTLRegionMake2D(0, 0, managedRendered.width, managedRendered.height), mipmapLevel: 0)
+        for i in stride(from: 0, to: pixels.count, by: 400) {
+            for c in 0..<3 {
+                let a = HalfFloat.toFloat(pixels[i + c])
+                let b = HalfFloat.toFloat(managedPixels[i + c])
+                try check(abs(a - b) < 1e-3, "Managed vs shared pixel parity at idx \(i + c): \(a) vs \(b)")
+            }
+        }
+        let managedHist = engine.computeHistogram(from: managedRendered)
+        try check(managedHist.luma.count == 128 && (managedHist.luma.max() ?? 0) > 0.5, "Histogram works on .managed texture")
+
+        print("[PASS] 5a. Metal GPU render pipeline on \(nefURL.lastPathComponent) (\(rendered.width)x\(rendered.height), .managed parity OK)")
 
         let exporter = JPEGExporter()
         let tempDir = FileManager.default.temporaryDirectory

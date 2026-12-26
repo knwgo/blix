@@ -218,7 +218,7 @@ enum ContactSheetRunner {
         cmd.commit()
         cmd.waitUntilCompleted()
 
-        let ptr = buf.contents().bindMemory(to: Float16.self, capacity: w * h * 4)
+        let ptr = buf.contents().bindMemory(to: UInt16.self, capacity: w * h * 4)
         var lumas: [Double] = []
         lumas.reserveCapacity(65536)
         var sumLuma = 0.0
@@ -229,9 +229,9 @@ enum ContactSheetRunner {
         for y in stride(from: 0, to: h, by: stepY) {
             for x in stride(from: 0, to: w, by: stepX) {
                 let i = (y * w + x) * 4
-                let r = Double(ptr[i])
-                let g = Double(ptr[i + 1])
-                let b = Double(ptr[i + 2])
+                let r = HalfFloat.toDouble(ptr[i])
+                let g = HalfFloat.toDouble(ptr[i + 1])
+                let b = HalfFloat.toDouble(ptr[i + 2])
                 if r.isFinite && g.isFinite && b.isFinite {
                     maxV = max(maxV, max(r, max(g, b)))
                     minV = min(minV, min(r, min(g, b)))

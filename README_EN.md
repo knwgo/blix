@@ -4,14 +4,14 @@
   <p><a href="README.md">简体中文</a> ｜ <strong>English</strong></p>
   <p>A native macOS film darkroom for camera RAW photography — combining lightweight culling, film color &amp; optical developing, and analog-inspired JPEG printing.</p>
   <p>
-    <code>macOS 14.0+ (Apple Silicon)</code> · <code>Native Swift &amp; Metal</code> · <code>69 Film Stocks</code> · <code>Open Source (MIT)</code>
+    <code>macOS 14.0+ (Apple silicon &amp; Intel)</code> · <code>Native Swift &amp; Metal</code> · <code>69 Film Stocks</code> · <code>Open Source (MIT)</code>
   </p>
   <p>
     <a href="https://blixfilm.app"><strong>Official Website (blixfilm.app)</strong></a>
     &nbsp;｜&nbsp;
-    <a href="https://github.com/knwgo/blix/releases/latest/download/Blix-macos-arm64.dmg"><strong>Direct Download (.dmg)</strong></a>
+    <a href="https://github.com/knwgo/blix/releases/latest/download/Blix-macos-universal.dmg"><strong>Direct Download (.dmg)</strong></a>
     &nbsp;｜&nbsp;
-    <a href="https://cnb.cool/kaynw/blix/-/releases/latest/download/Blix-macos-arm64.dmg"><strong>China Mirror (CNB)</strong></a>
+    <a href="https://cnb.cool/kaynw/blix/-/releases/latest/download/Blix-macos-universal.dmg"><strong>China Mirror (CNB)</strong></a>
   </p>
   <br />
   <img src="docs/screenshots/blix.jpg" width="860" alt="Blix darkroom workspace" />
@@ -23,8 +23,8 @@
 
 ### Option 1: Download `.dmg` Installer (Recommended)
 
-1. Visit [**blixfilm.app**](https://blixfilm.app), or download the latest installer directly: [**Direct Download (GitHub .dmg)**](https://github.com/knwgo/blix/releases/latest/download/Blix-macos-arm64.dmg) ｜ [**China Mirror (CNB .dmg)**](https://cnb.cool/kaynw/blix/-/releases/latest/download/Blix-macos-arm64.dmg) (historical releases & SHA-256 checksums: [GitHub Releases](https://github.com/knwgo/blix/releases/latest) / [CNB Releases](https://cnb.cool/kaynw/blix/-/releases)).
-2. Open `Blix-macos-arm64.dmg` and drag `Blix` into the `Applications` folder on the right.
+1. Visit [**blixfilm.app**](https://blixfilm.app), or download the latest installer directly: [**Direct Download (GitHub .dmg)**](https://github.com/knwgo/blix/releases/latest/download/Blix-macos-universal.dmg) ｜ [**China Mirror (CNB .dmg)**](https://cnb.cool/kaynw/blix/-/releases/latest/download/Blix-macos-universal.dmg) (historical releases & SHA-256 checksums: [GitHub Releases](https://github.com/knwgo/blix/releases/latest) / [CNB Releases](https://cnb.cool/kaynw/blix/-/releases)).
+2. Open `Blix-macos-universal.dmg` and drag `Blix` into the `Applications` folder on the right.
 
 > [!IMPORTANT]
 > **First-Time Launch on macOS**: Because Blix is free and open-source without paid Apple Developer notarization yet, macOS may say `"Blix is damaged and can’t be opened"` or `"Apple could not verify Blix"`. Double-click `首次打不开点我.html` inside the DMG (includes an English toggle and one-click copy), or open **Terminal**, paste the command below, and press **Return** to unlock and launch Blix automatically:
@@ -113,7 +113,7 @@ Paired with subtle procedural mechanical audio (bath agitation, viewing lamp swi
 
 ## Tech Stack & Build from Source
 
-Built natively for macOS 14.0+ (Apple Silicon) with **Swift**, **SwiftUI**, **Metal**, and **Core Image**, plus a dynamically loaded **LibRaw 0.22** fallback library (built automatically using Apple Command Line Tools — no Homebrew required).
+Built natively for macOS 14.0+ (Apple silicon & Intel Universal) with **Swift**, **SwiftUI**, **Metal**, and **Core Image**, plus a dynamically loaded **LibRaw 0.22** fallback library (built automatically using Apple Command Line Tools — no Homebrew required).
 
 ```bash
 git clone https://github.com/knwgo/blix.git

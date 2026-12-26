@@ -185,9 +185,9 @@ final class BlixCoreTests: XCTestCase {
         )
         var nonZeroCount = 0
         for i in stride(from: 0, to: pixels.count, by: 400) {
-            let r = Float(Float16(bitPattern: pixels[i]))
-            let g = Float(Float16(bitPattern: pixels[i + 1]))
-            let b = Float(Float16(bitPattern: pixels[i + 2]))
+            let r = HalfFloat.toFloat(pixels[i])
+            let g = HalfFloat.toFloat(pixels[i + 1])
+            let b = HalfFloat.toFloat(pixels[i + 2])
             XCTAssertFalse(r.isNaN || g.isNaN || b.isNaN, "Rendered pixel contains NaN")
             if r > 0.01 || g > 0.01 || b > 0.01 {
                 nonZeroCount += 1

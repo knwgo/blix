@@ -403,7 +403,8 @@ public final class RenderEngine: @unchecked Sendable {
             mipmapped: wantMipmaps
         )
         outDesc.usage = [.shaderRead, .shaderWrite, .renderTarget]
-        outDesc.storageMode = storageMode
+        let effectiveStorageMode: MTLStorageMode = (storageMode == .shared && !device.hasUnifiedMemory) ? .managed : storageMode
+        outDesc.storageMode = effectiveStorageMode
 
         guard let dstTexture = device.makeTexture(descriptor: outDesc) else {
             throw RenderEngineError.textureAllocationFailed
@@ -460,8 +461,15 @@ public final class RenderEngine: @unchecked Sendable {
 
         encoder.endEncoding()
 
-        if dstTexture.mipmapLevelCount > 1, let blit = cmdBuffer.makeBlitCommandEncoder() {
-            blit.generateMipmaps(for: dstTexture)
+        let needsMipmaps = dstTexture.mipmapLevelCount > 1
+        let needsManagedSync = (dstTexture.storageMode == .managed)
+        if needsMipmaps || needsManagedSync, let blit = cmdBuffer.makeBlitCommandEncoder() {
+            if needsMipmaps {
+                blit.generateMipmaps(for: dstTexture)
+            }
+            if needsManagedSync {
+                blit.synchronize(resource: dstTexture)
+            }
             blit.endEncoding()
         }
 
@@ -617,7 +625,7 @@ public final class RenderEngine: @unchecked Sendable {
         }
     }
 
-    private static func dispatchSizes(
+    static func dispatchSizes(
         for pipeline: MTLComputePipelineState,
         width: Int,
         height: Int
@@ -1271,7 +1279,7 @@ public final class RenderEngine: @unchecked Sendable {
     // MARK: - Real-Time Histogram
 
     public func computeHistogram(from texture: MTLTexture, bins: Int = 128) -> HistogramData {
-        guard texture.storageMode == .shared, texture.pixelFormat == .rgba16Float else {
+        guard (texture.storageMode == .shared || texture.storageMode == .managed), texture.pixelFormat == .rgba16Float else {
             return .empty
         }
         let w = texture.width
@@ -1301,9 +1309,9 @@ public final class RenderEngine: @unchecked Sendable {
 
         for p in stride(from: 0, to: totalPixels, by: pixelStride) {
             let base = p * 4
-            let r = max(0, min(1, Float(Float16(bitPattern: pixels[base]))))
-            let g = max(0, min(1, Float(Float16(bitPattern: pixels[base + 1]))))
-            let b = max(0, min(1, Float(Float16(bitPattern: pixels[base + 2]))))
+            let r = max(0, min(1, HalfFloat.toFloat(pixels[base])))
+            let g = max(0, min(1, HalfFloat.toFloat(pixels[base + 1])))
+            let b = max(0, min(1, HalfFloat.toFloat(pixels[base + 2])))
             let l = 0.2126 * r + 0.7152 * g + 0.0722 * b
 
             rBins[min(maxIdx, Int(r * Float(bins)))] += 1

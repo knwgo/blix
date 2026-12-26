@@ -6,12 +6,12 @@
 
 set -euo pipefail
 
-CNB_LATEST_DMG="https://cnb.cool/kaynw/blix/-/releases/latest/download/Blix-macos-arm64.dmg"
-GH_LATEST_DMG="https://github.com/knwgo/blix/releases/latest/download/Blix-macos-arm64.dmg"
-CNB_V005_ZIP="https://cnb.cool/kaynw/blix/-/releases/download/v0.0.5/blix-v0.0.5-macos-arm64.zip"
-GH_V005_ZIP="https://github.com/knwgo/blix/releases/download/v0.0.5/blix-v0.0.5-macos-arm64.zip"
-CNB_FALLBACK_ZIP="https://cnb.cool/kaynw/blix/-/releases/download/v0.0.4/blix-v0.0.4-macos-arm64.zip"
-GH_FALLBACK_ZIP="https://github.com/knwgo/blix/releases/download/v0.0.4/blix-v0.0.4-macos-arm64.zip"
+CNB_LATEST_DMG="https://cnb.cool/kaynw/blix/-/releases/latest/download/Blix-macos-universal.dmg"
+GH_LATEST_DMG="https://github.com/knwgo/blix/releases/latest/download/Blix-macos-universal.dmg"
+CNB_V006_ZIP="https://cnb.cool/kaynw/blix/-/releases/download/v0.0.6/blix-v0.0.6-macos-universal.zip"
+GH_V006_ZIP="https://github.com/knwgo/blix/releases/download/v0.0.6/blix-v0.0.6-macos-universal.zip"
+CNB_LEGACY_ARM64_ZIP="https://cnb.cool/kaynw/blix/-/releases/download/v0.0.5/blix-v0.0.5-macos-arm64.zip"
+GH_LEGACY_ARM64_ZIP="https://github.com/knwgo/blix/releases/download/v0.0.5/blix-v0.0.5-macos-arm64.zip"
 
 TMP_DIR=""
 MOUNT_DIR=""
@@ -57,20 +57,25 @@ printf "\n%s%sBLIX%s %s— 原生 macOS 胶片暗房自动安装程序 (macOS In
 OS_NAME="$(uname -s)"
 if [[ "${OS_NAME}" != "Darwin" ]]; then
   err "当前系统不是 macOS (${OS_NAME}) / Unsupported OS: ${OS_NAME}"
-  printf "  Blix 是基于 Swift 与 Metal 构建的原生 macOS 暗房应用，仅支持 macOS 14.0+ (Apple Silicon)。\n" >&2
-  printf "  Blix is a native Swift & Metal app requiring macOS 14.0+ on Apple Silicon.\n" >&2
+  printf "  Blix 是基于 Swift 与 Metal 构建的原生 macOS 暗房应用，支持 macOS 14.0+（Apple 芯片与 Intel）。\n" >&2
+  printf "  Blix is a native Swift & Metal app requiring macOS 14.0+ (Apple silicon & Intel).\n" >&2
   exit 1
 fi
 
-# 2. Check Apple Silicon (arm64, including Rosetta 2 Terminal sessions on Apple Silicon)
+# 2. Check supported macOS architecture (Apple Silicon arm64 or Intel x86_64)
 ARCH_NAME="$(uname -m)"
-if [[ "${ARCH_NAME}" != "arm64" ]]; then
-  if [[ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" != "1" ]]; then
-    err "暂不支持 Intel 芯片 Mac (${ARCH_NAME}) / Intel Mac is not supported"
-    printf "  Blix 依赖 Apple Silicon (M1 / M2 / M3 / M4) 统一内存与 Metal GPU 架构。\n" >&2
-    printf "  Blix requires an Apple Silicon Mac (M1 / M2 / M3 / M4 or newer).\n" >&2
-    exit 1
-  fi
+IS_APPLE_SILICON=0
+CHIP_LABEL=""
+if [[ "${ARCH_NAME}" == "arm64" || "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" == "1" ]]; then
+  IS_APPLE_SILICON=1
+  CHIP_LABEL="Apple Silicon"
+elif [[ "${ARCH_NAME}" == "x86_64" ]]; then
+  CHIP_LABEL="Intel"
+else
+  err "不支持的处理器架构 (${ARCH_NAME}) / Unsupported architecture: ${ARCH_NAME}"
+  printf "  Blix 支持配备 Apple 芯片或 Intel 处理器的 Mac（macOS 14.0+）。\n" >&2
+  printf "  Blix supports Macs with Apple silicon or an Intel processor (macOS 14.0+).\n" >&2
+  exit 1
 fi
 
 # 3. Check macOS 14.0+
@@ -82,11 +87,11 @@ if [[ ! "${MACOS_MAJOR}" =~ ^[0-9]+$ ]] || (( MACOS_MAJOR < 14 )); then
   exit 1
 fi
 
-ok "环境检测通过：macOS ${MACOS_VER} (Apple Silicon)"
+ok "环境检测通过：macOS ${MACOS_VER} (${CHIP_LABEL})"
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/blix-install.XXXXXX")"
-DMG_FILE="${TMP_DIR}/Blix-macos-arm64.dmg"
-ZIP_FILE="${TMP_DIR}/blix-macos-arm64.zip"
+DMG_FILE="${TMP_DIR}/Blix-macos-universal.dmg"
+ZIP_FILE="${TMP_DIR}/blix-macos-universal.zip"
 PKG_TYPE=""
 PKG_PATH=""
 
@@ -110,23 +115,24 @@ try_download() {
   return 1
 }
 
-# 4. Download latest DMG (CNB -> GitHub), with v0.0.5 -> v0.0.4 ZIP emergency fallback
+# 4. Download latest Universal DMG (CNB -> GitHub), with v0.0.6 Universal ZIP fallback
+#    (and legacy v0.0.5 arm64-only ZIP fallback strictly gated to Apple Silicon Macs)
 if try_download "国内高速源 (CNB .dmg)" "${CNB_LATEST_DMG}" "${DMG_FILE}"; then
   PKG_TYPE="dmg"
   PKG_PATH="${DMG_FILE}"
 elif try_download "海外源 (GitHub .dmg)" "${GH_LATEST_DMG}" "${DMG_FILE}"; then
   PKG_TYPE="dmg"
   PKG_PATH="${DMG_FILE}"
-elif try_download "国内高速源 (CNB v0.0.5 .zip)" "${CNB_V005_ZIP}" "${ZIP_FILE}"; then
+elif try_download "国内高速源 (CNB v0.0.6 .zip)" "${CNB_V006_ZIP}" "${ZIP_FILE}"; then
   PKG_TYPE="zip"
   PKG_PATH="${ZIP_FILE}"
-elif try_download "海外源 (GitHub v0.0.5 .zip)" "${GH_V005_ZIP}" "${ZIP_FILE}"; then
+elif try_download "海外源 (GitHub v0.0.6 .zip)" "${GH_V006_ZIP}" "${ZIP_FILE}"; then
   PKG_TYPE="zip"
   PKG_PATH="${ZIP_FILE}"
-elif try_download "国内高速源 (CNB v0.0.4 .zip)" "${CNB_FALLBACK_ZIP}" "${ZIP_FILE}"; then
+elif [[ "${IS_APPLE_SILICON}" == "1" ]] && try_download "国内高速源 (CNB v0.0.5 .zip)" "${CNB_LEGACY_ARM64_ZIP}" "${ZIP_FILE}"; then
   PKG_TYPE="zip"
   PKG_PATH="${ZIP_FILE}"
-elif try_download "海外源 (GitHub v0.0.4 .zip)" "${GH_FALLBACK_ZIP}" "${ZIP_FILE}"; then
+elif [[ "${IS_APPLE_SILICON}" == "1" ]] && try_download "海外源 (GitHub v0.0.5 .zip)" "${GH_LEGACY_ARM64_ZIP}" "${ZIP_FILE}"; then
   PKG_TYPE="zip"
   PKG_PATH="${ZIP_FILE}"
 else
