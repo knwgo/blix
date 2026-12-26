@@ -16,6 +16,15 @@ enum AppLanguage: String, CaseIterable, Identifiable {
     }
 }
 
+enum DarkroomCanvasGamut: String, CaseIterable, Identifiable {
+    case sRGB = "sRGB"
+    case displayP3 = "Display P3"
+
+    var id: String { rawValue }
+
+    var displayName: String { rawValue }
+}
+
 enum ExportResolutionOption: String, CaseIterable, Identifiable {
     case original = "original"
     case res4K = "4k"
@@ -50,6 +59,7 @@ enum ExportResolutionOption: String, CaseIterable, Identifiable {
 final class AppSettings: ObservableObject {
     private enum Keys {
         static let language = "blix.settings.language"
+        static let darkroomCanvasGamut = "blix.settings.darkroomCanvasGamut"
         static let defaultColorSpace = "blix.settings.defaultColorSpace"
         static let defaultJPEGQuality = "blix.settings.defaultJPEGQuality"
         static let defaultResolutionPreset = "blix.settings.defaultResolutionPreset"
@@ -81,6 +91,10 @@ final class AppSettings: ObservableObject {
 
     @Published var language: AppLanguage {
         didSet { UserDefaults.standard.set(language.rawValue, forKey: Keys.language) }
+    }
+
+    @Published var darkroomCanvasGamut: DarkroomCanvasGamut {
+        didSet { UserDefaults.standard.set(darkroomCanvasGamut.rawValue, forKey: Keys.darkroomCanvasGamut) }
     }
 
     @Published var defaultExportColorSpace: OutputColorSpace {
@@ -220,6 +234,13 @@ final class AppSettings: ObservableObject {
         } else {
             let sys = Locale.preferredLanguages.first ?? "en"
             self.language = sys.hasPrefix("zh") ? .zhHans : .en
+        }
+
+        if let savedGamut = ud.string(forKey: Keys.darkroomCanvasGamut),
+           let parsedGamut = DarkroomCanvasGamut(rawValue: savedGamut) {
+            self.darkroomCanvasGamut = parsedGamut
+        } else {
+            self.darkroomCanvasGamut = .sRGB
         }
 
         if let savedCS = ud.string(forKey: Keys.defaultColorSpace),

@@ -84,6 +84,11 @@ struct DevelopingTrayMetalView: NSViewRepresentable {
         private var sourceTexture: MTLTexture?
         private weak var uploadedImage: NSImage?
         private var imagePixelSize: SIMD2<Float> = SIMD2<Float>(1, 1)
+        private let ciContext = CIContext(options: [
+            .useSoftwareRenderer: false,
+            .cacheIntermediates: false
+        ])
+        private let srgbColorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
 
         private var process: FilmProcess = .colorNegative
         private var elapsed: Double = 0
@@ -115,19 +120,41 @@ struct DevelopingTrayMetalView: NSViewRepresentable {
         func updateImage(_ nsImage: NSImage) {
             guard uploadedImage !== nsImage, let device = device else { return }
             var rect = CGRect(origin: .zero, size: nsImage.size)
-            guard var cgImage = nsImage.cgImage(forProposedRect: &rect, context: nil, hints: nil) else { return }
+            guard let rawCGImage = nsImage.cgImage(forProposedRect: &rect, context: nil, hints: nil) else { return }
 
-            // Downscale very large exports (e.g. 45MP–100MP or 16384px panoramas) before uploading
-            // to the ~760px tray view to prevent excessive VRAM use and Metal texture limit errors.
+            // Always normalize any exported CGImage (sRGB / Display P3 / Adobe RGB / 8-bit / 16-bit / grayscale)
+            // into standard RGBA8 sRGB (and cap long edge <= 2400px) so MTKTextureLoader(.SRGB: false, .generateMipmaps: true)
+            // builds a color-accurate RGBA8Unorm texture with a complete hardware mipmap pyramid.
             let maxTrayEdge = min(2400, RenderEngine.maxTextureDimension(for: device))
-            let longEdge = max(cgImage.width, cgImage.height)
+            let srcW = rawCGImage.width
+            let srcH = rawCGImage.height
+            let longEdge = max(srcW, srcH)
+            guard srcW >= 1, srcH >= 1 else { return }
+
+            var ciImage = CIImage(cgImage: rawCGImage)
+            let targetBounds: CGRect
             if longEdge > maxTrayEdge {
                 let scale = CGFloat(maxTrayEdge) / CGFloat(longEdge)
-                let ci = CIImage(cgImage: cgImage).transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-                let ctx = CIContext(options: [.useSoftwareRenderer: false])
-                if let scaled = ctx.createCGImage(ci, from: ci.extent) {
-                    cgImage = scaled
-                }
+                let outW = max(1, Int((CGFloat(srcW) * scale).rounded()))
+                let outH = max(1, Int((CGFloat(srcH) * scale).rounded()))
+                let sx = CGFloat(outW) / CGFloat(srcW)
+                let sy = CGFloat(outH) / CGFloat(srcH)
+                targetBounds = CGRect(x: 0, y: 0, width: outW, height: outH)
+                ciImage = ciImage
+                    .clampedToExtent()
+                    .transformed(by: CGAffineTransform(scaleX: sx, y: sy))
+                    .cropped(to: targetBounds)
+            } else {
+                targetBounds = CGRect(x: 0, y: 0, width: srcW, height: srcH)
+            }
+
+            guard let normalizedCG = ciContext.createCGImage(
+                ciImage,
+                from: targetBounds,
+                format: .RGBA8,
+                colorSpace: srgbColorSpace
+            ) else {
+                return
             }
 
             let loader = MTKTextureLoader(device: device)
@@ -137,7 +164,7 @@ struct DevelopingTrayMetalView: NSViewRepresentable {
                 .textureUsage: NSNumber(value: MTLTextureUsage.shaderRead.rawValue),
                 .textureStorageMode: NSNumber(value: MTLStorageMode.private.rawValue)
             ]
-            if let tex = try? loader.newTexture(cgImage: cgImage, options: options) {
+            if let tex = try? loader.newTexture(cgImage: normalizedCG, options: options) {
                 self.sourceTexture = tex
                 self.imagePixelSize = SIMD2<Float>(Float(tex.width), Float(tex.height))
                 self.uploadedImage = nsImage
@@ -282,26 +309,55 @@ struct DevelopingTrayMetalView: NSViewRepresentable {
             return select(hi, lo, c <= 0.0031308);
         }
 
+        // Numerically stable C^infinity Softplus latent-induction elapsed time:
+        // Replaces C^0 max(0, t - tInd) cliffs so chemical emergence glides smoothly across mountain slopes & clouds.
+        static inline float softElapsed(float z, float tau) {
+            float s = abs(z) / max(tau, 1e-4);
+            return tau * (max(z / max(tau, 1e-4), 0.0) + log(1.0 + exp(-s)));
+        }
+
+        // Nyquist-compliant hardware trilinear Mipmap level(lod) + overlapping 9-tap isotropic Gaussian kernel:
+        // Pre-integrates 1-2px silver grain in hardware mipmaps before tapping (0.72 mip-texel stride => 28% overlap),
+        // completely eliminating 3x3 honeycomb grain aliasing, triple-line edge ghosting, and timeline LOD pops.
         static inline float3 sampleBlurredLinear(
             texture2d<float> tex,
             sampler s,
             float2 uv,
             float blurPx,
+            float baseScale,
             float2 invImgSize
         ) {
-            float3 center = srgbToLinear(tex.sample(s, uv).rgb);
-            if (blurPx < 0.15) return center;
-            float2 stepUV = invImgSize * blurPx;
-            float3 acc = center * 0.24;
-            acc += srgbToLinear(tex.sample(s, clamp(uv + float2( stepUV.x, 0.0), 0.0, 1.0)).rgb) * 0.12;
-            acc += srgbToLinear(tex.sample(s, clamp(uv + float2(-stepUV.x, 0.0), 0.0, 1.0)).rgb) * 0.12;
-            acc += srgbToLinear(tex.sample(s, clamp(uv + float2(0.0,  stepUV.y), 0.0, 1.0)).rgb) * 0.12;
-            acc += srgbToLinear(tex.sample(s, clamp(uv + float2(0.0, -stepUV.y), 0.0, 1.0)).rgb) * 0.12;
-            acc += srgbToLinear(tex.sample(s, clamp(uv + float2( stepUV.x,  stepUV.y) * 0.72, 0.0, 1.0)).rgb) * 0.07;
-            acc += srgbToLinear(tex.sample(s, clamp(uv + float2(-stepUV.x,  stepUV.y) * 0.72, 0.0, 1.0)).rgb) * 0.07;
-            acc += srgbToLinear(tex.sample(s, clamp(uv + float2( stepUV.x, -stepUV.y) * 0.72, 0.0, 1.0)).rgb) * 0.07;
-            acc += srgbToLinear(tex.sample(s, clamp(uv + float2(-stepUV.x, -stepUV.y) * 0.72, 0.0, 1.0)).rgb) * 0.07;
+            float minScreenBlur = max(baseScale - 0.85, 0.0) * 0.85;
+            float effBlur = max(blurPx, minScreenBlur);
+            float lod = clamp(log2(max(effBlur * 0.85, 1.0)), 0.0, 9.0);
+            float stepPx = min(exp2(lod), effBlur) * 0.72;
+            float2 stepUV = invImgSize * stepPx;
+            float2 diagUV = stepUV * 0.70710678;
+
+            float3 acc = srgbToLinear(tex.sample(s, uv, level(lod)).rgb) * 0.25;
+            acc += srgbToLinear(tex.sample(s, clamp(uv + float2( stepUV.x, 0.0), 0.0, 1.0), level(lod)).rgb) * 0.125;
+            acc += srgbToLinear(tex.sample(s, clamp(uv + float2(-stepUV.x, 0.0), 0.0, 1.0), level(lod)).rgb) * 0.125;
+            acc += srgbToLinear(tex.sample(s, clamp(uv + float2(0.0,  stepUV.y), 0.0, 1.0), level(lod)).rgb) * 0.125;
+            acc += srgbToLinear(tex.sample(s, clamp(uv + float2(0.0, -stepUV.y), 0.0, 1.0), level(lod)).rgb) * 0.125;
+            acc += srgbToLinear(tex.sample(s, clamp(uv + float2( diagUV.x,  diagUV.y), 0.0, 1.0), level(lod)).rgb) * 0.0625;
+            acc += srgbToLinear(tex.sample(s, clamp(uv + float2(-diagUV.x,  diagUV.y), 0.0, 1.0), level(lod)).rgb) * 0.0625;
+            acc += srgbToLinear(tex.sample(s, clamp(uv + float2( diagUV.x, -diagUV.y), 0.0, 1.0), level(lod)).rgb) * 0.0625;
+            acc += srgbToLinear(tex.sample(s, clamp(uv + float2(-diagUV.x, -diagUV.y), 0.0, 1.0), level(lod)).rgb) * 0.0625;
             return acc;
+        }
+
+        // Macro wet-emulsion diffusion envelope driving chemical induction timing so latent emergence
+        // sweeps organically across large tonal masses without fracturing on fine grain or thin lines.
+        static inline float3 sampleMacroInductionLinear(
+            texture2d<float> tex,
+            sampler s,
+            float2 uv,
+            float blurPx,
+            float baseScale,
+            float2 invImgSize
+        ) {
+            float macroBlur = max(blurPx * 2.5, baseScale * 3.8);
+            return sampleBlurredLinear(tex, s, uv, macroBlur, baseScale, invImgSize);
         }
 
         fragment float4 tray_fragment(
@@ -516,9 +572,15 @@ struct DevelopingTrayMetalView: NSViewRepresentable {
                 return float4(linearToSrgb(mix(outBgLinear, carrierLinear, carrierMask)), 1.0);
             }
 
-            // Completed fast path: pure unaltered print inside physical carrier
+            float2 invImg = 1.0 / max(u.imageSize, float2(1.0));
+            float baseScale = max(
+                max(u.imageSize.x / max(photoBox.x, 1.0), u.imageSize.y / max(photoBox.y, 1.0)),
+                1.0
+            );
+
+            // Completed fast path: pure unaltered print inside physical carrier (anti-aliased at screen display scale)
             if (u.isCompleted != 0) {
-                float3 finalLin = srgbToLinear(photoTex.sample(linSamp, photoUV).rgb);
+                float3 finalLin = sampleBlurredLinear(photoTex, linSamp, photoUV, 0.0, baseScale, invImg);
                 float3 inCarrier = mix(carrierLinear, finalLin, photoMask);
                 return float4(linearToSrgb(mix(outBgLinear, inCarrier, carrierMask)), 1.0);
             }
@@ -527,7 +589,8 @@ struct DevelopingTrayMetalView: NSViewRepresentable {
             float2 flowUV = photoUV * float2(imgAspect, 1.0) * 2.4 + float2(u.seed, u.seed * 0.61);
             float chemFlow = fbm3(flowUV + float2(t * 0.028, -t * 0.019));
             float finePaper = (vnoise(photoUV * 260.0 + u.seed) - 0.5) * 0.014;
-            float2 invImg = 1.0 / max(u.imageSize, float2(1.0));
+            float immerseGate = safeSmooth(0.10, 1.45, t);
+            const float indTau = 1.65;
 
             float3 resultLinear = float3(0.0);
 
@@ -537,15 +600,18 @@ struct DevelopingTrayMetalView: NSViewRepresentable {
                 // Slow, continuous H&D induction + optical density growth across 5s -> 28s
                 // =================================================================
                 float blurPx = 12.0 * (1.0 - safeSmooth(5.0, 27.0, t));
-                float3 targetLin = sampleBlurredLinear(photoTex, linSamp, photoUV, blurPx, invImg);
+                float3 targetLin = sampleBlurredLinear(photoTex, linSamp, photoUV, blurPx, baseScale, invImg);
+                float3 macroLin = sampleMacroInductionLinear(photoTex, linSamp, photoUV, blurPx, baseScale, invImg);
                 float targetLuma = clamp(dot(targetLin, float3(0.2126, 0.7152, 0.0722)), 0.003, 1.0);
+                float macroLuma = clamp(dot(macroLin, float3(0.2126, 0.7152, 0.0722)), 0.003, 1.0);
 
-                // Target silver optical density D = -log10(Y)
+                // Target silver optical density D = -log10(Y); macro wet-diffusion density drives induction front
                 float dTarget = -log10(targetLuma);
+                float dMacro = -log10(macroLuma);
 
-                // Deepest blacks break induction ~5-7s; midtones ~10-16s; light highlights ~17-24s
-                float tInd = 4.6 + 9.2 * exp(-dTarget * 1.10) + (chemFlow - 0.5) * 4.2;
-                float dt = max(0.0, t - tInd);
+                // Deepest blacks break induction ~5-7s; midtones ~10-16s; light highlights ~17-24s (C^infinity softplus)
+                float tInd = 4.6 + 9.2 * exp(-dMacro * 1.10) + (chemFlow - 0.5) * 4.2;
+                float dt = softElapsed(t - tInd, indTau) * immerseGate;
                 // Slower chemical rate (0.074) so silver keeps building visibly all the way to 28s
                 float chemGrowth = 1.0 - exp(-0.074 * dt);
                 float fixLock = safeSmooth(24.0, 30.5, t);
@@ -580,16 +646,22 @@ struct DevelopingTrayMetalView: NSViewRepresentable {
                 // Continuous slow emergence (5s -> 24s) + visible Bleach-Fix clearing (22s -> 34s)
                 // =================================================================
                 float blurPx = 12.5 * (1.0 - safeSmooth(5.0, 30.0, t));
-                float3 targetLin = sampleBlurredLinear(photoTex, linSamp, photoUV, blurPx, invImg);
+                float3 targetLin = sampleBlurredLinear(photoTex, linSamp, photoUV, blurPx, baseScale, invImg);
+                float3 macroLin = sampleMacroInductionLinear(photoTex, linSamp, photoUV, blurPx, baseScale, invImg);
                 float3 clampedRGB = clamp(targetLin, 0.003, 1.0);
                 float3 dCMY = -log10(clampedRGB);
-                float dMean = dot(dCMY, float3(0.30, 0.55, 0.15));
+                float3 dMacroCMY = -log10(clamp(macroLin, 0.003, 1.0));
+                float dMean = dot(dMacroCMY, float3(0.30, 0.55, 0.15));
 
-                // Subtle, natural multi-layer stagger (0.55s) anchored on neutral silver density
-                // so early emergence looks warm & organic without greenish color fringing
+                // Subtle, natural multi-layer stagger (0.55s) anchored on macro wet-emulsion density
+                // with C^infinity softElapsed so mountain slopes & clouds emerge smoothly without contour islands
                 float flowOffset = (chemFlow - 0.5) * 4.4;
                 float baseInd = 4.8 + 9.6 * exp(-dMean * 1.08) + flowOffset;
-                float3 dt = max(float3(0.0), float3(t - baseInd, t - (baseInd + 0.55), t - (baseInd + 1.10)));
+                float3 dt = float3(
+                    softElapsed(t - baseInd, indTau),
+                    softElapsed(t - (baseInd + 0.55), indTau),
+                    softElapsed(t - (baseInd + 1.10), indTau)
+                ) * immerseGate;
                 // Slow continuous growth rate (0.068) so shadows, midtones & snow highlights emerge steadily
                 float3 dyeGrowth = 1.0 - exp(-0.068 * dt);
                 float fixLock = safeSmooth(25.0, 34.0, t);
@@ -645,16 +717,23 @@ struct DevelopingTrayMetalView: NSViewRepresentable {
                 // Phase 4 (37..45s): 5000K Cinema Inspection Lamp turns on
                 // =================================================================
                 float blurPx = 12.5 * (1.0 - safeSmooth(11.0, 33.0, t));
-                float3 targetLin = sampleBlurredLinear(photoTex, linSamp, photoUV, blurPx, invImg);
+                float3 targetLin = sampleBlurredLinear(photoTex, linSamp, photoUV, blurPx, baseScale, invImg);
+                float3 macroLin = sampleMacroInductionLinear(photoTex, linSamp, photoUV, blurPx, baseScale, invImg);
                 float3 clampedRGB = clamp(targetLin, 0.003, 1.0);
                 float3 dCMY = -log10(clampedRGB);
-                float dMean = dot(dCMY, float3(0.30, 0.55, 0.15));
+                float3 dMacroCMY = -log10(clamp(macroLin, 0.003, 1.0));
+                float dMean = dot(dMacroCMY, float3(0.30, 0.55, 0.15));
 
                 // CD-3 color development begins after alkaline pre-bath clears Remjet (~11s)
                 float flowOffset = (chemFlow - 0.5) * 4.2;
                 float baseInd = 11.2 + 8.6 * exp(-dMean * 1.08) + flowOffset;
-                // Subtle cyan-first stagger characteristic of cinema emulsion layers
-                float3 dt = max(float3(0.0), float3(t - baseInd, t - (baseInd + 0.50), t - (baseInd + 1.05)));
+                float cd3Gate = safeSmooth(8.8, 11.2, t);
+                // Subtle cyan-first stagger characteristic of cinema emulsion layers (C^infinity softplus)
+                float3 dt = float3(
+                    softElapsed(t - baseInd, indTau),
+                    softElapsed(t - (baseInd + 0.50), indTau),
+                    softElapsed(t - (baseInd + 1.05), indTau)
+                ) * cd3Gate;
                 float3 dyeGrowth = 1.0 - exp(-0.072 * dt);
                 float fixLock = safeSmooth(28.0, 36.8, t);
                 float3 dCur = dCMY * mix(dyeGrowth, float3(1.0), fixLock);
@@ -739,13 +818,17 @@ struct DevelopingTrayMetalView: NSViewRepresentable {
                 // B&W Inverted Negative First Dev -> Reversal Flash -> Positive Dye -> 5000K Backlight
                 // =================================================================
                 float blurPx = 10.5 * (1.0 - safeSmooth(12.0, 32.0, t));
-                float3 targetLin = sampleBlurredLinear(photoTex, linSamp, photoUV, blurPx, invImg);
+                float3 targetLin = sampleBlurredLinear(photoTex, linSamp, photoUV, blurPx, baseScale, invImg);
+                float3 macroLin = sampleMacroInductionLinear(photoTex, linSamp, photoUV, blurPx, baseScale, invImg);
                 float targetLuma = clamp(dot(targetLin, float3(0.2126, 0.7152, 0.0722)), 0.003, 1.0);
+                float macroLuma = clamp(dot(macroLin, float3(0.2126, 0.7152, 0.0722)), 0.003, 1.0);
 
                 // Phase 1 (0-11.5s): First Developer produces a B&W NEGATIVE silver image
-                // (bright scene areas turn dark, dark shadows remain clear on translucent base)
+                // (bright scene areas break induction earlier & turn dark, shadows remain clear)
                 float invLuma = clamp(1.0 - pow(targetLuma, 0.65), 0.02, 0.98);
-                float firstDevProgress = safeSmooth(1.0 + (chemFlow - 0.5) * 2.4, 11.2, t);
+                float tFirstInd = 1.6 + 3.0 * (1.0 - pow(macroLuma, 0.55)) + (chemFlow - 0.5) * 2.2;
+                float dtFirst = softElapsed(t - tFirstInd, 1.35) * immerseGate;
+                float firstDevProgress = mix(1.0 - exp(-0.34 * dtFirst), 1.0, safeSmooth(9.5, 11.4, t));
                 float negSilver = mix(0.28, invLuma * 0.52, firstDevProgress);
                 float3 firstDevView = float3(negSilver * 0.72, negSilver * 0.64, negSilver * 0.58);
 
@@ -755,16 +838,21 @@ struct DevelopingTrayMetalView: NSViewRepresentable {
                 float sweepBand = exp(-pow((photoUV.x - revP) * 2.6, 2.0));
                 float revFlash = revSweep * (0.28 + 0.42 * sweepBand);
 
-                // Phase 3 (15.5-34.0s): Color Developer builds positive C/M/Y dyes while
-                // Bleach-Fix dissolves the B&W negative silver image!
+                // Phase 3 (15.5-34.0s): Color Developer builds positive C/M/Y dyes via macro wet induction
+                // while Bleach-Fix dissolves the B&W negative silver image!
                 float3 clampedRGB = clamp(targetLin, 0.003, 1.0);
                 float3 dCMY = -log10(clampedRGB);
+                float dMacroMean = dot(-log10(clamp(macroLin, 0.003, 1.0)), float3(0.30, 0.55, 0.15));
                 float flowOff = (chemFlow - 0.5) * 3.6;
-                float3 dyeP = float3(
-                    safeSmooth(15.5 + flowOff, 30.5 + flowOff, t),
-                    safeSmooth(16.8 + flowOff, 31.8 + flowOff, t),
-                    safeSmooth(18.0 + flowOff, 33.0 + flowOff, t)
-                );
+                float tPosInd = 15.4 + 3.4 * exp(-dMacroMean * 0.95) + flowOff;
+                float posGate = safeSmooth(13.8, 16.0, t);
+                float3 dtPos = float3(
+                    softElapsed(t - tPosInd, 1.55),
+                    softElapsed(t - (tPosInd + 1.15), 1.55),
+                    softElapsed(t - (tPosInd + 2.25), 1.55)
+                ) * posGate;
+                float posLock = safeSmooth(29.0, 34.5, t);
+                float3 dyeP = mix(1.0 - exp(-0.18 * dtPos), float3(1.0), posLock);
                 float3 positiveColor = pow(float3(10.0), -dCMY * dyeP);
                 float bleachClear = safeSmooth(16.5, 32.5, t);
                 float3 slideInTank = mix(firstDevView, positiveColor, bleachClear);
@@ -792,13 +880,18 @@ struct DevelopingTrayMetalView: NSViewRepresentable {
 
                 // Heavy milky blur slowly sharpening as dyes migrate into receiving layer
                 float blurPx = 22.0 * (1.0 - safeSmooth(4.0, 31.5, t));
-                float3 targetLin = sampleBlurredLinear(photoTex, linSamp, photoUV, blurPx, invImg);
+                float3 targetLin = sampleBlurredLinear(photoTex, linSamp, photoUV, blurPx, baseScale, invImg);
+                float3 macroLin = sampleMacroInductionLinear(photoTex, linSamp, photoUV, blurPx, baseScale, invImg);
+                float dMacroMean = dot(-log10(clamp(macroLin, 0.003, 1.0)), float3(0.30, 0.55, 0.15));
+                float indShift = 2.6 * exp(-dMacroMean * 0.90);
+                float podGate = safeSmooth(1.5, 4.2, t);
 
-                // Real Polaroid dye diffusion order: Cyan/Green arrive earlier, Magenta/Yellow later
+                // Real Polaroid dye diffusion order: Cyan/Green arrive earlier, Magenta/Yellow later (C^infinity softplus)
                 float flowOff = (chemFlow - 0.5) * 4.5;
-                float diffG = safeSmooth(5.5 + flowOff, 26.5 + flowOff, t);
-                float diffB = safeSmooth(6.0 + flowOff, 27.5 + flowOff, t);
-                float diffR = safeSmooth(9.5 + flowOff, 32.5 + flowOff, t);
+                float settleLock = safeSmooth(28.5, 34.0, t);
+                float diffG = mix(1.0 - exp(-0.115 * softElapsed(t - (5.8 + indShift + flowOff), 1.80) * podGate), 1.0, settleLock);
+                float diffB = mix(1.0 - exp(-0.110 * softElapsed(t - (6.4 + indShift + flowOff), 1.80) * podGate), 1.0, settleLock);
+                float diffR = mix(1.0 - exp(-0.095 * softElapsed(t - (9.2 + indShift + flowOff), 1.80) * podGate), 1.0, settleLock);
 
                 float3 diffused = float3(
                     mix(0.32, targetLin.r, diffR),

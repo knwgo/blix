@@ -41,6 +41,15 @@ public struct ToneCurves: Codable, Equatable, Sendable {
         self.green = green
         self.blue = blue
     }
+
+    public init(from decoder: Decoder) throws {
+        let linear = [CurvePoint(x: 0, y: 0), CurvePoint(x: 1, y: 1)]
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.master = try c.decodeIfPresent([CurvePoint].self, forKey: .master) ?? linear
+        self.red = try c.decodeIfPresent([CurvePoint].self, forKey: .red) ?? linear
+        self.green = try c.decodeIfPresent([CurvePoint].self, forKey: .green) ?? linear
+        self.blue = try c.decodeIfPresent([CurvePoint].self, forKey: .blue) ?? linear
+    }
 }
 
 // MARK: - Split Toning
@@ -64,6 +73,15 @@ public struct SplitToning: Codable, Equatable, Sendable {
         self.highlightHue = highlightHue
         self.highlightSaturation = highlightSaturation
         self.balance = balance
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.shadowHue = try c.decodeIfPresent(Float.self, forKey: .shadowHue) ?? 0.58
+        self.shadowSaturation = try c.decodeIfPresent(Float.self, forKey: .shadowSaturation) ?? 0.0
+        self.highlightHue = try c.decodeIfPresent(Float.self, forKey: .highlightHue) ?? 0.11
+        self.highlightSaturation = try c.decodeIfPresent(Float.self, forKey: .highlightSaturation) ?? 0.0
+        self.balance = try c.decodeIfPresent(Float.self, forKey: .balance) ?? 0.0
     }
 }
 
@@ -96,7 +114,7 @@ public struct FilmLUTSettings: Codable, Equatable, Sendable {
     public init(
         selectedPresetID: String? = nil,
         customLUTPath: String? = nil,
-        intensity: Float = 0.75,
+        intensity: Float = 1.0,
         inputSpace: LUTInputSpace = .sRGB
     ) {
         self.selectedPresetID = selectedPresetID
@@ -104,26 +122,57 @@ public struct FilmLUTSettings: Codable, Equatable, Sendable {
         self.intensity = intensity
         self.inputSpace = inputSpace
     }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.selectedPresetID = try c.decodeIfPresent(String.self, forKey: .selectedPresetID)
+        self.customLUTPath = try c.decodeIfPresent(String.self, forKey: .customLUTPath)
+        self.intensity = try c.decodeIfPresent(Float.self, forKey: .intensity) ?? 1.0
+        self.inputSpace = try c.decodeIfPresent(LUTInputSpace.self, forKey: .inputSpace) ?? .sRGB
+    }
 }
 
 // MARK: - Film Grain
 
-public enum GrainProfile: String, Codable, CaseIterable, Identifiable, Sendable {
+public enum GrainProfile: String, Codable, Hashable, CaseIterable, Identifiable, Sendable {
     case none = "None"
     case fine100 = "Fine 100"
+    case warm200 = "Everyday 200"
     case medium400 = "Medium 400"
     case coarse800 = "Coarse 800"
+    case night1600 = "Night 1600"
+    case monoFine100 = "Mono 100"
     case silverMono = "Silver Mono"
+    case monoPush1600 = "Mono 1600"
 
     public var id: String { rawValue }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = (try? container.decode(String.self)) ?? ""
+        self = GrainProfile(rawValue: raw) ?? .none
+    }
+
+    public var isMonochrome: Bool {
+        switch self {
+        case .monoFine100, .silverMono, .monoPush1600:
+            return true
+        case .none, .fine100, .warm200, .medium400, .coarse800, .night1600:
+            return false
+        }
+    }
 
     public var displayName: String {
         switch self {
         case .none: return "None"
-        case .fine100: return "T-Grain 100"
-        case .medium400: return "Classic 400"
-        case .coarse800: return "Cubic 800"
-        case .silverMono: return "Silver Mono 400"
+        case .fine100: return "Fine ISO 50–100"
+        case .warm200: return "Everyday ISO 200"
+        case .medium400: return "Classic ISO 400"
+        case .coarse800: return "High ISO 800"
+        case .night1600: return "Night ISO 1600"
+        case .monoFine100: return "B&W ISO 50–100"
+        case .silverMono: return "B&W ISO 400"
+        case .monoPush1600: return "B&W ISO 1600–3200"
         }
     }
 
@@ -132,18 +181,28 @@ public enum GrainProfile: String, Codable, CaseIterable, Identifiable, Sendable 
         case .none:
             return FilmGrainSettings(profile: .none, intensity: 0.0, size: 1.0, roughness: 0.5, chromaAmount: 0.35)
         case .fine100:
-            return FilmGrainSettings(profile: .fine100, intensity: 0.26, size: 0.85, roughness: 0.40, chromaAmount: 0.24)
+            return FilmGrainSettings(profile: .fine100, intensity: 0.14, size: 0.84, roughness: 0.36, chromaAmount: 0.22)
+        case .warm200:
+            return FilmGrainSettings(profile: .warm200, intensity: 0.22, size: 0.98, roughness: 0.45, chromaAmount: 0.30)
         case .medium400:
-            return FilmGrainSettings(profile: .medium400, intensity: 0.44, size: 1.15, roughness: 0.58, chromaAmount: 0.34)
+            return FilmGrainSettings(profile: .medium400, intensity: 0.32, size: 1.12, roughness: 0.54, chromaAmount: 0.36)
         case .coarse800:
-            return FilmGrainSettings(profile: .coarse800, intensity: 0.64, size: 1.48, roughness: 0.76, chromaAmount: 0.42)
+            return FilmGrainSettings(profile: .coarse800, intensity: 0.44, size: 1.28, roughness: 0.62, chromaAmount: 0.42)
+        case .night1600:
+            return FilmGrainSettings(profile: .night1600, intensity: 0.56, size: 1.44, roughness: 0.70, chromaAmount: 0.48)
+        case .monoFine100:
+            return FilmGrainSettings(profile: .monoFine100, intensity: 0.16, size: 0.88, roughness: 0.48, chromaAmount: 0.0)
         case .silverMono:
-            return FilmGrainSettings(profile: .silverMono, intensity: 0.50, size: 1.25, roughness: 0.68, chromaAmount: 0.0)
+            return FilmGrainSettings(profile: .silverMono, intensity: 0.36, size: 1.16, roughness: 0.64, chromaAmount: 0.0)
+        case .monoPush1600:
+            return FilmGrainSettings(profile: .monoPush1600, intensity: 0.58, size: 1.42, roughness: 0.76, chromaAmount: 0.0)
         }
     }
 }
 
-public struct FilmGrainSettings: Codable, Equatable, Sendable {
+public struct FilmGrainSettings: Codable, Hashable, Sendable {
+    public static let none = FilmGrainSettings()
+
     public var profile: GrainProfile
     public var intensity: Float      // 0...1
     public var size: Float           // 0.5...3.0
@@ -163,6 +222,15 @@ public struct FilmGrainSettings: Codable, Equatable, Sendable {
         self.roughness = roughness
         self.chromaAmount = chromaAmount
     }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.profile = try c.decodeIfPresent(GrainProfile.self, forKey: .profile) ?? .none
+        self.intensity = try c.decodeIfPresent(Float.self, forKey: .intensity) ?? 0.0
+        self.size = try c.decodeIfPresent(Float.self, forKey: .size) ?? 1.0
+        self.roughness = try c.decodeIfPresent(Float.self, forKey: .roughness) ?? 0.5
+        self.chromaAmount = try c.decodeIfPresent(Float.self, forKey: .chromaAmount) ?? 0.35
+    }
 }
 
 public struct GrainPhysicsOptions: Codable, Equatable, Sendable {
@@ -181,6 +249,14 @@ public struct GrainPhysicsOptions: Codable, Equatable, Sendable {
         self.enableCrowdedEmulsions = enableCrowdedEmulsions
         self.enableEmulsionMTF = enableEmulsionMTF
         self.enableExposureCoupling = enableExposureCoupling
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.enableMultiLayerNPS = try c.decodeIfPresent(Bool.self, forKey: .enableMultiLayerNPS) ?? true
+        self.enableCrowdedEmulsions = try c.decodeIfPresent(Bool.self, forKey: .enableCrowdedEmulsions) ?? true
+        self.enableEmulsionMTF = try c.decodeIfPresent(Bool.self, forKey: .enableEmulsionMTF) ?? true
+        self.enableExposureCoupling = try c.decodeIfPresent(Bool.self, forKey: .enableExposureCoupling) ?? true
     }
 }
 
@@ -346,6 +422,18 @@ public struct GeometrySettings: Codable, Equatable, Sendable {
         self.aspectRatio = aspectRatio
     }
 
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawRot = try c.decodeIfPresent(Int.self, forKey: .rotationSteps90) ?? 0
+        self.rotationSteps90 = ((rawRot % 4) + 4) % 4
+        self.straightenDegrees = try c.decodeIfPresent(Float.self, forKey: .straightenDegrees) ?? 0
+        self.cropX = try c.decodeIfPresent(Float.self, forKey: .cropX) ?? 0
+        self.cropY = try c.decodeIfPresent(Float.self, forKey: .cropY) ?? 0
+        self.cropWidth = try c.decodeIfPresent(Float.self, forKey: .cropWidth) ?? 1
+        self.cropHeight = try c.decodeIfPresent(Float.self, forKey: .cropHeight) ?? 1
+        self.aspectRatio = try c.decodeIfPresent(CropAspectRatio.self, forKey: .aspectRatio) ?? .original
+    }
+
     public mutating func resetCrop() {
         cropX = 0
         cropY = 0
@@ -380,14 +468,14 @@ public struct GeometrySettings: Codable, Equatable, Sendable {
 
 // MARK: - Film Halation
 
-public enum HalationMode: String, Codable, CaseIterable, Identifiable, Sendable {
+public enum HalationMode: String, Codable, Hashable, CaseIterable, Identifiable, Sendable {
     case halation
     case bloom
 
     public var id: String { rawValue }
 }
 
-public struct HalationSettings: Codable, Equatable, Sendable {
+public struct HalationSettings: Codable, Hashable, Sendable {
     public var mode: HalationMode
     public var intensity: Float   // 0...1
     public var threshold: Float   // 0.5...0.98
@@ -440,6 +528,8 @@ public struct EditParameters: Codable, Equatable, Sendable {
     public var tint: Float           // -1...1 (green/magenta)
 
     // Optics & Film Texture
+    public var scannerTone: Float    // 0...1 (Frontier/Noritsu low-frequency shadow latitude support)
+    public var lensCharacter: Float  // 0...1 (vintage glass / disposable meniscus edge softness & dispersion)
     public var fade: Float           // 0...1
     public var vignette: Float       // 0...1
     public var mist: Float           // 0...1
@@ -470,6 +560,8 @@ public struct EditParameters: Codable, Equatable, Sendable {
         filterY: Float = 0,
         temperature: Float = 0,
         tint: Float = 0,
+        scannerTone: Float = 0,
+        lensCharacter: Float = 0,
         fade: Float = 0,
         vignette: Float = 0,
         mist: Float = 0,
@@ -493,6 +585,8 @@ public struct EditParameters: Codable, Equatable, Sendable {
         self.filterY = filterY
         self.temperature = temperature
         self.tint = tint
+        self.scannerTone = scannerTone
+        self.lensCharacter = lensCharacter
         self.fade = fade
         self.vignette = vignette
         self.mist = mist
@@ -519,6 +613,8 @@ public struct EditParameters: Codable, Equatable, Sendable {
         self.filterY = try c.decodeIfPresent(Float.self, forKey: .filterY) ?? 0
         self.temperature = try c.decodeIfPresent(Float.self, forKey: .temperature) ?? 0
         self.tint = try c.decodeIfPresent(Float.self, forKey: .tint) ?? 0
+        self.scannerTone = try c.decodeIfPresent(Float.self, forKey: .scannerTone) ?? 0
+        self.lensCharacter = try c.decodeIfPresent(Float.self, forKey: .lensCharacter) ?? 0
         self.fade = try c.decodeIfPresent(Float.self, forKey: .fade) ?? 0
         self.vignette = try c.decodeIfPresent(Float.self, forKey: .vignette) ?? 0
         self.mist = try c.decodeIfPresent(Float.self, forKey: .mist) ?? 0

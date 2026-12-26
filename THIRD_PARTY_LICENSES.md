@@ -1,25 +1,25 @@
 # Third-Party Licenses & Notices
 
-While the **Blix** source code (Swift / Metal / scripts) is licensed under the **MIT License** (see [LICENSE](LICENSE)), the bundled film simulation LUT assets come from two open-source / open-content upstream sources as detailed below.
+While all **Blix** application source code (Swift / Metal / C++ bridge / scripts) and **4 original Blix film presets** (`kodakFunSaver800.dlut` + 3 procedural neutral reference stocks `blixNeutral100`, `blixPrint200`, `blixSlide50` in `BuiltinFilmLUTs.swift`) are licensed under the **MIT License** (see [LICENSE](LICENSE)), the remaining **66 empirical-calibrated `.dlut` film simulation profiles** in `Sources/BlixCore/Resources/FilmLUTs/` combine Blix's 31-band physical spectral & H&D HDR engine with measured reference targets from two open upstream collections, alongside a dynamically loaded fallback RAW library, as detailed below.
 
 ---
 
-## 1. RawTherapee Film Simulation LUTs (46 `.dlut` files)
+## 1. RawTherapee-Calibrated Film Simulation LUTs (46 `.dlut` files)
 
-- **Origin**: Resampled to 48×48×48 16-bit binary `.dlut` format (with monochromatic luminance enforcement for Black-and-White stocks) from the **RawTherapee Film Simulation Collection (version 2015-09-20)**.
+- **Origin**: Empirical unclipped midtone color measurements from the **RawTherapee Film Simulation Collection (version 2015-09-20)**, inverse-fitted to Blix's 31-band (400–700nm) physical spectral sensitometry, H&D highlight shoulder, and $C^2$ smooth residual model to generate `48×48×48` 16-bit Display P3 HDR (`flags=1`, `[0, 8.0]`) `.dlut` tables (with strict Rec.709 monochromatic luminance enforcement for Black-and-White stocks).
 - **License**: **Creative Commons Attribution-ShareAlike 4.0 International (CC BY-SA 4.0)**
   https://creativecommons.org/licenses/by-sa/4.0/
 - **Credits**:
   - Pat David
   - Pavlov Dmitry
   - Michael Ezra
-- **Modifications**: Each selected Hald CLUT PNG was trilinearly resampled into a compact 48³ 16-bit `.dlut` table using `scripts/bake-dluts.swift` so that `Blix` has zero runtime dependency on external PNG archives. Under CC BY-SA 4.0, those 46 `.dlut` files (and any modified derivatives of them) remain licensed under **CC BY-SA 4.0**.
+- **Modifications**: Each selected Hald CLUT PNG's unclipped midtone color response was fitted via `scripts/fit-empirical-targets.py` and baked via `scripts/bake-spectral-dluts.swift` into a smooth 16-bit Display P3 HDR `48×48×48` (`flags=1`) `.dlut` table with physical H&D highlight roll-off and wide-gamut dye extrapolation, so that `Blix` has zero runtime dependency on external PNG archives. Under CC BY-SA 4.0, those 46 `.dlut` data files (and any modified derivatives of them) remain licensed under **CC BY-SA 4.0**; ShareAlike applies strictly to those 46 `.dlut` data files themselves and does not affect Blix's MIT-licensed application source code or MIT-licensed film profiles.
 
 ---
 
-## 2. Spectral Film Simulation LUTs (20 `.dlut` files)
+## 2. Datasheet Spectral-Calibrated Film Simulation LUTs (20 `.dlut` files)
 
-- **Origin**: Generated from official film & print-paper spectrophotometric datasheets via **[JanLohse/spectral_film_lut](https://github.com/JanLohse/spectral_film_lut)** (physical spectral dye & characteristic-curve simulation), inverted against Blix's process-aware H&D Filmic curve into 48×48×48 16-bit binary `.dlut` format.
+- **Origin**: Calibrated from official film & print-paper spectrophotometric datasheets via **[JanLohse/spectral_film_lut](https://github.com/JanLohse/spectral_film_lut)** (physical spectral dye & characteristic-curve simulation), inverse-fitted to Blix's 31-band physical spectral, H&D highlight shoulder, and $C^2$ smooth residual model and upgraded into `48×48×48` 16-bit Display P3 HDR (`flags=1`, `[0, 8.0]`) `.dlut` format.
 - **Included `.dlut` files**:
   - `kodakGold200.dlut`, `kodakUltramax400.dlut`, `kodakAerocolor125.dlut`, `kodakVericolor160.dlut`, `kodakEktachromeE100.dlut`
   - `kodakVision3_50D.dlut`, `kodakVision3_250D.dlut`, `kodakVision3_500T.dlut`, `kodakVerita200D.dlut`, `kodakEastman5247.dlut`, `kodakEXR200T.dlut`, `kodakVision320T.dlut`, `kodakDoubleX5222.dlut`
@@ -36,7 +36,14 @@ While the **Blix** source code (Swift / Metal / scripts) is licensed under the *
 
 ---
 
-## 3. LibRaw (0.22.3) — Dynamic Fallback RAW Decoder
+## 3. Blix Original Film Profiles (4 presets)
+
+- **Included profiles**: `kodakFunSaver800.dlut` (in `Sources/BlixCore/Resources/FilmLUTs/`) and the 3 procedural neutral reference stocks `blixNeutral100`, `blixPrint200`, and `blixSlide50` (in `Sources/BlixCore/Color/BuiltinFilmLUTs.swift`).
+- **License**: Original clean-room physical sensitometric profiles distributed under the repository's **MIT License** (`Copyright (c) 2026 knwgo`; see [LICENSE](LICENSE)).
+
+---
+
+## 4. LibRaw (0.22.3) — Dynamic Fallback RAW Decoder
 
 - **Origin**: **[LibRaw/LibRaw](https://github.com/LibRaw/LibRaw)** (version `0.22.3`), built unmodified from upstream source via `scripts/build-libraw.sh` as a standalone dynamic library (`Contents/Frameworks/libraw_r.dylib`).
 - **Usage**: Loaded dynamically at runtime (`dlopen`) via Blix's MIT-licensed C bridge (`Contents/Frameworks/libblix_libraw.dylib`) strictly as an automatic fallback when the host macOS version's `CIRAWFilter` does not support a camera body or RAW format. Users may independently rebuild and replace `Contents/Frameworks/libraw_r.dylib` with any binary-compatible LibRaw build.
@@ -46,4 +53,4 @@ While the **Blix** source code (Swift / Metal / scripts) is licensed under the *
 
 ### Trademark Disclaimer
 
-The trademarked names appearing in film stock titles (e.g., Kodak, Gold, UltraMax, Portra, Ektar, Vision3, Verita, Eastman, Double-X, Tri-X, Ektachrome, Fuji, Eterna, Natura, Velvia, Provia, Acros, Instax, Ilford, Agfa, Polaroid, Rollei, Lomography) are used strictly for informational purposes to indicate which classic film stock each LUT profile is designed to approximate. `Blix` is not affiliated with, sponsored by, or endorsed by any of those trademark owners.
+The trademarked names appearing in film stock titles (e.g., Kodak, FunSaver, Gold, UltraMax, Portra, Ektar, Aerocolor, Vericolor, Vision3, Verita, Eastman, EXR, Double-X, Tri-X, T-Max, Ektachrome, Elite Chrome, Kodachrome, Fuji, Fujifilm, Superia, Reala, Natura, Eterna, Velvia, Provia, Astia, Sensia, Acros, Neopan, Instax, Ilford, HP5, FP4, Delta, Pan F, Agfa, Vista, Precisa, Ultra, APX, Polaroid, Rollei, Retro, Lomography, X-Pro, Redscale) are used strictly for informational purposes to indicate which classic film stock each LUT profile is designed to approximate. `Blix` is not affiliated with, sponsored by, or endorsed by any of those trademark owners.

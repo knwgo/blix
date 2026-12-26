@@ -217,6 +217,7 @@ struct MainView: View {
                                 texture: viewModel.displayTexture,
                                 renderEngine: viewModel.renderEngine,
                                 isLinearSource: viewModel.isDisplayingLinearFallback,
+                                useWideGamutP3: settings.darkroomCanvasGamut == .displayP3,
                                 zoomScale: $viewModel.zoomScale,
                                 panOffset: $viewModel.panOffset,
                                 isInteractive: !viewModel.isCropping,

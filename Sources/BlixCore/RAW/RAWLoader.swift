@@ -386,6 +386,11 @@ public final class RAWLoader: Sendable {
         rawFilter.isDraftModeEnabled = false
         rawFilter.boostAmount = 0.0
         rawFilter.boostShadowAmount = 0.0
+        rawFilter.sharpnessAmount = 0.0
+        rawFilter.contrastAmount = 0.0
+        rawFilter.detailAmount = 0.0
+        rawFilter.luminanceNoiseReductionAmount = 0.0
+        rawFilter.colorNoiseReductionAmount = 0.20
         rawFilter.extendedDynamicRangeAmount = 2.0
         rawFilter.exposure = 0.66
 

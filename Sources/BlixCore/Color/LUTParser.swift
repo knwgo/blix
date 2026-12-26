@@ -7,6 +7,7 @@ public struct LUT3D: Sendable {
     public let cacheID: UUID
     public let title: String
     public let size: Int
+    public let flags: UInt16
     public let domainMin: SIMD3<Float>
     public let domainMax: SIMD3<Float>
     /// Stored in R-fastest, G-middle, B-slowest order (`index = r + g * size + b * size * size`),
@@ -17,6 +18,7 @@ public struct LUT3D: Sendable {
         cacheID: UUID = UUID(),
         title: String,
         size: Int,
+        flags: UInt16 = 0,
         domainMin: SIMD3<Float> = SIMD3<Float>(0, 0, 0),
         domainMax: SIMD3<Float> = SIMD3<Float>(1, 1, 1),
         data: [SIMD4<Float>]
@@ -24,6 +26,7 @@ public struct LUT3D: Sendable {
         self.cacheID = cacheID
         self.title = title
         self.size = size
+        self.flags = flags
         self.domainMin = domainMin
         self.domainMax = domainMax
         self.data = data
@@ -372,7 +375,7 @@ public enum LUTParser {
         bytes.reserveCapacity(8 + lut.data.count * 6)
         bytes.append(contentsOf: [0x44, 0x4C, 0x55, 0x54]) // "DLUT"
         var sz = UInt16(lut.size).littleEndian
-        var flags = UInt16(0).littleEndian
+        var flags = lut.flags.littleEndian
         withUnsafeBytes(of: &sz) { bytes.append(contentsOf: $0) }
         withUnsafeBytes(of: &flags) { bytes.append(contentsOf: $0) }
 
@@ -399,6 +402,7 @@ public enum LUTParser {
         }
 
         let size = Int(UInt16(bytes[4]) | (UInt16(bytes[5]) << 8))
+        let flags = UInt16(bytes[6]) | (UInt16(bytes[7]) << 8)
         let count = size * size * size
         let expectedBytes = 8 + count * 6
         guard size >= 2, bytes.count == expectedBytes else {
@@ -421,6 +425,7 @@ public enum LUTParser {
         return LUT3D(
             title: title ?? url.deletingPathExtension().lastPathComponent,
             size: size,
+            flags: flags,
             data: data
         )
     }

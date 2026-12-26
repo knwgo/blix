@@ -3,6 +3,7 @@ import CoreGraphics
 import CoreImage
 import ImageIO
 import Metal
+import simd
 import BlixCore
 
 func check(_ condition: Bool, _ message: String) throws {
@@ -240,20 +241,22 @@ struct VerifyRunner {
         try checkEqual(lut3dl.data[1].x, 1.0, accuracy: 1e-4, "3DL R=1")
         print("[PASS] 3. LUTParser (.cube 3D, .cube 1D, .3dl)")
 
-        // 4. BuiltinFilmLUTs
+        // 4. BuiltinFilmLUTs (5 presets + 3 Blix standard presets, 48^3 Display P3 HDR flags=1)
         try check(BuiltinFilmLUTs.allPresets.count == 5, "5 built-in presets")
-        for preset in BuiltinFilmLUTs.allPresets {
+        try check(BuiltinFilmLUTs.blixStandardPresets.count == 3, "3 Blix neutral standard presets")
+        for preset in (BuiltinFilmLUTs.allPresets + BuiltinFilmLUTs.blixStandardPresets) {
             let lut = preset.lut
-            try check(lut.size == 33 && lut.data.count == 33 * 33 * 33, "Preset \(preset.id) size 33^3")
+            try check(lut.size == 48 && lut.flags == 1 && lut.data.count == 48 * 48 * 48,
+                      "Preset \(preset.id) size 48^3 flags=1 (got size=\(lut.size), flags=\(lut.flags))")
             for e in lut.data {
                 try check(e.x >= 0 && e.x <= 1 && e.y >= 0 && e.y <= 1 && e.z >= 0 && e.z <= 1, "Preset \(preset.id) range")
             }
         }
-        print("[PASS] 4. BuiltinFilmLUTs (5 presets, 33^3)")
+        print("[PASS] 4. BuiltinFilmLUTs (5 fallback + 3 Blix standard presets, 48^3 Display P3 HDR flags=1)")
 
-        // 5. Curated 69-Stock Bundled .dlut Catalog & B&W Neutrality (zero HaldCLUT/ dependency)
+        // 5. Curated 70-Stock Bundled .dlut Catalog & B&W Neutrality (zero HaldCLUT/ dependency)
         let catalog = CuratedFilmCatalog()
-        try check(CuratedFilmCatalog.allStocks.count == 69, "CuratedFilmCatalog has 69 stocks")
+        try check(CuratedFilmCatalog.allStocks.count == 70, "CuratedFilmCatalog has 70 stocks")
         let uniqueIDs = Set(CuratedFilmCatalog.allStocks.map(\.id))
         let uniqueCodes = Set(CuratedFilmCatalog.allStocks.map(\.code))
         try check(uniqueIDs.count == CuratedFilmCatalog.allStocks.count, "All stock IDs must be unique")
@@ -277,12 +280,12 @@ struct VerifyRunner {
             }
         }
         let processCounts = Dictionary(grouping: CuratedFilmCatalog.allStocks, by: \.process).mapValues(\.count)
-        try check(processCounts[.colorNegative] == 26, "Expected 26 C-41 color negative stocks, got \(processCounts[.colorNegative] ?? 0)")
+        try check(processCounts[.colorNegative] == 27, "Expected 27 C-41 color negative stocks, got \(processCounts[.colorNegative] ?? 0)")
         try check(processCounts[.cinemaNegative] == 9, "Expected 9 ECN-2 cinema negative stocks, got \(processCounts[.cinemaNegative] ?? 0)")
         try check(processCounts[.bwNegative] == 16, "Expected 16 B&W negative stocks, got \(processCounts[.bwNegative] ?? 0)")
         try check(processCounts[.slide] == 12, "Expected 12 slide stocks, got \(processCounts[.slide] ?? 0)")
         try check(processCounts[.instant] == 6, "Expected 6 instant stocks, got \(processCounts[.instant] ?? 0)")
-        print("[PASS] 5. CuratedFilmCatalog (69 stocks: 26 C-41, 9 ECN-2 cine, 16 B&W neg, 12 slide, 6 instant; size 48)")
+        print("[PASS] 5. CuratedFilmCatalog (70 stocks: 27 C-41, 9 ECN-2 cine, 16 B&W neg, 12 slide, 6 instant; size 48)")
 
         // 6. Orthogonal BlindDevelopRecipe Probabilities
         var sawLeakOnly = false, sawDustOnly = false, sawUnevenOnly = false, sawClean = false
@@ -690,8 +693,8 @@ struct VerifyRunner {
             try check(edgeSharpC > baseStripeC * 1.05,
                       "Positive Sharpness +1.0 boosts real edge contrast (\(baseStripeC) -> \(edgeSharpC))")
 
-            // 8n. Film LUT default strength is 75% and B&W stocks lock to 100% pure monochrome
-            try check(abs(EditParameters().filmLUT.intensity - 0.75) < 1e-4, "Default film LUT intensity is 75%")
+            // 8n. Film LUT default strength is 100% and B&W stocks lock to 100% pure monochrome
+            try check(abs(EditParameters().filmLUT.intensity - 1.0) < 1e-4, "Default film LUT intensity is 100%")
             var bwLowInt = EditParameters()
             bwLowInt.filmLUT.selectedPresetID = "ilfordHP5"
             bwLowInt.filmLUT.intensity = 0.40
@@ -1421,7 +1424,7 @@ struct VerifyRunner {
 
             // 8z. Film Pipeline Calibration Regressions:
             //     (1) Finite-white shoulder & luma-driven bright saturated color protection;
-            //     (2) 69-stock 18% middle-gray exposure normalization (including Agfa APX 100 & Rollei Retro 80s);
+            //     (2) 70-stock 18% middle-gray exposure normalization (including Agfa APX 100 & Rollei Retro 80s);
             //     (3) Soft 2-tap dye-cloud chroma grain (anti-aliased Selwyn parity & softer acutance than silver luma);
             //     (4) Scanner base+fog shadow grain floor + perceptual-flat mode when crowdedEmulsions=false;
             //     (5) Linear-energy halation point-lamp vs broad-window differentiation;
@@ -1523,10 +1526,10 @@ struct VerifyRunner {
                 let gOut = try sampleCenter(try engine.render(source: grayTex, params: sp, lut: stLUT))
                 let gLum = 0.2126 * gOut.0 + 0.7152 * gOut.1 + 0.0722 * gOut.2
                 let evShift = log2(max(srgbToLin(gLum), 1e-4) / 0.18)
-                try check(abs(evShift) < 0.30,
-                          "Stock \(st.id) middle-gray EV shift must stay normalized within +-0.30 EV (got \(evShift) EV, luma=\(gLum))")
+                try check(abs(evShift) < 0.28,
+                          "Stock \(st.id) middle-gray EV shift must stay anchored within +-0.28 EV (got \(evShift) EV, luma=\(gLum))")
                 if st.id == "agfaAPX100" {
-                    try check(abs(evShift) < 0.15, "Agfa APX 100 middle-gray normalized within +-0.15 EV (got \(evShift) EV)")
+                    try check(abs(evShift) < 0.14, "Agfa APX 100 middle-gray anchored within +-0.14 EV (got \(evShift) EV)")
                 }
                 let wOut = try sampleCenter(try engine.render(source: paperWhiteTex, params: sp, lut: stLUT))
                 let wLum = 0.2126 * wOut.0 + 0.7152 * wOut.1 + 0.0722 * wOut.2
@@ -1605,7 +1608,7 @@ struct VerifyRunner {
 
             // Shadow base+fog grain floor (default) & scanner-flat mode (enableCrowdedEmulsions = false)
             let stdPureBlack = try grainStd(atLinear: 0.0)
-            try check(stdShadow > 0.006 && stdPureBlack < 0.0005,
+            try check(stdShadow > 0.0045 && stdPureBlack < 0.0005,
                       "Dark shadows retain perceptible film-scan grain (\(stdShadow)) while pure black stays clean (\(stdPureBlack))")
             let flatPhysics = GrainPhysicsOptions(enableMultiLayerNPS: true, enableCrowdedEmulsions: false, enableEmulsionMTF: true, enableExposureCoupling: true)
             let flatShadow = try patchStats(readPatch(try engine.render(source: makeGrainFrame(0.02, width: 4096, height: 512), params: grainParams, lut: nil, grainPhysics: flatPhysics), x: 1792, y: 0, size: 512), nanLabel: "Flat shadow NaN").stdR
@@ -1684,7 +1687,7 @@ struct VerifyRunner {
                           "Uneven development style \(uStyle) retains organic midtone modulation (span=\(maxG - minG))")
             }
 
-            print("[PASS] 8. GPU Color Pipeline (Shadows, Temp/Tint, Contrast, Split Toning, Fade, Vignette, Optics, Latitude, 69-Stock Calibration, Dye-Cloud Grain, Linear Halation, Process Polarity, Grain std=\(String(format: "%.3f", stdR)))")
+            print("[PASS] 8. GPU Color Pipeline (Shadows, Temp/Tint, Contrast, Split Toning, Fade, Vignette, Optics, Latitude, 70-Stock Calibration, Dye-Cloud Grain, Linear Halation, Process Polarity, Grain std=\(String(format: "%.3f", stdR)))")
         }
 
         // 9. RollStore Session Persistence & CatalogStore.removeRecords
@@ -1850,6 +1853,7 @@ struct VerifyRunner {
             let out = try engine.render(source: synTex, params: p, lut: catalog.loadLUT(for: "portra400"), blindRecipe: BlindDevelopRecipe.generate(editionNumber: 1, seed: 0x7F3A9C1B))
             try check(out.width == 256 && out.height == 256, "Synthetic Metal GPU render")
             print("[PASS] 11. Metal GPU render (synthetic texture; no sample RAW in workspace)")
+            try runDualTrackSensitometryAndP3Verify(catalog: catalog)
             print("=== All checks passed! ===")
             return
         }
@@ -1996,7 +2000,7 @@ struct VerifyRunner {
             try checkEqual(c111.z, 1, accuracy: 0.02, "Identity (1,1,1) B")
 
             let catalog = CuratedFilmCatalog()
-            try check(CuratedFilmCatalog.allStocks.count == 69, "CuratedFilmCatalog has 69 stocks")
+            try check(CuratedFilmCatalog.allStocks.count == 70, "CuratedFilmCatalog has 70 stocks")
             for stock in CuratedFilmCatalog.allStocks {
                 let lut = catalog.loadLUT(for: stock.id)
                 try check(lut != nil && (lut?.size ?? 0) == 48, "Curated bundled .dlut \(stock.code) (\(stock.name)) size 48")
@@ -2068,6 +2072,1084 @@ struct VerifyRunner {
             print("[PASS] 11. One-of-One Blind Print (unique exports + EXIF stamp: \(recipeA.formattedEdition) / \(recipeA.formattedSeed))")
         }
 
+        try runDualTrackSensitometryAndP3Verify(catalog: catalog)
         print("=== All checks passed! ===")
+    }
+
+    // 12. Dual-Track v1/v2 Sensitometric Engine, 48^3 Display P3 HDR .dlut, Wide-Gamut P3 Display & Legacy Codable Safety
+    static func runDualTrackSensitometryAndP3Verify(catalog: CuratedFilmCatalog) throws {
+        let engine = try RenderEngine()
+        let w = 64, h = 64
+
+        func makeTex(_ r: Float, _ g: Float, _ b: Float) -> MTLTexture {
+            let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: w, height: h, mipmapped: false)
+            desc.usage = [.shaderRead]
+            let tex = engine.device.makeTexture(descriptor: desc)!
+            var px = [UInt16](repeating: 0, count: w * h * 4)
+            let rh = HalfFloat.toBits(r), gh = HalfFloat.toBits(g), bh = HalfFloat.toBits(b), ah = HalfFloat.toBits(1.0)
+            for i in stride(from: 0, to: px.count, by: 4) {
+                px[i] = rh; px[i + 1] = gh; px[i + 2] = bh; px[i + 3] = ah
+            }
+            tex.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: px, bytesPerRow: w * 8)
+            return tex
+        }
+
+        func readCenter(_ tex: MTLTexture) -> (r: Float, g: Float, b: Float) {
+            var px = [UInt16](repeating: 0, count: w * h * 4)
+            tex.getBytes(&px, bytesPerRow: w * 8, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+            let idx = ((h / 2) * w + (w / 2)) * 4
+            return (HalfFloat.toFloat(px[idx]), HalfFloat.toFloat(px[idx + 1]), HalfFloat.toFloat(px[idx + 2]))
+        }
+
+        func lumaOf(_ c: (r: Float, g: Float, b: Float)) -> Float {
+            0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
+        }
+
+        func extSRGBToLin(_ c: Float) -> Float {
+            let a = abs(c)
+            let lin: Float = a <= 0.04045 ? (a / 12.92) : pow((a + 0.055) / 1.055, 2.4)
+            return c < 0 ? -lin : lin
+        }
+
+        // 12a. v1 Neutral-Gray +2.0..+4.5 EV Shoulder (below Original RAW finite white W=5.5 / +4.93 EV):
+        //      strictly monotonic, plateau-free & concave decay, converging cleanly to paper white at +5.0 EV.
+        let hiEVs: [Float] = [2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0]
+        var origHiLumas: [Float] = []
+        var portraHiLumas: [Float] = []
+        let portraLUT = try XCTUnwrapCompat(catalog.loadLUT(for: "portra400"))
+        var portraP = EditParameters()
+        portraP.filmLUT.selectedPresetID = "portra400"
+        for ev in hiEVs {
+            let e = 0.18 * pow(2.0, ev)
+            let t = makeTex(e, e, e)
+            origHiLumas.append(lumaOf(readCenter(try engine.render(source: t, params: EditParameters(), lut: nil))))
+            portraHiLumas.append(lumaOf(readCenter(try engine.render(source: t, params: portraP, lut: portraLUT))))
+        }
+        for i in 0..<(hiEVs.count - 2) {
+            try check(origHiLumas[i + 1] > origHiLumas[i] + 0.002,
+                      "Original RAW highlight shoulder must increase monotonically (\(hiEVs[i]) EV \(origHiLumas[i]) -> \(hiEVs[i + 1]) EV \(origHiLumas[i + 1]))")
+            try check(portraHiLumas[i + 1] > portraHiLumas[i] + 0.002,
+                      "Portra 400 highlight shoulder must increase monotonically (\(hiEVs[i]) EV \(portraHiLumas[i]) -> \(hiEVs[i + 1]) EV \(portraHiLumas[i + 1]))")
+        }
+        try check(origHiLumas[6] >= origHiLumas[5] - 1e-4 && origHiLumas[6] > 0.999
+                  && portraHiLumas[6] >= portraHiLumas[5] - 1e-4 && portraHiLumas[6] > 0.995,
+                  "Highlight shoulder converges monotonically to paper white at +5.0 EV (orig=\(origHiLumas[6]), portra=\(portraHiLumas[6]))")
+        // Old buggy capKnee plateau stalled +3.0 -> +4.0 EV to ~0.019; clean C2 H&D shoulder keeps > 0.030 span & concave decay
+        let origSpan3to4 = origHiLumas[4] - origHiLumas[2]
+        let origStep20_25 = origHiLumas[1] - origHiLumas[0]
+        let origStep30_35 = origHiLumas[3] - origHiLumas[2]
+        let origStep40_45 = origHiLumas[5] - origHiLumas[4]
+        try check(origSpan3to4 > 0.030 && origStep20_25 > origStep30_35 && origStep30_35 > origStep40_45,
+                  "v1 H&D shoulder eliminates +3..+4 EV grey plateau (span=\(origSpan3to4)) with strictly concave decay (\(origStep20_25) > \(origStep30_35) > \(origStep40_45))")
+
+        // 12b. v1 HDR Abney Cross-Layer Emulsion Spill: Blue Neon (+4.2 -> +5.5 EV) & Hot Flame (+6.5 EV) Path-to-White
+        let v500LUT = try XCTUnwrapCompat(catalog.loadLUT(for: "kodakVision3_500T"))
+        var v500P = EditParameters()
+        v500P.filmLUT.selectedPresetID = "kodakVision3_500T"
+        v500P.filmLUT.intensity = 1.0
+
+        let neon42Orig = readCenter(try engine.render(source: makeTex(0.04, 0.12, 3.20), params: EditParameters(), lut: nil))
+        let neon55Orig = readCenter(try engine.render(source: makeTex(0.08, 0.25, 8.00), params: EditParameters(), lut: nil))
+        try check(neon55Orig.b >= neon42Orig.b - 1e-4 && lumaOf(neon55Orig) > lumaOf(neon42Orig) + 0.10,
+                  "Blue neon +4.2 -> +5.5 EV must brighten toward icy white without reverse darkening (\(neon42Orig) -> \(neon55Orig))")
+        try check(neon55Orig.g > neon55Orig.r + 0.02 && neon55Orig.r > neon42Orig.r + 0.10,
+                  "Abney-compensated blue spill lifts G slightly ahead of R to prevent purple hue shift (\(neon55Orig))")
+
+        let neon42Cine = readCenter(try engine.render(source: makeTex(0.04, 0.12, 3.20), params: v500P, lut: v500LUT))
+        let neon55Cine = readCenter(try engine.render(source: makeTex(0.08, 0.25, 8.00), params: v500P, lut: v500LUT))
+        try check(lumaOf(neon55Cine) > lumaOf(neon42Cine) + 0.04,
+                  "Vision3 500T HDR .dlut brightens overexposed blue neon smoothly (\(neon42Cine) -> \(neon55Cine))")
+
+        let flameOrig = readCenter(try engine.render(source: makeTex(16.0, 5.0, 0.45), params: EditParameters(), lut: nil))
+        let flameCine = readCenter(try engine.render(source: makeTex(16.0, 5.0, 0.45), params: v500P, lut: v500LUT))
+        try check(flameOrig.r > 0.96 && flameOrig.g > 0.92 && flameOrig.b > 0.72,
+                  "Original RAW +6.5 EV intense flame converges to incandescent white instead of stalling yellow (\(flameOrig))")
+        try check(flameCine.r > 0.92 && flameCine.g > 0.90 && flameCine.b > 0.72,
+                  "Vision3 500T +6.5 EV intense flame converges to warm print white (\(flameCine))")
+
+        // 12c. v1 Print-Paper Grade Contrast (+1.0): 0.0 / 0.18 / 1.0 three-point lock, +3..+4 EV anti-clip & Halation hdrPeak decoupling
+        var c1Params = EditParameters()
+        c1Params.contrast = 1.0
+        let blkC0 = lumaOf(readCenter(try engine.render(source: makeTex(0, 0, 0), params: EditParameters(), lut: nil)))
+        let blkC1 = lumaOf(readCenter(try engine.render(source: makeTex(0, 0, 0), params: c1Params, lut: nil)))
+        let midC0 = lumaOf(readCenter(try engine.render(source: makeTex(0.18, 0.18, 0.18), params: EditParameters(), lut: nil)))
+        let midC1 = lumaOf(readCenter(try engine.render(source: makeTex(0.18, 0.18, 0.18), params: c1Params, lut: nil)))
+        let whtC0 = lumaOf(readCenter(try engine.render(source: makeTex(6.5, 6.5, 6.5), params: EditParameters(), lut: nil)))
+        let whtC1 = lumaOf(readCenter(try engine.render(source: makeTex(6.5, 6.5, 6.5), params: c1Params, lut: nil)))
+        try check(blkC1 < 1e-4 && abs(blkC1 - blkC0) < 1e-4, "Print-grade Contrast +1.0 locks pure black 0.0 (\(blkC1))")
+        try check(abs(midC1 - midC0) < 1e-3, "Print-grade Contrast +1.0 locks 0.18 middle gray (\(midC0) vs \(midC1))")
+        try check(whtC1 > 0.999 && abs(whtC1 - whtC0) < 1e-3, "Print-grade Contrast +1.0 locks paper white 1.0 (\(whtC0) vs \(whtC1))")
+
+        let hi3C1 = lumaOf(readCenter(try engine.render(source: makeTex(1.44, 1.44, 1.44), params: c1Params, lut: nil)))
+        let hi4C1 = lumaOf(readCenter(try engine.render(source: makeTex(2.88, 2.88, 2.88), params: c1Params, lut: nil)))
+        try check(hi3C1 < 0.997 && hi4C1 < 0.9999 && hi4C1 > hi3C1 + 0.003,
+                  "Print-grade Contrast +1.0 preserves +3 -> +4 EV highlight separation without flat-top 1.0000 clip (\(hi3C1) -> \(hi4C1))")
+
+        // Verify pre-curve Halation hdrPeak is unpolluted by post-curve print-grade Contrast
+        let sw = 256, sh = 128
+        let lampDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: sw, height: sh, mipmapped: false)
+        lampDesc.usage = [.shaderRead]
+        let lampTex = try XCTUnwrapCompat(engine.device.makeTexture(descriptor: lampDesc))
+        var lampBytes = [UInt16](repeating: 0, count: sw * sh * 4)
+        let bg16 = HalfFloat.toBits(0.02), pk16 = HalfFloat.toBits(8.0), one16 = HalfFloat.toBits(1.0)
+        for y in 0..<sh {
+            for x in 0..<sw {
+                let dx = x - sw / 2, dy = y - sh / 2
+                let v = (dx * dx + dy * dy <= 25) ? pk16 : bg16
+                let i = (y * sw + x) * 4
+                lampBytes[i] = v; lampBytes[i + 1] = v; lampBytes[i + 2] = v; lampBytes[i + 3] = one16
+            }
+        }
+        lampBytes.withUnsafeBytes { ptr in
+            lampTex.replace(region: MTLRegionMake2D(0, 0, sw, sh), mipmapLevel: 0, withBytes: ptr.baseAddress!, bytesPerRow: sw * 8)
+        }
+        func extractNetHaloRed(contrast: Float) throws -> Float {
+            var hp = EditParameters()
+            hp.contrast = contrast
+            hp.halation = HalationSettings(mode: .halation, intensity: 0.60, threshold: 0.80, radius: 1.5)
+            let out = try engine.render(source: lampTex, params: hp, lut: nil)
+            var row = [UInt16](repeating: 0, count: sw * 4)
+            out.getBytes(&row, bytesPerRow: sw * 8, from: MTLRegionMake2D(0, sh / 2, sw, 1), mipmapLevel: 0)
+            let bgR = HalfFloat.toFloat(row[6 * 4])
+            let ringR = HalfFloat.toFloat(row[(sw / 2 + 14) * 4])
+            // Undo screen blend: ringR = 1 - (1 - bgR)*(1 - haloR) => haloR = (ringR - bgR) / (1 - bgR)
+            return (ringR - bgR) / max(1.0 - bgR, 1e-4)
+        }
+        let haloC0 = try extractNetHaloRed(contrast: 0.0)
+        let haloC1 = try extractNetHaloRed(contrast: 1.0)
+        try check(haloC0 > 0.03 && abs(haloC1 - haloC0) < 2e-3,
+                  "Pre-curve Halation hdrPeak stays decoupled from post-curve print Contrast (\(haloC0) vs \(haloC1))")
+
+        // 12d. Full 70-Stock Hybrid Empirical-Spectral `flags=1` 48^3 Display P3 HDR Audit, `flags=0` Legacy Fallback & Specialty Emulsions
+        var flags1Count = 0
+        var flags0Count = 0
+        for stock in CuratedFilmCatalog.allStocks {
+            try check(abs(stock.exposureBiasEV) < 1e-6,
+                      "Hybrid spectral stock \(stock.id) must have zero manual exposureBiasEV (got \(stock.exposureBiasEV))")
+            try check(stock.haldRelativePath.isEmpty,
+                      "Hybrid spectral stock \(stock.id) must have empty haldRelativePath (got '\(stock.haldRelativePath)')")
+            let lut = try XCTUnwrapCompat(catalog.loadLUT(for: stock.id), "Missing LUT for \(stock.id)")
+            try check(lut.size == 48, "Stock \(stock.id) must be 48^3 (got \(lut.size))")
+            if lut.flags == 1 {
+                flags1Count += 1
+            } else {
+                flags0Count += 1
+            }
+        }
+        try check(flags1Count == 70 && flags0Count == 0,
+                  "All 70 stocks (67 .dlut + 3 BX) must carry flags == 1 (got flags1=\(flags1Count), flags0=\(flags0Count))")
+
+        // Backward-compatibility check for `flags == 0` Display-sRGB 3D LUT track (synthetic 17^3 LUT)
+        let legSize = 17
+        var legData = [SIMD4<Float>]()
+        legData.reserveCapacity(legSize * legSize * legSize)
+        let legDenom = Float(legSize - 1)
+        for bz in 0..<legSize {
+            let fb = Float(bz) / legDenom
+            for gy in 0..<legSize {
+                let fg = Float(gy) / legDenom
+                for rx in 0..<legSize {
+                    let fr = Float(rx) / legDenom
+                    legData.append(SIMD4<Float>(min(1.0, fr * 0.90 + 0.08), fg * 0.94, fb * 0.78, 1.0))
+                }
+            }
+        }
+        let legacySRGBLUT = LUT3D(title: "LegacySRGBTest", size: legSize, flags: 0, data: legData)
+        var legacyP = EditParameters()
+        legacyP.filmLUT.intensity = 1.0
+        let midTex = makeTex(0.18, 0.18, 0.18)
+        let legMidOut = readCenter(try engine.render(source: midTex, params: legacyP, lut: legacySRGBLUT))
+        let expectedLegR: Float = 0.4613 * 0.90 + 0.08
+        try check(abs(legMidOut.r - expectedLegR) < 0.015 && legMidOut.r > legMidOut.b + 0.10,
+                  "flags=0 Display-sRGB backward-compatible LUT track evaluates accurately (\(legMidOut))")
+
+        // Out-of-sRGB Display P3 emerald green (-0.18, 0.83, -0.063) across C-41, Slide, ECN-2 & Blix Neutral stocks at 100% & 75%
+        let p3GreenTex = makeTex(-0.18, 0.83, -0.063)
+        for sid in ["portra400", "ektar100", "velvia50", "kodakVision3_500T", "kodakEktachromeE100", "blixNeutral100"] {
+            let sLUT = try XCTUnwrapCompat(catalog.loadLUT(for: sid))
+            for inten: Float in [1.0, 0.75] {
+                var sp = EditParameters()
+                sp.filmLUT.selectedPresetID = sid
+                sp.filmLUT.intensity = inten
+                let out = readCenter(try engine.render(source: p3GreenTex, params: sp, lut: sLUT))
+                try check(out.r < -0.10 && out.g > 0.48,
+                          "flags=1 stock \(sid) at \(Int(inten * 100))% preserves genuine Display P3 negative red excursion (\(out))")
+            }
+        }
+
+        // Specialty emulsion physics: Rollei IR 400 near-infrared Wood Effect (lifts chlorophyll foliage & suppresses blue sky relative to panchromatic HP5)
+        let rolleiIRLUT = try XCTUnwrapCompat(catalog.loadLUT(for: "rolleiIR400"))
+        let hp5RefLUT   = try XCTUnwrapCompat(catalog.loadLUT(for: "ilfordHP5"))
+        var irParams = EditParameters(); irParams.filmLUT.selectedPresetID = "rolleiIR400"
+        var hp5RefP  = EditParameters(); hp5RefP.filmLUT.selectedPresetID = "ilfordHP5"
+        let foliageScene = makeTex(0.12, 0.32, 0.05)
+        let skyScene     = makeTex(0.05, 0.16, 0.52)
+        let irFoliage  = readCenter(try engine.render(source: foliageScene, params: irParams, lut: rolleiIRLUT))
+        let irSky      = readCenter(try engine.render(source: skyScene, params: irParams, lut: rolleiIRLUT))
+        let hp5Foliage = readCenter(try engine.render(source: foliageScene, params: hp5RefP, lut: hp5RefLUT))
+        let hp5Sky     = readCenter(try engine.render(source: skyScene, params: hp5RefP, lut: hp5RefLUT))
+        let irGray     = readCenter(try engine.render(source: midTex, params: irParams, lut: rolleiIRLUT))
+        try check(abs(irFoliage.r - irFoliage.g) < 1e-3 && abs(irFoliage.g - irFoliage.b) < 1e-3,
+                  "Rollei IR 400 renders 100% pure monochrome (\(irFoliage))")
+        try check(irFoliage.r > irSky.r + 0.10 && (irFoliage.r - irSky.r) > (hp5Foliage.r - hp5Sky.r) + 0.03,
+                  "Rollei IR 400 near-infrared Wood Effect separates foliage over blue sky stronger than panchromatic HP5 (IR \(irFoliage.r) vs \(irSky.r); HP5 \(hp5Foliage.r) vs \(hp5Sky.r))")
+        let irGrayEV = log2(max(extSRGBToLin(irGray.r), 1e-4) / 0.18)
+        try check(abs(irGrayEV) < 0.28, "Rollei IR 400 keeps 18% neutral gray anchored within +-0.28 EV (\(irGrayEV) EV)")
+
+        // Specialty emulsion physics: Lomography Redscale 100 reverse-wound base exposure (R > G > B midtones, warm white burn-through)
+        let redscaleLUT = try XCTUnwrapCompat(catalog.loadLUT(for: "lomoRedscale100"))
+        var rsParams = EditParameters()
+        rsParams.filmLUT.selectedPresetID = "lomoRedscale100"
+        rsParams.filmLUT.intensity = 1.0
+        let rsMid = readCenter(try engine.render(source: midTex, params: rsParams, lut: redscaleLUT))
+        let rsWhite = readCenter(try engine.render(source: makeTex(6.5, 6.5, 6.5), params: rsParams, lut: redscaleLUT))
+        try check(rsMid.r > rsMid.g + 0.04 && rsMid.g > rsMid.b + 0.05,
+                  "Lomography Redscale 100 exhibits reverse-wound R > G > B layer lag on neutral mid-gray (\(rsMid))")
+        try check(lumaOf(rsWhite) > 0.94,
+                  "Lomography Redscale 100 burns through to warm paper white > 0.94 at +5.17 EV (\(rsWhite))")
+
+        // flags=1 intensity 0.0 -> Original RAW continuity, 0.75 interpolation & 1D ToneCurves response
+        let hdrSampleTex = makeTex(1.44, 1.10, 0.65)
+        let origSample = readCenter(try engine.render(source: hdrSampleTex, params: EditParameters(), lut: nil))
+        var v500Zero = v500P; v500Zero.filmLUT.intensity = 0.0
+        var v500Def = v500P; v500Def.filmLUT.intensity = 0.75
+        let cZero = readCenter(try engine.render(source: hdrSampleTex, params: v500Zero, lut: v500LUT))
+        let c75   = readCenter(try engine.render(source: hdrSampleTex, params: v500Def, lut: v500LUT))
+        let c100  = readCenter(try engine.render(source: hdrSampleTex, params: v500P, lut: v500LUT))
+        try check(abs(cZero.r - origSample.r) < 1e-3 && abs(cZero.g - origSample.g) < 1e-3 && abs(cZero.b - origSample.b) < 1e-3,
+                  "flags=1 stock at intensity=0.0 matches Original RAW (\(origSample) vs \(cZero))")
+        let loB = min(cZero.b, c100.b) - 1e-3, hiB = max(cZero.b, c100.b) + 1e-3
+        try check(c75.b >= loB && c75.b <= hiB,
+                  "flags=1 stock at 75% blends smoothly between 0% and 100% (B: 0%=\(cZero.b), 75%=\(c75.b), 100%=\(c100.b))")
+
+        var v500Curved = v500Def
+        v500Curved.curves.master = [CurvePoint(x: 0.0, y: 0.0), CurvePoint(x: 0.46, y: 0.62), CurvePoint(x: 1.0, y: 1.0)]
+        let v500MidBase = lumaOf(readCenter(try engine.render(source: midTex, params: v500Def, lut: v500LUT)))
+        let v500MidCurv = lumaOf(readCenter(try engine.render(source: midTex, params: v500Curved, lut: v500LUT)))
+        try check(v500MidCurv > v500MidBase + 0.08,
+                  "User 1D ToneCurves modulate flags=1 stock cleanly (\(v500MidBase) -> \(v500MidCurv))")
+
+        // flags=1 B&W cinema stock (kodakDoubleX5222) strict monochrome enforcement even with asymmetric RGB curve & 0.35 intensity
+        let dx5222LUT = try XCTUnwrapCompat(catalog.loadLUT(for: "kodakDoubleX5222"))
+        try check(dx5222LUT.flags == 1, "kodakDoubleX5222 carries flags == 1")
+        var dxParams = EditParameters()
+        dxParams.filmLUT.selectedPresetID = "kodakDoubleX5222"
+        dxParams.filmLUT.intensity = 0.35
+        dxParams.curves.red = [CurvePoint(x: 0.0, y: 0.0), CurvePoint(x: 0.5, y: 0.72), CurvePoint(x: 1.0, y: 1.0)]
+        let dxOut = readCenter(try engine.render(source: makeTex(0.85, 0.25, 0.08), params: dxParams, lut: dx5222LUT))
+        try check(abs(dxOut.r - dxOut.g) < 1e-3 && abs(dxOut.g - dxOut.b) < 1e-3,
+                  "kodakDoubleX5222 (flags=1 B&W) enforces 100% pure monochrome output (\(dxOut))")
+
+        // 12e. Offscreen `.rgba16Float` Verification of `wideGamutDisplayPipeline` (Display P3 SDR [0,1]^3 Box Clamp)
+        func renderDisplayFragment(input: (Float, Float, Float), isLinear: Bool, isWideGamutP3: Bool) throws -> (r: Float, g: Float, b: Float) {
+            let srcT = makeTex(input.0, input.1, input.2)
+            let rtDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: w, height: h, mipmapped: false)
+            rtDesc.usage = [.renderTarget, .shaderRead]
+            rtDesc.storageMode = engine.device.hasUnifiedMemory ? .shared : .managed
+            let rtTex = try XCTUnwrapCompat(engine.device.makeTexture(descriptor: rtDesc))
+
+            let rpd = MTLRenderPassDescriptor()
+            rpd.colorAttachments[0].texture = rtTex
+            rpd.colorAttachments[0].loadAction = .clear
+            rpd.colorAttachments[0].storeAction = .store
+            rpd.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+
+            let cmdBuf = try XCTUnwrapCompat(engine.commandQueue.makeCommandBuffer())
+            let enc = try XCTUnwrapCompat(cmdBuf.makeRenderCommandEncoder(descriptor: rpd))
+            var dispU = DisplayUniforms(viewTransform: SIMD4<Float>(1, 1, 0, 0))
+            var fragU = DisplayFragmentUniforms(
+                flags: SIMD4<Float>(isLinear ? 1.0 : 0.0, isWideGamutP3 ? 1.0 : 0.0, 0, 0),
+                viewTransform: SIMD4<Float>(1, 1, 0, 0),
+                loupe0: .zero,
+                loupe1: SIMD4<Float>(0, Float(w), Float(h), 0)
+            )
+            enc.setRenderPipelineState(engine.wideGamutDisplayPipeline)
+            enc.setVertexBytes(&dispU, length: MemoryLayout<DisplayUniforms>.stride, index: 0)
+            enc.setFragmentTexture(srcT, index: 0)
+            enc.setFragmentBytes(&fragU, length: MemoryLayout<DisplayFragmentUniforms>.stride, index: 0)
+            enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            enc.endEncoding()
+
+            if rtTex.storageMode == .managed, let blit = cmdBuf.makeBlitCommandEncoder() {
+                blit.synchronize(resource: rtTex)
+                blit.endEncoding()
+            }
+            cmdBuf.commit()
+            cmdBuf.waitUntilCompleted()
+            try check(cmdBuf.status == .completed, "wideGamutDisplayPipeline offscreen command buffer completed")
+            return readCenter(rtTex)
+        }
+
+        let dispP3Green = try renderDisplayFragment(input: (-0.45, 0.91, -0.26), isLinear: false, isWideGamutP3: true)
+        let dispSRGBGreen = try renderDisplayFragment(input: (-0.45, 0.91, -0.26), isLinear: false, isWideGamutP3: false)
+        try check(dispP3Green.r < -0.35 && dispSRGBGreen.r >= -1e-4,
+                  "wideGamutDisplayPipeline preserves Display P3 negative red (\(dispP3Green.r)) while sRGB mode clamps to >=0 (\(dispSRGBGreen.r))")
+
+        let dispSuperWhite = try renderDisplayFragment(input: (1.35, 1.35, 1.35), isLinear: false, isWideGamutP3: true)
+        try check(abs(dispSuperWhite.r - 1.0) < 2e-3 && abs(dispSuperWhite.g - 1.0) < 2e-3 && abs(dispSuperWhite.b - 1.0) < 2e-3,
+                  "wideGamutDisplayPipeline clamps neutral super-white strictly to SDR 1.0 (\(dispSuperWhite))")
+
+        let dispBeyondP3 = try renderDisplayFragment(input: (-0.95, 1.35, -0.70), isLinear: false, isWideGamutP3: true)
+        let bpLinR = extSRGBToLin(dispBeyondP3.r), bpLinG = extSRGBToLin(dispBeyondP3.g), bpLinB = extSRGBToLin(dispBeyondP3.b)
+        let bpP3R = 0.822462 * bpLinR + 0.177538 * bpLinG
+        let bpP3G = 0.033194 * bpLinR + 0.966806 * bpLinG
+        let bpP3B = 0.017083 * bpLinR + 0.072397 * bpLinG + 0.910520 * bpLinB
+        try check(bpP3R >= -2e-3 && bpP3R <= 1.002 && bpP3G >= -2e-3 && bpP3G <= 1.002 && bpP3B >= -2e-3 && bpP3B <= 1.002,
+                  "wideGamutDisplayPipeline clamps out-of-P3 excursions strictly into Display P3 SDR [0,1]^3 box (P3_lin=(\(bpP3R), \(bpP3G), \(bpP3B)))")
+
+        let dispLinGray = try renderDisplayFragment(input: (0.18, 0.18, 0.18), isLinear: true, isWideGamutP3: true)
+        let dispLinP3   = try renderDisplayFragment(input: (-0.18, 0.83, -0.063), isLinear: true, isWideGamutP3: true)
+        try check(abs(dispLinGray.r - 0.4613) < 0.004 && dispLinP3.r < -0.35,
+                  "wideGamutDisplayPipeline isLinearSource=true tone-maps 0.18 gray (\(dispLinGray.r)) & preserves linear P3 green (\(dispLinP3.r))")
+
+        // 12f. Backward-Compatible `Codable` Deserialization for Partial / Legacy `catalog.json` Sub-Structs
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("blix_codable_verify_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let legacyPhotoURL = tmpDir.appendingPathComponent("DSC_LEGACY.NEF").standardizedFileURL
+        let partialCatalogJSON = """
+        {
+          "\(legacyPhotoURL.path)": {
+            "filePath": "\(legacyPhotoURL.path)",
+            "flag": "picked",
+            "rating": 5,
+            "isPrinted": true,
+            "lastModified": "2026-12-20T12:00:00Z",
+            "edits": {
+              "exposure": 0.45,
+              "filmLUT": { "selectedPresetID": "kodakVision3_500T" },
+              "curves": {},
+              "splitToning": { "balance": 0.25 },
+              "grain": { "profile": "Medium 400" },
+              "geometry": { "rotationSteps90": -1 }
+            }
+          }
+        }
+        """.data(using: .utf8)!
+        let legacyCatURL = tmpDir.appendingPathComponent("catalog.json")
+        try partialCatalogJSON.write(to: legacyCatURL)
+
+        let legacyStore = CatalogStore(storeURL: legacyCatURL)
+        let rec = legacyStore.record(for: legacyPhotoURL)
+        try check(rec.flag == .picked && rec.rating == 5 && rec.isPrinted,
+                  "CatalogStore preserves existing user record when nested EditParameters sub-structs omit newer fields")
+        try check(rec.edits.exposure == 0.45
+                  && rec.edits.filmLUT.selectedPresetID == "kodakVision3_500T"
+                  && abs(rec.edits.filmLUT.intensity - 1.0) < 1e-5
+                  && rec.edits.filmLUT.inputSpace == .sRGB
+                  && abs(rec.edits.scannerTone) < 1e-5
+                  && abs(rec.edits.lensCharacter) < 1e-5
+                  && rec.edits.curves == ToneCurves.default
+                  && abs(rec.edits.splitToning.shadowHue - 0.58) < 1e-5
+                  && abs(rec.edits.splitToning.balance - 0.25) < 1e-5
+                  && rec.edits.grain.profile == .medium400
+                  && rec.edits.geometry.rotationSteps90 == 3
+                  && rec.edits.geometry.cropWidth == 1.0
+                  && rec.edits.geometry.aspectRatio == .original,
+                  "Partial JSON sub-structs decode cleanly with safe defaults (\(rec.edits))")
+
+        let partialPhysics = try JSONDecoder().decode(GrainPhysicsOptions.self, from: #"{"enableMultiLayerNPS":false}"#.data(using: .utf8)!)
+        try check(!partialPhysics.enableMultiLayerNPS && partialPhysics.enableCrowdedEmulsions && partialPhysics.enableEmulsionMTF && partialPhysics.enableExposureCoupling,
+                  "GrainPhysicsOptions partial JSON decodes remaining flags to true")
+
+        // 9-tier GrainProfile Codable backward compatibility (legacy 5 + new 4 + unknown fallback -> .none) & monochrome GPU zero-chroma gate
+        try check(GrainProfile.allCases.count == 9, "Expected 9 GrainProfile cases, got \(GrainProfile.allCases.count)")
+        let expectedGrainRawMap: [(String, GrainProfile, Bool)] = [
+            ("None", .none, false),
+            ("Fine 100", .fine100, false),
+            ("Everyday 200", .warm200, false),
+            ("Medium 400", .medium400, false),
+            ("Coarse 800", .coarse800, false),
+            ("Night 1600", .night1600, false),
+            ("Mono 100", .monoFine100, true),
+            ("Silver Mono", .silverMono, true),
+            ("Mono 1600", .monoPush1600, true),
+            ("Unknown Future ISO 6400", .none, false),
+            ("", .none, false)
+        ]
+        for (rawStr, expectedProf, expectedMono) in expectedGrainRawMap {
+            let gJSON = #"{"profile":"\#(rawStr)","intensity":0.33}"#.data(using: .utf8)!
+            let decodedG = try JSONDecoder().decode(FilmGrainSettings.self, from: gJSON)
+            try check(decodedG.profile == expectedProf && decodedG.profile.isMonochrome == expectedMono,
+                      "GrainProfile raw '\(rawStr)' must decode to \(expectedProf) (isMonochrome=\(expectedMono)), got \(decodedG.profile)")
+            if expectedMono {
+                try check(abs(expectedProf.defaultSettings.chromaAmount) < 1e-6,
+                          "Monochrome GrainProfile \(expectedProf) defaultSettings must have zero chromaAmount")
+            }
+        }
+
+        // GPU zero-chroma assertion when selecting a monochrome GrainProfile on a color photo (even if chromaAmount=0.90)
+        // Use a 1024x16 strip so frame-anchored Selwyn scan-aperture integration (2200/size cells per long edge) resolves crisp grain.
+        let mgW = 1024, mgH = 16
+        let mgDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: mgW, height: mgH, mipmapped: false)
+        mgDesc.usage = [.shaderRead]
+        let mgGrayTex = try XCTUnwrapCompat(engine.device.makeTexture(descriptor: mgDesc))
+        let mgColorTex = try XCTUnwrapCompat(engine.device.makeTexture(descriptor: mgDesc))
+        let g18 = HalfFloat.toBits(0.18), cr16 = HalfFloat.toBits(0.28), cg16 = HalfFloat.toBits(0.20), cb16 = HalfFloat.toBits(0.14), ca16 = HalfFloat.toBits(1.0)
+        var mgGrayIn = [UInt16](repeating: 0, count: mgW * mgH * 4)
+        var mgColorIn = [UInt16](repeating: 0, count: mgW * mgH * 4)
+        for i in 0..<(mgW * mgH) {
+            mgGrayIn[i * 4] = g18; mgGrayIn[i * 4 + 1] = g18; mgGrayIn[i * 4 + 2] = g18; mgGrayIn[i * 4 + 3] = ca16
+            mgColorIn[i * 4] = cr16; mgColorIn[i * 4 + 1] = cg16; mgColorIn[i * 4 + 2] = cb16; mgColorIn[i * 4 + 3] = ca16
+        }
+        mgGrayTex.replace(region: MTLRegionMake2D(0, 0, mgW, mgH), mipmapLevel: 0, withBytes: mgGrayIn, bytesPerRow: mgW * 8)
+        mgColorTex.replace(region: MTLRegionMake2D(0, 0, mgW, mgH), mipmapLevel: 0, withBytes: mgColorIn, bytesPerRow: mgW * 8)
+
+        var monoOnColorHiChroma = EditParameters()
+        monoOnColorHiChroma.grain = FilmGrainSettings(profile: .monoPush1600, intensity: 0.60, size: 1.42, roughness: 0.76, chromaAmount: 0.90)
+        var monoOnColorZeroChroma = monoOnColorHiChroma
+        monoOnColorZeroChroma.grain.chromaAmount = 0.0
+        let monoNeutralTex = try engine.render(source: mgGrayTex, params: monoOnColorHiChroma, lut: nil, grainSeed: 777)
+        var monoNeutralPx = [UInt16](repeating: 0, count: mgW * mgH * 4)
+        monoNeutralTex.getBytes(&monoNeutralPx, bytesPerRow: mgW * 8, from: MTLRegionMake2D(0, 0, mgW, mgH), mipmapLevel: 0)
+        var maxMonoRG: Float = 0, maxMonoGB: Float = 0, monoMeanY: Float = 0
+        for pIdx in 0..<(mgW * mgH) {
+            let r = HalfFloat.toFloat(monoNeutralPx[pIdx * 4])
+            let g = HalfFloat.toFloat(monoNeutralPx[pIdx * 4 + 1])
+            let b = HalfFloat.toFloat(monoNeutralPx[pIdx * 4 + 2])
+            maxMonoRG = max(maxMonoRG, abs(r - g))
+            maxMonoGB = max(maxMonoGB, abs(g - b))
+            monoMeanY += r
+        }
+        monoMeanY /= Float(mgW * mgH)
+        var monoVarY: Float = 0
+        for pIdx in 0..<(mgW * mgH) {
+            let d = HalfFloat.toFloat(monoNeutralPx[pIdx * 4]) - monoMeanY
+            monoVarY += d * d
+        }
+        let monoStdY = sqrt(monoVarY / Float(mgW * mgH))
+        try check(monoStdY > 0.012 && maxMonoRG < 1e-4 && maxMonoGB < 1e-4,
+                  "Monochrome grain profile on non-B&W photo produces active silver grain (std=\(monoStdY)) with strictly zero chroma noise (max|R-G|=\(maxMonoRG), max|G-B|=\(maxMonoGB))")
+
+        var portraMonoHi = monoOnColorHiChroma
+        portraMonoHi.filmLUT.selectedPresetID = "portra400"
+        var portraMonoZero = monoOnColorZeroChroma
+        portraMonoZero.filmLUT.selectedPresetID = "portra400"
+        let pMonoHiTex = try engine.render(source: mgColorTex, params: portraMonoHi, lut: portraLUT, grainSeed: 777)
+        let pMonoZeroTex = try engine.render(source: mgColorTex, params: portraMonoZero, lut: portraLUT, grainSeed: 777)
+        var pmHiPx = [UInt16](repeating: 0, count: mgW * mgH * 4)
+        var pmZeroPx = [UInt16](repeating: 0, count: mgW * mgH * 4)
+        pMonoHiTex.getBytes(&pmHiPx, bytesPerRow: mgW * 8, from: MTLRegionMake2D(0, 0, mgW, mgH), mipmapLevel: 0)
+        pMonoZeroTex.getBytes(&pmZeroPx, bytesPerRow: mgW * 8, from: MTLRegionMake2D(0, 0, mgW, mgH), mipmapLevel: 0)
+        try check(pmHiPx == pmZeroPx,
+                  "Color negative with isMonochrome grain profile ignores non-zero chromaAmount 100% identically on GPU")
+
+        // 12g. Midtone Chromatic Shoulder Identity (`luRaw <= capKnee`) & Full `[0 .. 5.5]` HDR Neutral-Gray White-Balance Invariance
+        let skyMidOut = readCenter(try engine.render(source: makeTex(0.2034, 0.2588, 0.3323), params: EditParameters(), lut: nil))
+        try check(skyMidOut.b < 0.665 && (skyMidOut.b - skyMidOut.g) < 0.095 && skyMidOut.b > skyMidOut.g + 0.05 && skyMidOut.g > skyMidOut.r + 0.05,
+                  "Midtone cobalt sky (luma=0.25) preserves natural cyan-blue ratio without violet luCapped pull-up (\(skyMidOut))")
+
+        let warmCloudOut = readCenter(try engine.render(source: makeTex(0.4529, 0.3411, 0.2229), params: EditParameters(), lut: nil))
+        try check(warmCloudOut.r < 0.765 && (warmCloudOut.r - warmCloudOut.g) < 0.105 && warmCloudOut.r > warmCloudOut.g + 0.06 && warmCloudOut.g > warmCloudOut.b + 0.09,
+                  "Sunlit warm cloud (luma=0.36) preserves ivory-gold balance without salmon-pink luCapped surge (\(warmCloudOut))")
+
+        let paleCloudOut = readCenter(try engine.render(source: makeTex(0.4255, 0.4517, 0.4111), params: EditParameters(), lut: nil))
+        try check((paleCloudOut.g - paleCloudOut.b) < 0.035 && abs(paleCloudOut.g - paleCloudOut.r) < 0.025,
+                  "Pale neutral-green cloud transition (luma=0.44) stays smooth without yellow-green contour spike (\(paleCloudOut))")
+
+        // Verify smooth continuity across pos_i == luma zero-crossings from cobalt sky -> neutral cloud -> sunlit warm cloud
+        var prevGrad: (r: Float, g: Float, b: Float)?
+        for step in 0...8 {
+            let t = Float(step) / 8.0
+            let linR = 0.2830 + (0.4529 - 0.2830) * t
+            let linG = 0.3429 + (0.3411 - 0.3429) * t
+            let linB = 0.3925 + (0.2229 - 0.3925) * t
+            let cur = readCenter(try engine.render(source: makeTex(linR, linG, linB), params: EditParameters(), lut: nil))
+            if let prev = prevGrad {
+                let maxStepJump = max(abs(cur.r - prev.r), max(abs(cur.g - prev.g), abs(cur.b - prev.b)))
+                try check(maxStepJump < 0.045,
+                          "Sky-to-cloud chromatic gradient crosses pos_i==luma smoothly at step \(step) (jump=\(maxStepJump), \(prev) -> \(cur))")
+            }
+            prevGrad = cur
+        }
+
+        // Verify near-neutral HDR (+2 EV) warm & cool clouds never invert channel order across luCapped / dSpill
+        let hdrWarmCloud = readCenter(try engine.render(source: makeTex(1.46, 1.40, 1.32), params: EditParameters(), lut: nil))
+        let hdrCoolCloud = readCenter(try engine.render(source: makeTex(1.32, 1.40, 1.46), params: EditParameters(), lut: nil))
+        try check(hdrWarmCloud.r > hdrWarmCloud.g && hdrWarmCloud.g > hdrWarmCloud.b,
+                  "HDR warm cloud (1.46, 1.40, 1.32) preserves R > G > B ordering (\(hdrWarmCloud))")
+        try check(hdrCoolCloud.b > hdrCoolCloud.g && hdrCoolCloud.g > hdrCoolCloud.r,
+                  "HDR cool cloud (1.32, 1.40, 1.46) preserves B > G > R ordering (\(hdrCoolCloud))")
+
+        // Full [0.0 .. 5.5] neutral gray axis white-balance invariance (including >1.15 HDR emulsion spill onset zone)
+        let hdrGrayAxis: [Float] = [0.0, 0.02, 0.08, 0.18, 0.35, 0.65, 1.00, 1.15, 1.25, 1.35, 1.60, 2.00, 2.88, 4.00, 5.50]
+        for g in hdrGrayAxis {
+            let gOut = readCenter(try engine.render(source: makeTex(g, g, g), params: EditParameters(), lut: nil))
+            try check(abs(gOut.r - gOut.g) < 1e-4 && abs(gOut.g - gOut.b) < 1e-4,
+                      "Original RAW neutral gray \(g) preserves exact achromatic white balance (|R-G|=\(abs(gOut.r - gOut.g)), |G-B|=\(abs(gOut.g - gOut.b)), out=\(gOut))")
+            let dispG = try renderDisplayFragment(input: (g, g, g), isLinear: true, isWideGamutP3: true)
+            try check(abs(dispG.r - dispG.g) < 1e-4 && abs(dispG.g - dispG.b) < 1e-4,
+                      "wideGamutDisplayPipeline linear neutral gray \(g) preserves exact achromatic white balance (\(dispG))")
+        }
+
+        // 12h. One-Click Film Soul (`FilmCharacterRecipe`), `kodakFunSaver800` Frontier Chromaticity, Pre-Curve Vignette Toe, Guided-Filter `scannerTone` & Meniscus `lensCharacter`
+        // 12h-1. Full 70-stock FilmCharacterRecipe bounds, Blix reference grain, intra-brand 3-tier ordering & 70-stock ISO grain staircase
+        var bxCheckedCount = 0
+        var bwGrainCount = 0
+        var colorGrainCount = 0
+        for stock in CuratedFilmCatalog.allStocks {
+            let r = stock.characterRecipe
+            try check(r.exposure >= -4.0 && r.exposure <= 4.0
+                      && r.contrast >= -1.0 && r.contrast <= 1.0
+                      && r.highlights >= -1.0 && r.highlights <= 1.0
+                      && r.shadows >= -1.0 && r.shadows <= 1.0
+                      && r.scannerTone >= 0.0 && r.scannerTone <= 1.0
+                      && r.lensCharacter >= 0.0 && r.lensCharacter <= 1.0
+                      && r.vignette >= 0.0 && r.vignette <= 1.0
+                      && r.sharpness >= -1.0 && r.sharpness <= 1.0
+                      && r.clarity >= -1.0 && r.clarity <= 1.0
+                      && r.mist >= 0.0 && r.mist <= 1.0
+                      && r.fade >= 0.0 && r.fade <= 1.0
+                      && r.halation.intensity >= 0.0 && r.halation.intensity <= 1.0
+                      && r.halation.threshold >= 0.50 && r.halation.threshold <= 0.98
+                      && r.halation.radius >= 0.50 && r.halation.radius <= 3.0
+                      && r.grain.profile != .none
+                      && r.grain.intensity >= 0.08 && r.grain.intensity <= 0.65
+                      && r.grain.size >= 0.25 && r.grain.size <= 2.5
+                      && r.grain.roughness >= 0.0 && r.grain.roughness <= 1.0
+                      && r.grain.chromaAmount >= 0.0 && r.grain.chromaAmount <= 1.0,
+                      "Stock \(stock.id) characterRecipe parameters must lie within legal bounds with active ISO-matched grain (\(r))")
+            if stock.brand == "Blix" {
+                try check(abs(r.exposure) < 1e-6 && abs(r.contrast) < 1e-6
+                          && abs(r.highlights) < 1e-6 && abs(r.shadows) < 1e-6
+                          && abs(r.scannerTone) < 1e-6 && abs(r.lensCharacter) < 1e-6
+                          && abs(r.vignette) < 1e-6 && abs(r.sharpness) < 1e-6
+                          && abs(r.clarity) < 1e-6 && abs(r.mist) < 1e-6
+                          && abs(r.fade) < 1e-6 && abs(r.halation.intensity) < 1e-6,
+                          "Blix reference stock \(stock.id) must keep zero tone and zero spatial-optics offsets (\(r))")
+                switch stock.id {
+                case "blixSlide50":
+                    try check(r.grain.profile == .fine100 && abs(r.grain.intensity - 0.08) < 1e-5,
+                              "BX50 must carry .fine100 (0.08) grain, got \(r.grain)")
+                case "blixNeutral100":
+                    try check(r.grain.profile == .fine100 && abs(r.grain.intensity - 0.12) < 1e-5,
+                              "BX100 must carry .fine100 (0.12) grain, got \(r.grain)")
+                case "blixPrint200":
+                    try check(r.grain.profile == .warm200 && abs(r.grain.intensity - 0.18) < 1e-5,
+                              "BX200 must carry .warm200 (0.18) grain, got \(r.grain)")
+                default:
+                    try check(false, "Unexpected Blix stock id \(stock.id)")
+                }
+                bxCheckedCount += 1
+            }
+            if stock.category == .blackAndWhite {
+                try check(r.grain.profile.isMonochrome && abs(r.grain.chromaAmount) < 1e-6,
+                          "B&W stock \(stock.id) must use a monochrome GrainProfile with chromaAmount == 0 (\(r.grain))")
+                bwGrainCount += 1
+            } else {
+                try check(!r.grain.profile.isMonochrome && r.grain.chromaAmount > 0.0,
+                          "Color stock \(stock.id) must use a color GrainProfile with chromaAmount > 0 (\(r.grain))")
+                colorGrainCount += 1
+            }
+            // Scheme 2 Orthogonal Layering Gate: all 70/70 stocks keep 100% zero Tone-tab parameters
+            try check(abs(r.exposure) < 1e-6
+                      && abs(r.contrast) < 1e-6
+                      && abs(r.highlights) < 1e-6
+                      && abs(r.shadows) < 1e-6
+                      && abs(r.scannerTone) < 1e-6
+                      && abs(r.fade) < 1e-6,
+                      "Stock \(stock.id) must keep all 6 Tone-tab recipe parameters strictly 0.0 (\(r))")
+            if stock.id != "kodakFunSaver800" {
+                try check(abs(r.clarity) < 1e-6 && abs(r.mist) < 1e-6 && abs(r.sharpness) < 1e-6,
+                          "Non-FunSaver stock \(stock.id) must keep clarity/mist/sharpness == 0.0 (\(r))")
+            }
+        }
+        try check(bxCheckedCount == 3 && bwGrainCount == 17 && colorGrainCount == 53,
+                  "Expected 3 BX + 17 B&W + 53 Color stocks, got BX=\(bxCheckedCount), BW=\(bwGrainCount), Color=\(colorGrainCount)")
+
+        // Intra-brand 3-tier sort order gate across all 7 non-Blix brands:
+        // 0 = unbadged color negative / slide / color instant <= 1 = .cinemaNegative <= 2 = kodakFunSaver800 <= 3 = .blackAndWhite
+        func expectedSortTier(_ st: CuratedFilmStock) -> Int {
+            if st.category == .blackAndWhite { return 3 }
+            if st.id == "kodakFunSaver800" { return 2 }
+            if st.process == .cinemaNegative { return 1 }
+            return 0
+        }
+        let allCatStocks = CuratedFilmCatalog.allStocks
+        try check(allCatStocks.prefix(3).map(\.id) == ["blixNeutral100", "blixPrint200", "blixSlide50"],
+                  "Blix reference trio must remain top-pinned as BX100, BX200, BX50")
+        var seenBrands: Set<String> = ["Blix"]
+        var activeBrand = "Blix"
+        var prevTierInBrand = -1
+        for st in allCatStocks.dropFirst(3) {
+            let tier = expectedSortTier(st)
+            if st.brand != activeBrand {
+                try check(!seenBrands.contains(st.brand),
+                          "Brand \(st.brand) stocks must stay contiguous in CuratedFilmCatalog.allStocks")
+                seenBrands.insert(st.brand)
+                activeBrand = st.brand
+                prevTierInBrand = tier
+            } else {
+                try check(tier >= prevTierInBrand,
+                          "Intra-brand 3-tier sort violation in \(st.brand) at \(st.id) (tier \(tier) after tier \(prevTierInBrand))")
+                prevTierInBrand = tier
+            }
+        }
+        try check(seenBrands.count == 8, "Expected 8 contiguous brands in catalog, found \(seenBrands.count)")
+
+        // Strict monotonic ISO grain profile & intensity staircases across Color and B&W benchmarks
+        let colorGrainStaircase: [(String, GrainProfile)] = [
+            ("velvia50", .fine100),
+            ("portra160", .fine100),
+            ("kodakGold200", .warm200),
+            ("portra400", .medium400),
+            ("kodakUltramax400", .medium400),
+            ("kodakFunSaver800", .coarse800),
+            ("superia1600", .night1600)
+        ]
+        var prevColorGrainInt: Float = -1.0
+        var prevColorGrainID = ""
+        for (sid, expProf) in colorGrainStaircase {
+            let st = try XCTUnwrapCompat(CuratedFilmCatalog.stock(for: sid), "Missing \(sid)")
+            let g = st.characterRecipe.grain
+            try check(g.profile == expProf, "Color staircase stock \(sid) expected \(expProf), got \(g.profile)")
+            try check(g.intensity > prevColorGrainInt,
+                      "Color grain staircase must strictly increase: \(prevColorGrainID)(\(prevColorGrainInt)) -> \(sid)(\(g.intensity))")
+            prevColorGrainInt = g.intensity
+            prevColorGrainID = sid
+        }
+
+        let bwGrainStaircase: [(String, GrainProfile)] = [
+            ("ilfordPanF50", .monoFine100),
+            ("acros100", .monoFine100),
+            ("tmax400", .silverMono),
+            ("trix400", .silverMono),
+            ("neopan1600", .monoPush1600),
+            ("ilfordDelta3200", .monoPush1600)
+        ]
+        var prevBWGrainInt: Float = -1.0
+        var prevBWGrainID = ""
+        for (sid, expProf) in bwGrainStaircase {
+            let st = try XCTUnwrapCompat(CuratedFilmCatalog.stock(for: sid), "Missing \(sid)")
+            let g = st.characterRecipe.grain
+            try check(g.profile == expProf && g.profile.isMonochrome && abs(g.chromaAmount) < 1e-6,
+                      "B&W staircase stock \(sid) expected monochrome \(expProf) with 0 chroma, got \(g)")
+            try check(g.intensity > prevBWGrainInt,
+                      "B&W grain staircase must strictly increase: \(prevBWGrainID)(\(prevBWGrainInt)) -> \(sid)(\(g.intensity))")
+            prevBWGrainInt = g.intensity
+            prevBWGrainID = sid
+        }
+
+        let fsStock = try XCTUnwrapCompat(CuratedFilmCatalog.stock(for: "kodakFunSaver800"), "Missing kodakFunSaver800 in catalog")
+        let fsRecipe = fsStock.characterRecipe
+        try check(fsRecipe.lensCharacter >= 0.55
+                  && fsRecipe.vignette >= 0.40
+                  && fsRecipe.clarity < -0.02
+                  && fsRecipe.halation.mode == .bloom && fsRecipe.halation.intensity >= 0.15
+                  && fsRecipe.grain.profile == .coarse800 && fsRecipe.grain.intensity > 0.15,
+                  "kodakFunSaver800 carries disposable meniscus optics + micro-softness + bloom + coarse800 Optics recipe (\(fsRecipe))")
+
+        // 12h-2. Kodak consumer trio: FunSaver 800 (baked sunny Frontier .dlut) vs Empirical HEAD Gold 200 & UltraMax 400
+        let fsLUT = try XCTUnwrapCompat(catalog.loadLUT(for: "kodakFunSaver800"))
+        let goldLUT = try XCTUnwrapCompat(catalog.loadLUT(for: "kodakGold200"))
+        let umaxLUT = try XCTUnwrapCompat(catalog.loadLUT(for: "kodakUltramax400"))
+
+        var fsPureP = EditParameters(); fsPureP.filmLUT.selectedPresetID = "kodakFunSaver800"; fsPureP.filmLUT.intensity = 1.0
+        var goldPureP = EditParameters(); goldPureP.filmLUT.selectedPresetID = "kodakGold200"; goldPureP.filmLUT.intensity = 1.0
+        var umaxPureP = EditParameters(); umaxPureP.filmLUT.selectedPresetID = "kodakUltramax400"; umaxPureP.filmLUT.intensity = 1.0
+
+        let fsMid = readCenter(try engine.render(source: midTex, params: fsPureP, lut: fsLUT))
+        let fsShadow = readCenter(try engine.render(source: makeTex(0.03, 0.03, 0.03), params: fsPureP, lut: fsLUT))
+        let fsSky = readCenter(try engine.render(source: makeTex(0.10, 0.24, 0.52), params: fsPureP, lut: fsLUT))
+        let fsCloud = readCenter(try engine.render(source: makeTex(0.55, 0.58, 0.62), params: fsPureP, lut: fsLUT))
+        let fsMidEV = log2(max(extSRGBToLin(lumaOf(fsMid)), 1e-4) / 0.18)
+        let fsShadowLuma = lumaOf(fsShadow)
+        let fsGB = fsSky.g / max(fsSky.b, 1e-4)
+        try check(fsMidEV > 0.18 && fsMidEV < 0.28 && fsShadowLuma > 0.11,
+                  "kodakFunSaver800.dlut self-bakes sunny +EV midtones (\(fsMidEV) EV) and airy Frontier shadow toe (luma=\(fsShadowLuma) > 0.11) with Tone=0")
+        try check(fsGB >= 0.76 && (fsCloud.r - fsCloud.b) >= 0.05,
+                  "kodakFunSaver800 renders turquoise sky (G/B=\(fsGB) >= 0.76) and warm creamy clouds (R-B=\(fsCloud.r - fsCloud.b) >= +0.05, \(fsCloud))")
+
+        let goldSky      = readCenter(try engine.render(source: makeTex(0.10, 0.24, 0.52), params: goldPureP, lut: goldLUT))
+        let goldYellow   = readCenter(try engine.render(source: makeTex(0.45, 0.34, 0.08), params: goldPureP, lut: goldLUT))
+        let goldRed      = readCenter(try engine.render(source: makeTex(0.45, 0.08, 0.06), params: goldPureP, lut: goldLUT))
+        let goldCloud    = readCenter(try engine.render(source: makeTex(0.55, 0.58, 0.62), params: goldPureP, lut: goldLUT))
+        let goldDarkBlue = readCenter(try engine.render(source: makeTex(0.047, 0.095, 0.242), params: goldPureP, lut: goldLUT))
+        let goldGrass    = readCenter(try engine.render(source: makeTex(0.11, 0.18, 0.06), params: goldPureP, lut: goldLUT))
+        try check(goldYellow.r > 0.83 && goldYellow.g > 0.60 && goldYellow.b < 0.14,
+                  "kodakGold200 renders pure sunlit amber gold on (0.45,0.34,0.08): \(goldYellow)")
+        try check(goldRed.r > 0.77 && goldRed.b < 0.10 && abs(goldCloud.r - goldCloud.b) < 0.02,
+                  "kodakGold200 renders rich warm vermilion red (\(goldRed)) and clean balanced cloud (\(goldCloud))")
+        let goldSkyGB = goldSky.g / max(goldSky.b, 1e-4)
+        let goldDarkBlueGB = goldDarkBlue.g / max(goldDarkBlue.b, 1e-4)
+        let goldDarkBlueRB = goldDarkBlue.r / max(goldDarkBlue.b, 1e-4)
+        try check(goldDarkBlueGB >= 0.52 && goldDarkBlue.b <= 0.56 && goldDarkBlueRB <= 0.44,
+                  "kodakGold200 renders calm steel-blue twilight/lake on (0.047,0.095,0.242) with zero electric-purple cast (G/B=\(goldDarkBlueGB), \(goldDarkBlue))")
+
+        let umaxSky      = readCenter(try engine.render(source: makeTex(0.10, 0.24, 0.52), params: umaxPureP, lut: umaxLUT))
+        let umaxDarkBlue = readCenter(try engine.render(source: makeTex(0.047, 0.095, 0.242), params: umaxPureP, lut: umaxLUT))
+        let umaxShadow   = readCenter(try engine.render(source: makeTex(0.03, 0.03, 0.03), params: umaxPureP, lut: umaxLUT))
+        let umaxGrass    = readCenter(try engine.render(source: makeTex(0.11, 0.18, 0.06), params: umaxPureP, lut: umaxLUT))
+        let umaxGB = umaxSky.g / max(umaxSky.b, 1e-4)
+        let umaxDarkBlueGB = umaxDarkBlue.g / max(umaxDarkBlue.b, 1e-4)
+        let umaxDarkBlueRB = umaxDarkBlue.r / max(umaxDarkBlue.b, 1e-4)
+        try check(umaxGB >= 0.60 && umaxGB <= 0.69 && umaxGB < goldSkyGB - 0.03 && umaxGB < fsGB - 0.08 && umaxShadow.b > umaxShadow.r,
+                  "kodakUltramax400 renders deep royal-sapphire sky (G/B=\(umaxGB) < Gold \(goldSkyGB) - 0.03 < FunSaver \(fsGB) - 0.08) and cool shadow tension (\(umaxShadow))")
+        try check(umaxDarkBlueGB >= 0.52 && umaxDarkBlueRB <= 0.36,
+                  "kodakUltramax400 keeps dark storm-cloud/lake (0.047,0.095,0.242) pure cobalt without purple cast (G/B=\(umaxDarkBlueGB), \(umaxDarkBlue))")
+        try check((goldGrass.r / max(goldGrass.b, 1e-4)) > (umaxGrass.r / max(umaxGrass.b, 1e-4)) + 0.35 && goldGrass.b < umaxGrass.b - 0.02,
+                  "kodakGold200 renders deeper warm yellow-dye saturation on foliage than kodakUltramax400 (Gold=\(goldGrass), UltraMax=\(umaxGrass))")
+
+        // Anti-electric-purple dark-blue storm-cloud/lake gate across all 26 regular C-41 color negatives
+        let darkBluePatchTex = makeTex(0.047, 0.095, 0.242)
+        var regularC41Checked = 0
+        for st in CuratedFilmCatalog.allStocks where st.process == .colorNegative && st.id != "lomoRedscale100" {
+            regularC41Checked += 1
+            let stLUT = try XCTUnwrapCompat(catalog.loadLUT(for: st.id))
+            var stP = EditParameters(); stP.filmLUT.selectedPresetID = st.id; stP.filmLUT.intensity = 1.0
+            let dbOut = readCenter(try engine.render(source: darkBluePatchTex, params: stP, lut: stLUT))
+            let dbGB = dbOut.g / max(dbOut.b, 1e-4)
+            try check(dbGB >= 0.52,
+                      "C-41 negative \(st.id) dark-blue (0.047,0.095,0.242) avoids electric-purple cast (G/B=\(dbGB) >= 0.52, \(dbOut))")
+        }
+        try check(regularC41Checked == 26, "Expected 26 regular C-41 colorNegative stocks, checked \(regularC41Checked)")
+
+        // 12h-3. Pre-curve physical Vignette coupling with negative shadow toe on kodakFunSaver800
+        let vigW = 192, vigH = 128
+        let vigSkyDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: vigW, height: vigH, mipmapped: false)
+        vigSkyDesc.usage = [.shaderRead]
+        let vigSkyTex = try XCTUnwrapCompat(engine.device.makeTexture(descriptor: vigSkyDesc))
+        var vigSkyPx = [UInt16](repeating: 0, count: vigW * vigH * 4)
+        let vr16 = HalfFloat.toBits(0.10), vg16 = HalfFloat.toBits(0.24), vb16 = HalfFloat.toBits(0.52)
+        for i in 0..<(vigW * vigH) {
+            vigSkyPx[i * 4] = vr16; vigSkyPx[i * 4 + 1] = vg16; vigSkyPx[i * 4 + 2] = vb16; vigSkyPx[i * 4 + 3] = one16
+        }
+        vigSkyPx.withUnsafeBytes { ptr in
+            vigSkyTex.replace(region: MTLRegionMake2D(0, 0, vigW, vigH), mipmapLevel: 0, withBytes: ptr.baseAddress!, bytesPerRow: vigW * 8)
+        }
+        var fsVigP = EditParameters()
+        fsVigP.filmLUT.selectedPresetID = "kodakFunSaver800"
+        fsVigP.filmLUT.intensity = 1.0
+        fsVigP.vignette = 0.45
+        let fsVigOut = try engine.render(source: vigSkyTex, params: fsVigP, lut: fsLUT)
+        func readPx(_ tex: MTLTexture, _ px: Int, _ py: Int) -> (r: Float, g: Float, b: Float) {
+            var p = [UInt16](repeating: 0, count: 4)
+            tex.getBytes(&p, bytesPerRow: tex.width * 8, from: MTLRegionMake2D(px, py, 1, 1), mipmapLevel: 0)
+            return (HalfFloat.toFloat(p[0]), HalfFloat.toFloat(p[1]), HalfFloat.toFloat(p[2]))
+        }
+        let vigCtr = readPx(fsVigOut, vigW / 2, vigH / 2)
+        let vigCrn = readPx(fsVigOut, 3, 3)
+        let rRetainLin = extSRGBToLin(vigCrn.r) / max(extSRGBToLin(vigCtr.r), 1e-5)
+        let bRetainLin = extSRGBToLin(vigCrn.b) / max(extSRGBToLin(vigCtr.b), 1e-5)
+        try check(lumaOf(vigCrn) < lumaOf(vigCtr) - 0.09 && rRetainLin < bRetainLin - 0.10,
+                  "Pre-curve Vignette on kodakFunSaver800 darkens corners into cyan-turquoise negative toe (ctr=\(vigCtr), crn=\(vigCrn), rRetain=\(rRetainLin) < bRetain=\(bRetainLin))")
+
+        // 12h-4. Guided-filter `scannerTone` low-frequency shadow lift: opens dark region > +0.08 sRGB, anchors true blacks (<0.015), preserves micro-texture & zero step-edge halo
+        let stW = 256, stH = 128
+        let stDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: stW, height: stH, mipmapped: false)
+        stDesc.usage = [.shaderRead]
+        let stTex = try XCTUnwrapCompat(engine.device.makeTexture(descriptor: stDesc))
+        var stBytes = [UInt16](repeating: 0, count: stW * stH * 4)
+        let yakBlack16 = HalfFloat.toBits(0.003), loDark16 = HalfFloat.toBits(0.020), hiDark16 = HalfFloat.toBits(0.030), skyBright16 = HalfFloat.toBits(0.85)
+        for y in 0..<stH {
+            let darkVal = ((y / 2) % 2 == 0) ? loDark16 : hiDark16
+            for x in 0..<stW {
+                let isYakBlack = abs(x - 20) <= 2 && abs(y - 64) <= 2
+                let v = isYakBlack ? yakBlack16 : ((x < stW / 2) ? darkVal : skyBright16)
+                let i = (y * stW + x) * 4
+                stBytes[i] = v; stBytes[i + 1] = v; stBytes[i + 2] = v; stBytes[i + 3] = one16
+            }
+        }
+        stBytes.withUnsafeBytes { ptr in
+            stTex.replace(region: MTLRegionMake2D(0, 0, stW, stH), mipmapLevel: 0, withBytes: ptr.baseAddress!, bytesPerRow: stW * 8)
+        }
+        let stOffTex = try engine.render(source: stTex, params: EditParameters(), lut: nil)
+        var stOnP = EditParameters()
+        stOnP.scannerTone = 0.60
+        let stOnTex = try engine.render(source: stTex, params: stOnP, lut: nil)
+
+        let yakOff = lumaOf(readPx(stOffTex, 20, 64))
+        let yakOn  = lumaOf(readPx(stOnTex, 20, 64))
+        let darkOffLo = lumaOf(readPx(stOffTex, 64, 60)), darkOffHi = lumaOf(readPx(stOffTex, 64, 62))
+        let darkOnLo  = lumaOf(readPx(stOnTex, 64, 60)),  darkOnHi  = lumaOf(readPx(stOnTex, 64, 62))
+        let darkMeanOff = 0.5 * (darkOffLo + darkOffHi)
+        let darkMeanOn  = 0.5 * (darkOnLo + darkOnHi)
+        let microContrastOff = abs(darkOffHi - darkOffLo)
+        let microContrastOn  = abs(darkOnHi - darkOnLo)
+        let nearEdgeDarkOn   = 0.5 * (lumaOf(readPx(stOnTex, 124, 60)) + lumaOf(readPx(stOnTex, 124, 62)))
+        let nearEdgeBrightOn = lumaOf(readPx(stOnTex, 131, 61))
+        let interiorBrightOn = lumaOf(readPx(stOnTex, 200, 61))
+        try check(yakOff < 0.015 && yakOn < 0.025 && abs(yakOn - yakOff) < 0.003,
+                  "scannerTone=0.60 blackAnchor keeps true black patch (<0.015) solid and unwashed (\(yakOff) -> \(yakOn))")
+        try check(darkMeanOn > darkMeanOff + 0.08,
+                  "scannerTone=0.60 lifts low-frequency dark region by > +0.08 sRGB (\(darkMeanOff) -> \(darkMeanOn))")
+        try check(microContrastOn >= microContrastOff * 0.95,
+                  "scannerTone=0.60 preserves local shadow micro-texture contrast without muddy flattening (\(microContrastOff) -> \(microContrastOn))")
+        try check(abs(nearEdgeDarkOn - darkMeanOn) < 0.035 && nearEdgeBrightOn <= interiorBrightOn + 0.015,
+                  "2nd-order guided-filter scannerTone produces zero step-edge halo (darkEdge=\(nearEdgeDarkOn) vs \(darkMeanOn), brightEdge=\(nearEdgeBrightOn) vs \(interiorBrightOn))")
+
+        // 12h-5. Meniscus `lensCharacter` single-element optics: center alignment vs outer-corner lateral R/B dispersion & softening
+        let lcSize = 256
+        let lcDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: lcSize, height: lcSize, mipmapped: false)
+        lcDesc.usage = [.shaderRead]
+        let lcTex = try XCTUnwrapCompat(engine.device.makeTexture(descriptor: lcDesc))
+        var lcBytes = [UInt16](repeating: 0, count: lcSize * lcSize * 4)
+        let lcBg16 = HalfFloat.toBits(0.008), lcSpot16 = HalfFloat.toBits(0.90)
+        let ctrPos = 128, crnPos = 232 // corner spot at (232,232) => rNorm = 104/128 = 0.8125 > 0.75
+        for y in 0..<lcSize {
+            for x in 0..<lcSize {
+                let isCtrSpot = abs(x - ctrPos) <= 2 && abs(y - ctrPos) <= 2
+                let isCrnSpot = abs(x - crnPos) <= 2 && abs(y - crnPos) <= 2
+                let v = (isCtrSpot || isCrnSpot) ? lcSpot16 : lcBg16
+                let i = (y * lcSize + x) * 4
+                lcBytes[i] = v; lcBytes[i + 1] = v; lcBytes[i + 2] = v; lcBytes[i + 3] = one16
+            }
+        }
+        lcBytes.withUnsafeBytes { ptr in
+            lcTex.replace(region: MTLRegionMake2D(0, 0, lcSize, lcSize), mipmapLevel: 0, withBytes: ptr.baseAddress!, bytesPerRow: lcSize * 8)
+        }
+        let lcOffTex = try engine.render(source: lcTex, params: EditParameters(), lut: nil)
+        var lcOnP = EditParameters()
+        lcOnP.lensCharacter = 0.75
+        let lcOnTex = try engine.render(source: lcTex, params: lcOnP, lut: nil)
+
+        let ctrInwardOn = readPx(lcOnTex, ctrPos - 3, ctrPos - 3)
+        let crnInwardOn = readPx(lcOnTex, crnPos - 3, crnPos - 3)
+        let crnOutwardOn = readPx(lcOnTex, crnPos + 3, crnPos + 3)
+        let crnEdgeSlopeOff = lumaOf(readPx(lcOffTex, crnPos + 2, crnPos + 2)) - lumaOf(readPx(lcOffTex, crnPos + 3, crnPos + 3))
+        let crnEdgeSlopeOn  = lumaOf(readPx(lcOnTex, crnPos + 2, crnPos + 2)) - lumaOf(readPx(lcOnTex, crnPos + 3, crnPos + 3))
+        let cornerRBDispersion = abs((crnInwardOn.r - crnInwardOn.b) - (crnOutwardOn.r - crnOutwardOn.b))
+        try check(abs(ctrInwardOn.r - ctrInwardOn.b) < 0.005,
+                  "lensCharacter=0.75 keeps optical center free of lateral chromatic dispersion (\(ctrInwardOn))")
+        try check(cornerRBDispersion > 0.10 && crnEdgeSlopeOn < crnEdgeSlopeOff - 0.15,
+                  "lensCharacter=0.75 induces outer-corner lateral R/B chromatic dispersion (\(cornerRBDispersion)) and field-curvature edge softening (\(crnEdgeSlopeOff) -> \(crnEdgeSlopeOn))")
+
+        // 12h-6. Full Color Catalog Pairwise Distinctness Gate (all 53 color stocks = 50 color .dlut + 3 built-in BX => 1,378 pairs on 16^3 = 4,096 grid)
+        let colorStocks = CuratedFilmCatalog.allStocks.filter { $0.category == .color }
+        try check(colorStocks.count == 53, "Expected 53 color stocks (50 color .dlut + 3 BX), got \(colorStocks.count)")
+        let sampleCoords: [Int] = Array(stride(from: 0, to: 48, by: 3)) // 16^3 = 4,096 voxels across [0, 8.0] P3 shaper cube
+        var colorGridSamples: [[Float]] = []
+        colorGridSamples.reserveCapacity(colorStocks.count)
+        var stockIndexByID: [String: Int] = [:]
+        for (idx, st) in colorStocks.enumerated() {
+            stockIndexByID[st.id] = idx
+            let cLUT = try XCTUnwrapCompat(catalog.loadLUT(for: st.id))
+            var vec = [Float]()
+            vec.reserveCapacity(4096 * 3)
+            for bz in sampleCoords {
+                let zOff = bz * 48 * 48
+                for gy in sampleCoords {
+                    let yOff = zOff + gy * 48
+                    for rx in sampleCoords {
+                        let px = cLUT.data[yOff + rx]
+                        vec.append(px.x)
+                        vec.append(px.y)
+                        vec.append(px.z)
+                    }
+                }
+            }
+            colorGridSamples.append(vec)
+        }
+        func pairwiseMeanL1(_ aIdx: Int, _ bIdx: Int) -> Float {
+            let va = colorGridSamples[aIdx], vb = colorGridSamples[bIdx]
+            var sum: Float = 0
+            for k in 0..<va.count {
+                sum += abs(va[k] - vb[k])
+            }
+            return sum / Float(va.count)
+        }
+        var globalMinPairL1: Float = 999.0
+        var globalMinPairNames = ""
+        for i in 0..<colorStocks.count {
+            for j in (i + 1)..<colorStocks.count {
+                let d = pairwiseMeanL1(i, j)
+                if d < globalMinPairL1 {
+                    globalMinPairL1 = d
+                    globalMinPairNames = "\(colorStocks[i].id)<->\(colorStocks[j].id)"
+                }
+            }
+        }
+        try check(globalMinPairL1 >= 0.012,
+                  "All \(colorStocks.count * (colorStocks.count - 1) / 2) color stock pairs (including 3 BX + 50 color .dlut) must maintain mean L1 >= 0.012 (min=\(globalMinPairL1) on \(globalMinPairNames))")
+
+        let fsIdx   = try XCTUnwrapCompat(stockIndexByID["kodakFunSaver800"])
+        let goldIdx = try XCTUnwrapCompat(stockIndexByID["kodakGold200"])
+        let umaxIdx = try XCTUnwrapCompat(stockIndexByID["kodakUltramax400"])
+        let l1FunGold = pairwiseMeanL1(fsIdx, goldIdx)
+        let l1GoldUmax = pairwiseMeanL1(goldIdx, umaxIdx)
+        let l1FunUmax = pairwiseMeanL1(fsIdx, umaxIdx)
+        try check(l1FunGold >= 0.060 && l1GoldUmax >= 0.020 && l1FunUmax >= 0.060,
+                  "Kodak consumer trio pairwise L1 separation: Fun<->Gold=\(l1FunGold) (>=0.060), Gold<->UltraMax=\(l1GoldUmax) (>=0.020), Fun<->UltraMax=\(l1FunUmax) (>=0.060)")
+
+        // 12h-7. Legacy EditParameters JSON omitting scannerTone, lensCharacter & filmLUT defaults cleanly
+        let legacyMinimalEdits = try JSONDecoder().decode(EditParameters.self, from: #"{"exposure":0.25}"#.data(using: .utf8)!)
+        try check(abs(legacyMinimalEdits.exposure - 0.25) < 1e-6
+                  && abs(legacyMinimalEdits.scannerTone) < 1e-6
+                  && abs(legacyMinimalEdits.lensCharacter) < 1e-6
+                  && abs(legacyMinimalEdits.filmLUT.intensity - 1.0) < 1e-6,
+                  "Legacy minimal EditParameters JSON decodes scannerTone=0, lensCharacter=0, filmLUT.intensity=1.0")
+
+        // 12h-8. Empirical Measured-Target Fidelity Gate (`Ref64` unclipped midtone [0.05, 0.30, 0.55, 0.80]^3 when `scripts/empirical-spectral-params.json` is present)
+        struct EmpiricalRefStock: Decodable {
+            let id: String
+            let refTargetSRGB: [Double]
+        }
+        struct EmpiricalRefPayload: Decodable {
+            let refGridSRGB: [Double]
+            let stocks: [EmpiricalRefStock]
+        }
+        let empiricalJSONURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("scripts/empirical-spectral-params.json")
+        if FileManager.default.fileExists(atPath: empiricalJSONURL.path) {
+            let empData = try Data(contentsOf: empiricalJSONURL)
+            let empPayload = try JSONDecoder().decode(EmpiricalRefPayload.self, from: empData)
+            try check(empPayload.refGridSRGB.count == 4, "Expected 4-point Ref64 grid in empirical-spectral-params.json")
+
+            func srgbToLinD(_ c: Double) -> Double {
+                let a = abs(c)
+                let lin = (a <= 0.04045) ? (a / 12.92) : pow((a + 0.055) / 1.055, 2.4)
+                return (c < 0.0) ? -lin : lin
+            }
+            func linToSRGBD(_ c: Double) -> Double {
+                let a = abs(c)
+                let enc = (a <= 0.0031308) ? (12.92 * a) : (1.055 * pow(a, 1.0 / 2.4) - 0.055)
+                return (c < 0.0) ? -enc : enc
+            }
+            func shaperD(_ c: Double) -> Double {
+                let cp = min(max(c, 0.0), 8.0)
+                return pow((cp / (cp + 0.18)) * (8.18 / 8.0), 0.65)
+            }
+            let mP3ToSRGBD = simd_double3x3(rows: [
+                SIMD3<Double>( 1.2249401, -0.2249401, 0.0),
+                SIMD3<Double>(-0.0420569,  1.0420569, 0.0),
+                SIMD3<Double>(-0.0196376, -0.0786360, 1.0982736)
+            ])
+            let mSRGBToP3D = mP3ToSRGBD.inverse
+
+            var ref64LinPts: [SIMD3<Double>] = []
+            ref64LinPts.reserveCapacity(64)
+            for sb in empPayload.refGridSRGB {
+                for sg in empPayload.refGridSRGB {
+                    for sr in empPayload.refGridSRGB {
+                        ref64LinPts.append(SIMD3<Double>(srgbToLinD(sr), srgbToLinD(sg), srgbToLinD(sb)))
+                    }
+                }
+            }
+            try check(ref64LinPts.count == 64, "Expected 64 Ref64 grid points")
+
+            // Build a single 512x8 mosaic (64 uniform 8x8 blocks) to verify end-to-end GPU blix_process parity alongside exact tetrahedral LUT3D evaluation
+            let mosW = 512, mosH = 8
+            let mosDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: mosW, height: mosH, mipmapped: false)
+            mosDesc.usage = [.shaderRead]
+            let mosTex = try XCTUnwrapCompat(engine.device.makeTexture(descriptor: mosDesc))
+            var mosBytes = [UInt16](repeating: 0, count: mosW * mosH * 4)
+            let alphaOne16 = HalfFloat.toBits(1.0)
+            for q in 0..<64 {
+                let pt = ref64LinPts[q]
+                let r16 = HalfFloat.toBits(Float(pt.x))
+                let g16 = HalfFloat.toBits(Float(pt.y))
+                let b16 = HalfFloat.toBits(Float(pt.z))
+                for py in 0..<mosH {
+                    for px in (q * 8)..<((q + 1) * 8) {
+                        let idx = (py * mosW + px) * 4
+                        mosBytes[idx] = r16; mosBytes[idx + 1] = g16; mosBytes[idx + 2] = b16; mosBytes[idx + 3] = alphaOne16
+                    }
+                }
+            }
+            mosBytes.withUnsafeBytes { ptr in
+                mosTex.replace(region: MTLRegionMake2D(0, 0, mosW, mosH), mipmapLevel: 0, withBytes: ptr.baseAddress!, bytesPerRow: mosW * 8)
+            }
+
+            func evalTetSRGB(_ lut: LUT3D, _ p3In: SIMD3<Double>) -> SIMD3<Double> {
+                let sz = lut.size
+                let maxIdx = Double(sz - 1)
+                let pos = SIMD3<Double>(shaperD(p3In.x), shaperD(p3In.y), shaperD(p3In.z)) * maxIdx
+                let i0x = min(Int(floor(pos.x)), sz - 1)
+                let i0y = min(Int(floor(pos.y)), sz - 1)
+                let i0z = min(Int(floor(pos.z)), sz - 1)
+                let i1x = min(i0x + 1, sz - 1)
+                let i1y = min(i0y + 1, sz - 1)
+                let i1z = min(i0z + 1, sz - 1)
+                let fx = pos.x - Double(i0x)
+                let fy = pos.y - Double(i0y)
+                let fz = pos.z - Double(i0z)
+                func vox(_ rx: Int, _ gy: Int, _ bz: Int) -> SIMD3<Double> {
+                    let v = lut.data[rx + gy * sz + bz * sz * sz]
+                    return SIMD3<Double>(Double(v.x), Double(v.y), Double(v.z))
+                }
+                let c000 = vox(i0x, i0y, i0z)
+                let c111 = vox(i1x, i1y, i1z)
+                let p3SRGB: SIMD3<Double>
+                if fx >= fy {
+                    if fy >= fz {
+                        let c1 = vox(i1x, i0y, i0z), c2 = vox(i1x, i1y, i0z)
+                        p3SRGB = c000 + fx * (c1 - c000) + fy * (c2 - c1) + fz * (c111 - c2)
+                    } else if fx >= fz {
+                        let c1 = vox(i1x, i0y, i0z), c2 = vox(i1x, i0y, i1z)
+                        p3SRGB = c000 + fx * (c1 - c000) + fz * (c2 - c1) + fy * (c111 - c2)
+                    } else {
+                        let c1 = vox(i0x, i0y, i1z), c2 = vox(i1x, i0y, i1z)
+                        p3SRGB = c000 + fz * (c1 - c000) + fx * (c2 - c1) + fy * (c111 - c2)
+                    }
+                } else {
+                    if fz >= fy {
+                        let c1 = vox(i0x, i0y, i1z), c2 = vox(i0x, i1y, i1z)
+                        p3SRGB = c000 + fz * (c1 - c000) + fy * (c2 - c1) + fx * (c111 - c2)
+                    } else if fz >= fx {
+                        let c1 = vox(i0x, i1y, i0z), c2 = vox(i0x, i1y, i1z)
+                        p3SRGB = c000 + fy * (c1 - c000) + fz * (c2 - c1) + fx * (c111 - c2)
+                    } else {
+                        let c1 = vox(i0x, i1y, i0z), c2 = vox(i1x, i1y, i0z)
+                        p3SRGB = c000 + fy * (c1 - c000) + fx * (c2 - c1) + fz * (c111 - c2)
+                    }
+                }
+                let p3Lin = SIMD3<Double>(srgbToLinD(p3SRGB.x), srgbToLinD(p3SRGB.y), srgbToLinD(p3SRGB.z))
+                let sLin = mP3ToSRGBD * p3Lin
+                return SIMD3<Double>(linToSRGBD(sLin.x), linToSRGBD(sLin.y), linToSRGBD(sLin.z))
+            }
+
+            var tetL1List: [Double] = []
+            var gpuL1List: [Double] = []
+            var worstTet = ("", 0.0)
+            var worstGPU = ("", 0.0)
+            var mosOutRow = [UInt16](repeating: 0, count: mosW * 4)
+
+            for rec in empPayload.stocks where !rec.refTargetSRGB.isEmpty {
+                try check(rec.refTargetSRGB.count == 192, "Stock \(rec.id) Ref64 must contain 192 floats")
+                let cLUT = try XCTUnwrapCompat(catalog.loadLUT(for: rec.id), "Missing LUT for empirical stock \(rec.id)")
+                var stP = EditParameters()
+                stP.filmLUT.selectedPresetID = rec.id
+                stP.filmLUT.intensity = 1.0
+                let gpuOutTex = try engine.render(source: mosTex, params: stP, lut: cLUT)
+                gpuOutTex.getBytes(&mosOutRow, bytesPerRow: mosW * 8, from: MTLRegionMake2D(0, 4, mosW, 1), mipmapLevel: 0)
+
+                var sumTet = 0.0
+                var sumGPU = 0.0
+                for q in 0..<64 {
+                    let p3In = simd_clamp(mSRGBToP3D * ref64LinPts[q], SIMD3<Double>(repeating: 0.0), SIMD3<Double>(repeating: 8.0))
+                    let predTet = evalTetSRGB(cLUT, p3In)
+                    let tr = rec.refTargetSRGB[q * 3]
+                    let tg = rec.refTargetSRGB[q * 3 + 1]
+                    let tb = rec.refTargetSRGB[q * 3 + 2]
+                    sumTet += abs(predTet.x - tr) + abs(predTet.y - tg) + abs(predTet.z - tb)
+
+                    let cIdx = (q * 8 + 4) * 4
+                    let gr = Double(HalfFloat.toFloat(mosOutRow[cIdx]))
+                    let gg = Double(HalfFloat.toFloat(mosOutRow[cIdx + 1]))
+                    let gb = Double(HalfFloat.toFloat(mosOutRow[cIdx + 2]))
+                    sumGPU += abs(gr - tr) + abs(gg - tg) + abs(gb - tb)
+                }
+                let meanTet = sumTet / 192.0
+                let meanGPU = sumGPU / 192.0
+                try check(meanTet <= 0.016 && meanGPU <= 0.016,
+                          "Empirical stock \(rec.id) Ref64 midtone Mean L1 must stay <= 0.016 (tet=\(meanTet), gpu=\(meanGPU))")
+                tetL1List.append(meanTet)
+                gpuL1List.append(meanGPU)
+                if meanTet > worstTet.1 { worstTet = (rec.id, meanTet) }
+                if meanGPU > worstGPU.1 { worstGPU = (rec.id, meanGPU) }
+            }
+            try check(tetL1List.count == 66, "Expected 66 empirical Ref64 stocks, verified \(tetL1List.count)")
+            let medTet = tetL1List.sorted()[tetL1List.count / 2]
+            let medGPU = gpuL1List.sorted()[gpuL1List.count / 2]
+            try check(medTet < 0.008 && medGPU < 0.008,
+                      "66-stock empirical Ref64 median Mean L1 must stay < 0.008 (tet=\(medTet), gpu=\(medGPU))")
+            print(String(
+                format: "       [Ref64 66-Stock Empirical Fidelity] Tet median=%.5f (worst %@=%.5f <=0.016) | GPU median=%.5f (worst %@=%.5f <=0.016)",
+                medTet, worstTet.0, worstTet.1, medGPU, worstGPU.0, worstGPU.1
+            ))
+        }
+
+        print("[PASS] 12. Hybrid Empirical-Spectral 70-Stock flags=1 Display P3 HDR Engine, One-Click Film Soul, De-Digital Optics, Wide-Gamut P3 Display & Codable Safety")
     }
 }

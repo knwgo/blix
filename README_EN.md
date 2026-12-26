@@ -4,7 +4,7 @@
   <p><a href="README.md">简体中文</a> ｜ <strong>English</strong></p>
   <p>A native macOS film darkroom for camera RAW photography — combining lightweight culling, film color &amp; optical developing, and analog-inspired JPEG printing.</p>
   <p>
-    <code>macOS 14.0+ (Apple silicon &amp; Intel)</code> · <code>Native Swift &amp; Metal</code> · <code>69 Film Stocks</code> · <code>Open Source (MIT)</code>
+    <code>macOS 14.0+ (Apple silicon &amp; Intel)</code> · <code>Native Swift &amp; Metal</code> · <code>70 Film Stocks</code> · <code>Open Source (MIT)</code>
   </p>
   <p>
     <a href="https://blixfilm.app"><strong>Official Website (blixfilm.app)</strong></a>
@@ -57,11 +57,11 @@ Both the Light Table and Darkroom canvas include a movable **`2× / 4× / 8×` c
 
 ---
 
-### 69 Built-In Film Stocks & Darkroom Optics
+### 70 Built-In Film Stocks & Darkroom Optics
 Built for camera RAW files (`NEF`, `ARW`, `CR2/CR3`, `RAF`, `DNG`, `ORF`, `RW2`, `RWL`, `3FR/FFF`, etc. — uses macOS native RAW decoding first and seamlessly falls back to bundled **LibRaw 0.22** for newer camera bodies not yet supported by older macOS versions), crafted around authentic analog color and optics:
-- **69 Curated Film Stocks**: Includes 3 neutral-gray-axis Blix standard stocks (`Neutral 100` / `Print 200` / `Slide 50`) alongside 66 color negative, motion-picture cinema (`Vision3 50D / 250D / 500T`, `Verita 200D`, `Eastman 5247 II`, `Double-X 5222`, `Fuji Eterna 500T`, etc.), slide, instant, and monochrome stocks across Kodak, Fuji, Ilford, Agfa, Polaroid, Rollei, and Lomography, with favorites filtering and adjustable film strength.
+- **70 Curated Film Stocks**: Includes 3 neutral-gray-axis Blix standard stocks (`Neutral 100` / `Print 200` / `Slide 50`) alongside 67 disposable (`Kodak FunSaver 800`), color negative, motion-picture cinema (`Vision3 50D / 250D / 500T`, `Verita 200D`, `Eastman 5247 II`, `Double-X 5222`, `Fuji Eterna 500T`, etc.), slide, instant, and monochrome stocks across Kodak, Fuji, Ilford, Agfa, Polaroid, Rollei, and Lomography, with favorites filtering and adjustable film strength.
 - **Film Atmosphere**: Built-in **Black Mist** optical veil, **Film Fade** shadow toe lift, and **Highlight Halation** (Red Glow / Soft Bloom / automatic B&W Silver).
-- **Darkroom Developing & Lens Character**: CMY Dichroic Color Head & Temp/Tint modes, Exposure, Contrast, HDR Highlights & Shadows recovery, RGB Tone Curves, Split Toning, Clarity, Sharpness & Vintage De-sharpening, and Lens Vignette.
+- **Darkroom Developing & Lens Character**: CMY Dichroic Color Head & Temp/Tint modes, Exposure, Contrast, HDR Highlights & Shadows recovery, Shadow Lift, RGB Tone Curves, Split Toning, Field Curvature (Meniscus Lens Aberration), Lens Vignette, Clarity, and Sharpness & Vintage De-sharpening.
 
 <p align="center">
   <img src="docs/screenshots/darkroom-optics.jpg" width="820" alt="Film stocks and darkroom optics OFF vs. ON comparison: Halation, Black Mist, and Film Fade" /><br />
@@ -71,7 +71,7 @@ Built for camera RAW files (`NEF`, `ARW`, `CR2/CR3`, `RAF`, `DNG`, `ORF`, `RW2`,
 ---
 
 ### Physical Silver Halide Grain
-Discrete crystal-cluster grain across ISO-graded profiles, with four independently toggleable physical simulations in Settings — multi-layer RGB color dye clouds, natural tone-density grain distribution, optical micro-softening (MTF), and shadow-lift grain boost.
+Discrete crystal-cluster grain across 9 ISO-graded color and monochrome profiles — automatically matched to each selected film stock (and freely adjustable or toggleable) — with four independently toggleable physical simulations in Settings: multi-layer RGB color dye clouds, natural tone-density grain distribution, optical micro-softening (MTF), and shadow-lift grain boost.
 
 <p align="center">
   <img src="docs/screenshots/grain-showcase.jpg" width="820" alt="3× detail comparison of physical silver halide grain across Highlights, Midtones, Shadows, and Deep Shadows" /><br />
@@ -126,6 +126,6 @@ open Blix.app
 
 ## License & Credits
 
-- **Source Code**: [MIT License](LICENSE)
-- **Bundled Film Profiles**: 46 profiles derived from the **RawTherapee Film Simulation Collection (2015-09-20)** under **CC BY-SA 4.0** (Pat David, Pavlov Dmitry, Michael Ezra), and 20 profiles baked from **spectral_film_lut** under the **MIT License** (Copyright © 2026 Jan Lohse). See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) for full attribution and trademark disclaimer.
+- **Source Code**: [MIT License](LICENSE) (all Swift / Metal / C++ application source code)
+- **Bundled Film Profiles (70 16-bit Display P3 HDR profiles)**: 46 empirical-calibrated `.dlut` data files inverse-fitted from unclipped midtone measurements of the **RawTherapee Film Simulation Collection (2015-09-20)** are licensed under **CC BY-SA 4.0** (Pat David, Pavlov Dmitry, Michael Ezra); 20 datasheet-calibrated spectral `.dlut` files derived via **[spectral_film_lut](https://github.com/JanLohse/spectral_film_lut)** are licensed under the **MIT License** (Copyright © 2026 Jan Lohse); and 4 original Blix presets (`Kodak FunSaver 800` + 3 procedural `Blix` neutral reference stocks) are licensed under the **MIT License**. See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) for full license boundaries, notices, and trademark disclaimer.
 - **Fallback RAW Decoder**: Dynamically loads unmodified **[LibRaw](https://github.com/LibRaw/LibRaw)** (`0.22.3`, **LGPL 2.1 / CDDL 1.0**, Copyright © 2008–2025 LibRaw LLC) from `Contents/Frameworks/libraw_r.dylib`. See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).

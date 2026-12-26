@@ -22,7 +22,35 @@ final class InteractiveMTKView: MTKView {
     private var scrollAccum: CGFloat = 0
     private var magnifyAccum: CGFloat = 0
 
+    private static let extendedSRGBColorSpace = CGColorSpace(name: CGColorSpace.extendedSRGB)
+
     override var acceptsFirstResponder: Bool { true }
+
+    func configureWideGamutSDRLayer() {
+        if colorPixelFormat != .rgba16Float {
+            colorPixelFormat = .rgba16Float
+        }
+        if let cs = Self.extendedSRGBColorSpace {
+            if colorspace != cs {
+                colorspace = cs
+            }
+            if let metalLayer = layer as? CAMetalLayer {
+                if metalLayer.colorspace != cs {
+                    metalLayer.colorspace = cs
+                }
+                if metalLayer.wantsExtendedDynamicRangeContent {
+                    metalLayer.wantsExtendedDynamicRangeContent = false
+                }
+            }
+        } else if let metalLayer = layer as? CAMetalLayer, metalLayer.wantsExtendedDynamicRangeContent {
+            metalLayer.wantsExtendedDynamicRangeContent = false
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        configureWideGamutSDRLayer()
+    }
 
     override func keyDown(with event: NSEvent) {
         guard isInteractive else {
@@ -186,6 +214,7 @@ struct MetalCanvasView: NSViewRepresentable {
     let texture: MTLTexture?
     let renderEngine: RenderEngine?
     let isLinearSource: Bool
+    var useWideGamutP3: Bool = false
     @Binding var zoomScale: CGFloat
     @Binding var panOffset: CGSize
     let isInteractive: Bool
@@ -202,14 +231,16 @@ struct MetalCanvasView: NSViewRepresentable {
 
     func makeNSView(context: Context) -> InteractiveMTKView {
         let mtkView = InteractiveMTKView()
+        mtkView.wantsLayer = true
         mtkView.device = renderEngine?.device
-        mtkView.colorPixelFormat = .bgra8Unorm
-        mtkView.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
+        mtkView.colorPixelFormat = .rgba16Float
+        mtkView.colorspace = CGColorSpace(name: CGColorSpace.extendedSRGB)
         mtkView.framebufferOnly = false
         mtkView.enableSetNeedsDisplay = true
         mtkView.isPaused = true
         mtkView.clearColor = MTLClearColor(red: 0.043, green: 0.043, blue: 0.047, alpha: 1.0)
-        mtkView.wantsLayer = true
+        (mtkView.layer as? CAMetalLayer)?.wantsExtendedDynamicRangeContent = false
+        mtkView.configureWideGamutSDRLayer()
         mtkView.delegate = context.coordinator
 
         context.coordinator.attachBadgeLayer(to: mtkView)
@@ -276,12 +307,14 @@ struct MetalCanvasView: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: InteractiveMTKView, context: Context) {
+        nsView.configureWideGamutSDRLayer()
         let effectiveLoupeActive = isLoupeActive && isInteractive
         let coord = context.coordinator
         let textureID = texture.map(ObjectIdentifier.init)
         let displayChanged = coord.lastRenderVersion != renderVersion
             || coord.lastTextureID != textureID
             || coord.lastIsLinearSource != isLinearSource
+            || coord.lastUseWideGamutP3 != useWideGamutP3
             || coord.lastZoomScale != zoomScale
             || coord.lastPanOffset != panOffset
             || coord.lastIsLoupeActive != effectiveLoupeActive
@@ -293,6 +326,7 @@ struct MetalCanvasView: NSViewRepresentable {
 
         coord.texture = texture
         coord.isLinearSource = isLinearSource
+        coord.useWideGamutP3 = useWideGamutP3
         coord.zoomScale = zoomScale
         coord.panOffset = panOffset
         coord.isLoupeActive = effectiveLoupeActive
@@ -313,6 +347,7 @@ struct MetalCanvasView: NSViewRepresentable {
             coord.lastRenderVersion = renderVersion
             coord.lastTextureID = textureID
             coord.lastIsLinearSource = isLinearSource
+            coord.lastUseWideGamutP3 = useWideGamutP3
             coord.lastZoomScale = zoomScale
             coord.lastPanOffset = panOffset
             coord.lastIsLoupeActive = effectiveLoupeActive
@@ -326,6 +361,7 @@ struct MetalCanvasView: NSViewRepresentable {
         let renderEngine: RenderEngine?
         var texture: MTLTexture?
         var isLinearSource: Bool = false
+        var useWideGamutP3: Bool = false
         var zoomScale: CGFloat = 1.0
         var panOffset: CGSize = .zero
         var isLoupeActive: Bool = false
@@ -335,6 +371,7 @@ struct MetalCanvasView: NSViewRepresentable {
         var lastRenderVersion: Int = -1
         var lastTextureID: ObjectIdentifier?
         var lastIsLinearSource: Bool = false
+        var lastUseWideGamutP3: Bool = false
         var lastZoomScale: CGFloat = 1.0
         var lastPanOffset: CGSize = .zero
         var lastIsLoupeActive: Bool = false
@@ -447,13 +484,13 @@ struct MetalCanvasView: NSViewRepresentable {
                 let radiusPx = Float(loupeRadiusPt) * backingX
 
                 var fragUniforms = DisplayFragmentUniforms(
-                    flags: SIMD4<Float>(isLinearSource ? 1.0 : 0.0, 0, 0, 0),
+                    flags: SIMD4<Float>(isLinearSource ? 1.0 : 0.0, useWideGamutP3 ? 1.0 : 0.0, 0, 0),
                     viewTransform: vt,
                     loupe0: SIMD4<Float>(centerPxX, centerPxY, radiusPx, Float(loupeMagnification.factor)),
                     loupe1: SIMD4<Float>(loupeActiveNow ? 1.0 : 0.0, viewW, viewH, 0)
                 )
 
-                encoder.setRenderPipelineState(engine.displayPipeline)
+                encoder.setRenderPipelineState(engine.wideGamutDisplayPipeline)
                 encoder.setVertexBytes(&dispUniforms, length: MemoryLayout<DisplayUniforms>.stride, index: 0)
                 encoder.setFragmentTexture(tex, index: 0)
                 encoder.setFragmentBytes(&fragUniforms, length: MemoryLayout<DisplayFragmentUniforms>.stride, index: 0)

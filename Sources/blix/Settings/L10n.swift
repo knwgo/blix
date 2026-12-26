@@ -12,9 +12,11 @@ enum L10n {
         case noMatchingFrames, cullingShortcutsHint
         case quickCullBtn, exitQuickCullBtn, autoAdvanceLabel, compareBtn, exitCompareBtn, addToCompareBtn, undoCullBtn
         case focusCullingHint, compareModeHint, cullingDoneTitle, cullingDoneSubtitle, openPickedInDarkroom, backToLightTable
-        case stageEmulsion, stageDevelop, stageTone, stageEasel
+        case stageEmulsion, stageDevelop, stageTone, stageColor, stageOptics, stageEasel
         case filmStock, naturalRAW, naturalRAWDesc, importLUT, developerStrength, inputSpace
-        case blixBuiltInBadge, stockTagNeutral, stockTagPrint, stockTagSlide
+        case blixBuiltInBadge, stockTagNeutral, stockTagPrint, stockTagSlide, stockTagDisposable, stockTagCinema, stockTagBW
+        case scannerTone, lensCharacter, resetStockRecipe, developAndScanSection, lensAndAtmosphereSection
+        case exposureAndLatitudeSection, lensAndGlowSection
         case haldCategoryAll, haldCategoryColor, haldCategoryBW, favoritesFilter
         case halation, halationAmount, halationThreshold, halationRadius, halationModeClassic, halationModeBloom, filmAtmosphere, histogram
         case silverGrain, grainAmount, grainSize, grainRoughness, grainChroma
@@ -40,6 +42,7 @@ enum L10n {
         case settingsTabGeneral, settingsTabDarkroom, settingsTabAnalogPrint, settingsTabExport
         case settingsTabGeneralDesc, settingsTabDarkroomDesc, settingsTabAnalogPrintDesc, settingsTabExportDesc
         case settingsDestSection, settingsFormatSection, settingsCompanionSection, settingsMetadataSection
+        case canvasDisplaySection, darkroomCanvasGamutLabel, darkroomCanvasGamutDesc
         case rawDecodingSection, enableLibRawFallbackLabel, enableLibRawFallbackDesc
         case librawEngineStatusLabel, librawEngineUnavailable
         case showFilmstripDesc, enableSoundEffectsDesc, enableHapticsDesc
@@ -54,7 +57,7 @@ enum L10n {
         case limitFileSizeLabel, maxFileSizeMBLabel
         case companionExportToggle, companionResolutionLabel, companionLimitSizeLabel
         case catalogSection, clearCatalogCache, cacheClearedMsg
-        case grainNone, grainFine100, grainClassic400, grainCoarse800, grainMono400
+        case grainNone, grainFine100, grainWarm200, grainClassic400, grainCoarse800, grainNight1600, grainMono100, grainMono400, grainMono1600
         case aspectOriginal, aspectFree, aspect3x2, aspect4x3, aspect1x1, aspect4x5, aspect16x9
         case menuWorkspace, menuDarkroom, toggleLoupeZoom, opticalLoupe, opticalLoupeHint
         case lightTableBacklight, lightTableBacklightHint, lightTableShowDeveloped, lightTableShowOriginal
@@ -161,6 +164,8 @@ enum L10n {
         .stageEmulsion: ("胶片", "Film"),
         .stageDevelop: ("显影", "Develop"),
         .stageTone: ("影调", "Tone"),
+        .stageColor: ("色彩", "Color"),
+        .stageOptics: ("质感", "Optics"),
         .stageEasel: ("构图", "Crop"),
 
         .filmStock: ("胶片风格", "Film Stock"),
@@ -169,6 +174,16 @@ enum L10n {
         .stockTagNeutral: ("中性", "NEUTRAL"),
         .stockTagPrint: ("相纸", "PRINT"),
         .stockTagSlide: ("反转", "SLIDE"),
+        .stockTagDisposable: ("一次性", "FUN"),
+        .stockTagCinema: ("电影", "CINE"),
+        .stockTagBW: ("黑白", "B&W"),
+        .scannerTone: ("暗部通透", "Shadow Lift"),
+        .lensCharacter: ("镜头曲球差", "Field Curvature"),
+        .resetStockRecipe: ("恢复胶卷默认", "Reset Film Default"),
+        .developAndScanSection: ("显影与扫描", "Develop & Scan"),
+        .lensAndAtmosphereSection: ("镜头与胶片光学", "Lens & Film Optics"),
+        .exposureAndLatitudeSection: ("曝光与宽容度", "Exposure & Latitude"),
+        .lensAndGlowSection: ("镜头与光晕", "Lens & Glow"),
         .naturalRAWDesc: ("不套用胶片滤镜", "No film look"),
         .importLUT: ("导入 .cube / .3dl / HaldCLUT", "Import .cube / .3dl / HaldCLUT"),
         .developerStrength: ("胶片浓度", "Film Strength"),
@@ -191,10 +206,14 @@ enum L10n {
         .grainRoughness: ("粗糙感", "Roughness"),
         .grainChroma: ("彩色颗粒", "Color Grain"),
         .grainNone: ("关闭", "Off"),
-        .grainFine100: ("细腻 ISO 100", "Fine ISO 100"),
+        .grainFine100: ("细腻 ISO 50–100", "Fine ISO 50–100"),
+        .grainWarm200: ("日常 ISO 200", "Everyday ISO 200"),
         .grainClassic400: ("经典 ISO 400", "Classic ISO 400"),
-        .grainCoarse800: ("粗犷 ISO 800", "Coarse ISO 800"),
-        .grainMono400: ("黑白颗粒 400", "B&W Grain 400"),
+        .grainCoarse800: ("高感 ISO 800", "High ISO 800"),
+        .grainNight1600: ("夜拍 ISO 1600", "Night ISO 1600"),
+        .grainMono100: ("黑白 ISO 50–100", "B&W ISO 50–100"),
+        .grainMono400: ("黑白 ISO 400", "B&W ISO 400"),
+        .grainMono1600: ("黑白 ISO 1600–3200", "B&W ISO 1600–3200"),
 
         .exposure: ("曝光", "Exposure"),
         .contrast: ("对比度", "Contrast"),
@@ -310,13 +329,19 @@ enum L10n {
         .settingsTabAnalogPrint: ("暗房冲印", "Analog Print"),
         .settingsTabExport: ("默认导出", "Export"),
         .settingsTabGeneralDesc: ("语言、界面显示、反馈音效与本地缓存", "Language, interface, tactile feedback & local cache"),
-        .settingsTabDarkroomDesc: ("RAW 解码兼容性与物理胶片颗粒模型", "RAW decoding compatibility & silver-halide grain physics"),
+        .settingsTabDarkroomDesc: ("暗房画布色域、RAW 解码兼容性与物理胶片颗粒模型", "Darkroom canvas color gamut, RAW decoding & film grain physics"),
         .settingsTabAnalogPrintDesc: ("模拟手工冲印、显影盘动效与 EXIF 隐私", "Analog lab print defaults, developing tray & EXIF privacy"),
         .settingsTabExportDesc: ("默认导出目录、尺寸画质与社交分享副本", "Default destination, resolution, quality & companion copy"),
         .settingsDestSection: ("输出路径与命名", "Destination & Naming"),
         .settingsFormatSection: ("画质与尺寸", "Format & Quality"),
         .settingsCompanionSection: ("社交分享副本", "Social Companion Copy"),
         .settingsMetadataSection: ("元数据与隐私", "Metadata & Privacy"),
+        .canvasDisplaySection: ("画布色彩显示", "Canvas Color Display"),
+        .darkroomCanvasGamutLabel: ("暗房主画布色域", "Darkroom Canvas Gamut"),
+        .darkroomCanvasGamutDesc: (
+            "默认使用标准 sRGB（与观片台及默认导出一致）；切换为 Display P3 可在广色域屏幕上实时预览更浓郁的胶片原色",
+            "Defaults to standard sRGB (matching Light Table & default export); switch to Display P3 to preview wide-gamut film colors"
+        ),
         .rawDecodingSection: ("RAW 解码引擎", "RAW Decoding"),
         .enableLibRawFallbackLabel: ("缺失支持时自动切换 LibRaw 解码", "Fallback to LibRaw for Unsupported RAWs"),
         .enableLibRawFallbackDesc: (

@@ -4,7 +4,7 @@
   <p><strong>简体中文</strong> ｜ <a href="README_EN.md">English</a></p>
   <p>原生 macOS 胶片暗房应用——专为相机 RAW 原片打造的选片、胶片调色与暗房冲印体验。</p>
   <p>
-    <code>macOS 14.0+ (Apple 芯片 &amp; Intel)</code> · <code>Swift &amp; Metal 原生</code> · <code>69 款内置胶片</code> · <code>免费开源 MIT</code>
+    <code>macOS 14.0+ (Apple 芯片 &amp; Intel)</code> · <code>Swift &amp; Metal 原生</code> · <code>70 款内置胶片</code> · <code>免费开源 MIT</code>
   </p>
   <p>
     <a href="https://blixfilm.app"><strong>官方网站（blixfilm.app）</strong></a>
@@ -57,11 +57,11 @@ curl -fsSL https://blixfilm.app/install.sh | bash
 
 ---
 
-### 69 款内置胶片与暗房光学
+### 70 款内置胶片与暗房光学
 面向主流相机 RAW 格式（NEF、ARW、CR2/CR3、RAF、DNG、ORF、RW2、RWL、3FR/FFF 等；默认使用 macOS 原生 RAW 解码，遇到旧版系统暂不支持的新机身 RAW 时自动无缝切换内置 **LibRaw 0.22** 线性解码引擎兜底），围绕真实的胶片色彩与光学质感打造：
-- **69 款内置胶片风格**：包含 3 款保留原始色彩、仅赋予胶片高光滚降与减色法密度的 Blix 中性标准卷（`Neutral 100` / `Print 200` / `Slide 50`），以及 Kodak、Fuji、Ilford、Agfa、Polaroid、Rollei、Lomography 七个品牌共 66 款经典静态负片、电影胶片（`Vision3 50D / 250D / 500T`、`Verita 200D`、`Eastman 5247 II`、`Double-X 5222`、`Fuji Eterna 500T` 等）、反转片、一次成像与纯银盐黑白卷，支持收藏筛选与胶片浓度调节。
+- **70 款内置胶片风格**：包含 3 款保留原始色彩、仅赋予胶片高光滚降与减色法密度的 Blix 中性标准卷（`Neutral 100` / `Print 200` / `Slide 50`），以及 Kodak、Fuji、Ilford、Agfa、Polaroid、Rollei、Lomography 七个品牌共 67 款经典一次性胶卷（`Kodak FunSaver 800`）、静态负片、电影胶片（`Vision3 50D / 250D / 500T`、`Verita 200D`、`Eastman 5247 II`、`Double-X 5222`、`Fuji Eterna 500T` 等）、反转片、一次成像与纯银盐黑白卷，支持收藏筛选与胶片浓度调节。
 - **胶片氛围**：内置**黑柔氛围**柔光晕染、**胶片灰雾**柔和抬升暗部，以及**高光光晕**（红橙光晕 / 原色柔光 / 黑白银盐自动适配）。
-- **暗房显影与镜头质感**：提供暗房 CMY 滤色头与色温/色调双模式、曝光、对比度、HDR 高光与阴影恢复、RGB 影调曲线、高光暗部染色、清晰度、锐度与复古去锐化、光学暗角。
+- **暗房显影与镜头质感**：提供暗房 CMY 滤色头与色温/色调双模式、曝光、对比度、HDR 高光与阴影恢复、暗部通透、RGB 影调曲线、高光暗部染色、镜头曲球差、光学暗角、清晰度、锐度与复古去锐化。
 
 <p align="center">
   <img src="docs/screenshots/darkroom-optics.jpg" width="820" alt="胶片乳剂与暗房光学实机对照：高光光晕、黑柔氛围与胶片灰雾" /><br />
@@ -71,7 +71,7 @@ curl -fsSL https://blixfilm.app/install.sh | bash
 ---
 
 ### 多维物理胶片颗粒
-基于离散银盐晶粒结构与多档位感光度预设，还原不同感光度胶片的颗粒质感，并在偏好设置中开放四项独立的物理仿真控制——红绿蓝分层彩色颗粒、亮暗部真实颗粒分布、胶片光学微柔化（MTF），以及提亮暗部增强颗粒。
+基于离散银盐晶粒结构与 9 档彩色/黑白感光度分级，随所选胶卷自动匹配对应 ISO 颗粒质感（亦可随时调节或关闭），并在偏好设置中开放四项独立的物理仿真控制——红绿蓝分层彩色颗粒、亮暗部真实颗粒分布、胶片光学微柔化（MTF），以及提亮暗部增强颗粒。
 
 <p align="center">
   <img src="docs/screenshots/grain-showcase.jpg" width="820" alt="物理银盐颗粒在亮部高光、平滑中灰、冷调阴影与静谧暗部下的 3× 细节对比" /><br />
@@ -127,6 +127,6 @@ open Blix.app
 
 ## 开源协议与致谢
 
-- **软件源码**：[MIT License](LICENSE)
-- **内置胶片风格数据**：其中 46 款基于 **RawTherapee Film Simulation Collection (2015-09-20)** 制作（**CC BY-SA 4.0**，原作者：Pat David、Pavlov Dmitry、Michael Ezra），20 款基于 **spectral_film_lut** 物理光谱胶片模型烘焙（**MIT License**，Copyright © 2026 Jan Lohse）。完整署名与商标说明见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。
+- **软件源码**：[MIT License](LICENSE)（全部 Swift / Metal / C++ 应用程序源码）
+- **内置胶片风格数据（70 款 16-bit Display P3 HDR 配置）**：46 款基于 **RawTherapee Film Simulation Collection (2015-09-20)** 未截断中间调实测色彩反向拟合升级的 `.dlut` 数据文件采用 **CC BY-SA 4.0** 授权（署名 Pat David, Pavlov Dmitry, Michael Ezra）；20 款基于实测光谱 Datasheet 标定升级的 `.dlut` 源自 **[spectral_film_lut](https://github.com/JanLohse/spectral_film_lut)**（**MIT License**，Copyright © 2026 Jan Lohse）；4 款 Blix 原创预设（`Kodak FunSaver 800` + 3 款 `Blix` 中性基准卷）采用 **MIT License** 开源。完整授权边界与商标说明见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。
 - **新机身 RAW 兜底解码**：动态链接未修改的 **[LibRaw](https://github.com/LibRaw/LibRaw)** (`0.22.3`，**LGPL 2.1 / CDDL 1.0**，Copyright © 2008–2025 LibRaw LLC)，详见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。

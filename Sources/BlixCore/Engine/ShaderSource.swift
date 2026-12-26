@@ -20,6 +20,8 @@ public enum ShaderSource {
         float4 optics0;     // fade, vignette, inlineGrain (0/1), leakKnee
         float4 optics1;     // sharpness, hasLeak (0/1), leakMargin, leakSeed
         float4 film0;       // processCode (0=none, 1=colorNeg, 2=bwNeg, 3=slide, 4=instant, 5=cinemaNeg/ECN-2), grainSeed, storeHDRAlpha (0/1), stockExposureEV
+        float4 film1;       // filmK, filmScale, lutFlags (bit 0 = Display P3 HDR .dlut), hdrLutWhite (8.0)
+        float4 optics2;     // lensCharacter (0..1), scannerTone (0..1), 0, 0
     };
 
     struct DisplayUniforms {
@@ -27,7 +29,7 @@ public enum ShaderSource {
     };
 
     struct DisplayFragmentUniforms {
-        float4 flags;         // x: isLinearSource
+        float4 flags;         // x: isLinearSource, y: isWideGamutP3
         float4 viewTransform; // scaleX, scaleY, offsetX, offsetY
         float4 loupe0;        // centerPxX, centerPxY, radiusPx, magnification
         float4 loupe1;        // active (0/1), drawableW, drawableH, 0
@@ -116,6 +118,23 @@ public enum ShaderSource {
         return clamp(val, 0.0f, 1.0f);
     }
 
+    // Exact CIE 1931 D65 Linear sRGB (Rec.709) <-> Linear Display P3 matrices (row-sums strictly == 1.000000)
+    inline float3 linearSRGBToP3(float3 c) {
+        return float3(
+            dot(c, float3(0.822462f, 0.177538f, 0.000000f)),
+            dot(c, float3(0.033194f, 0.966806f, 0.000000f)),
+            dot(c, float3(0.017083f, 0.072397f, 0.910520f))
+        );
+    }
+
+    inline float3 linearP3ToSRGB(float3 c) {
+        return float3(
+            dot(c, float3( 1.224940f, -0.224940f, 0.000000f)),
+            dot(c, float3(-0.042057f,  1.042057f, 0.000000f)),
+            dot(c, float3(-0.019638f, -0.078636f, 1.098274f))
+        );
+    }
+
     // Closed-form Generalized Photographic H&D Filmic Curve:
     //   f(x) = scale * x^p / (x^(p*q) + k)^(1/q)
     // Exact analytic invariants for any p > 1, q > 0, W > 1:
@@ -129,78 +148,69 @@ public enum ShaderSource {
         return (scale * xp) / max(denom, 1e-6f);
     }
 
-    // Hybrid Capture-One-style Filmic Base Tone Map:
-    //   - Shadows / toe: per-channel H&D curve for rich contrast & deep twilight blues
-    //   - Midtones / highlights: smoothly blends (0.14..0.44 luma) to luminance-preserving H&D scaling
-    //     so saturated warm highlights (sunsets, golden skin, lamps) keep pure rich chroma with zero
-    //     milky washout and zero luminance-reversal halo rings
-    //   - Single-channel excursions > capKnee: exact C2-continuous finite-white D-logE safety shoulder
-    //     (S'(k+) == 1.0, S''(k+) == 0.0) rolling only the exceeding channel without crushing G/B
-    //   - Preserves negative wide-gamut Display P3 / Adobe RGB linear excursions
+    // C2 cubic-rational onset kernel: psi(0) == psi'(0) == psi''(0) == 0, psi(d) ~ d as d -> inf
+    inline float3 hdrEmulsionSpillOnset(float3 d) {
+        float3 d2 = d * d;
+        return (d2 * d) / (d2 + 0.85f * d + 0.25f);
+    }
+
+    // C2 Chroma-Gated H&D Filmic Base Tone Map with HDR Abney Cross-Layer Emulsion Spill:
+    //   - SDR / wide-gamut negative excursions: preserved lossless via gamutFloor (zero P3/AdobeRGB collapse)
+    //   - Overexposed HDR lights (>1.35 R/G, >1.15 B): C2 cubic-rational interlayer dye crosstalk
+    //     naturally carries intense blue neon & hot flames along a constant-hue Path-to-White
+    //   - Luminance-scaled midtone branch uses a C2 rational soft shoulder gated strictly by chroma
+    //     (exact 0 on neutral gray -> zero gray-axis plateau, zero Newton-Raphson loop)
     inline float3 applyFilmicToneMap(
         float3 rgb,
         float p,
         float q,
         float W,
+        float k,
+        float scale,
         float capKnee
     ) {
         float3 gamutFloor = min(rgb, float3(0.0f));
         float3 pos = max(rgb, float3(0.0f));
 
-        float pq = p * q;
-        float u0q = pow(0.18f, pq);
-        float uWq = pow(W, pq);
-        float m0q = pow(0.18f, q);
-        float k = (1.0f - m0q) / max(m0q / u0q - 1.0f / uWq, 1e-5f);
-        float scale = pow(1.0f + k / uWq, 1.0f / q);
-
-        float3 pc = float3(
-            hdFilmicChannel(pos.r, p, q, W, k, scale),
-            hdFilmicChannel(pos.g, p, q, W, k, scale),
-            hdFilmicChannel(pos.b, p, q, W, k, scale)
+        float luma0 = dot(pos, float3(0.2126f, 0.7152f, 0.0722f));
+        float3 dSpill = max(pos - max(float3(luma0), float3(1.35f, 1.35f, 1.15f)), float3(0.0f));
+        float3 eSpill = hdrEmulsionSpillOnset(dSpill);
+        float gGR = smoothstep(0.0f, max(0.35f * pos.g, 1e-4f), max(pos.g - pos.r, 0.0f));
+        float gBR = smoothstep(0.0f, max(0.35f * pos.b, 1e-4f), max(pos.b - pos.r, 0.0f));
+        float gRG = smoothstep(0.0f, max(0.35f * pos.r, 1e-4f), max(pos.r - pos.g, 0.0f));
+        float gBG = smoothstep(0.0f, max(0.35f * pos.b, 1e-4f), max(pos.b - pos.g, 0.0f));
+        float gRB = smoothstep(0.0f, max(0.35f * pos.r, 1e-4f), max(pos.r - pos.b, 0.0f));
+        float gGB = smoothstep(0.0f, max(0.35f * pos.g, 1e-4f), max(pos.g - pos.b, 0.0f));
+        float3 posEff = pos + float3(
+            0.12f * eSpill.g * gGR + 0.24f * eSpill.b * gBR,
+            0.14f * eSpill.r * gRG + 0.30f * eSpill.b * gBG,
+            0.10f * eSpill.r * gRB + 0.14f * eSpill.g * gGB
         );
 
-        float luma = dot(pos, float3(0.2126f, 0.7152f, 0.0722f));
+        float3 pc = float3(
+            hdFilmicChannel(posEff.r, p, q, W, k, scale),
+            hdFilmicChannel(posEff.g, p, q, W, k, scale),
+            hdFilmicChannel(posEff.b, p, q, W, k, scale)
+        );
+
+        float luma = dot(posEff, float3(0.2126f, 0.7152f, 0.0722f));
         float lMapped = hdFilmicChannel(luma, p, q, W, k, scale);
         float lScale = (luma > 1e-6f) ? (lMapped / luma) : 0.0f;
-        float3 lu = pos * lScale;
+        float3 luRaw = posEff * lScale;
 
-        // Per-channel C2-continuous finite-white safety shoulder applied ONLY to the luminance-scaled branch
-        // so single-channel chromatic excursions (e.g. intense sunset Red > 1.0) roll off cleanly without
-        // crushing G/B, while neutral whites converging to pc at luma -> W still reach exact 1.0 paper white!
-        float maxLu = max(lu.r, max(lu.g, lu.b));
-        if (maxLu > capKnee) {
-            float capSpan = max(1.0f - capKnee, 0.02f);
-            float hdrSpan = 2.5f;
-            float a = 8.0f / capSpan;
-            for (int it = 0; it < 6; it++) {
-                float poly = 1.0f + a * hdrSpan + 0.5f * a * a * hdrSpan * hdrSpan;
-                float fVal = capSpan * a - log(poly);
-                float dfVal = capSpan - (hdrSpan + a * hdrSpan * hdrSpan) / poly;
-                a = max(a - fVal / max(dfVal, 1e-4f), 0.1f);
-            }
-            float invLogNorm = 1.0f / log(1.0f + a * hdrSpan + 0.5f * a * a * hdrSpan * hdrSpan);
-            if (lu.r > capKnee) {
-                float ex = min(lu.r - capKnee, hdrSpan);
-                lu.r = capKnee + capSpan * log(1.0f + a * ex + 0.5f * a * a * ex * ex) * invLogNorm;
-            }
-            if (lu.g > capKnee) {
-                float ex = min(lu.g - capKnee, hdrSpan);
-                lu.g = capKnee + capSpan * log(1.0f + a * ex + 0.5f * a * a * ex * ex) * invLogNorm;
-            }
-            if (lu.b > capKnee) {
-                float ex = min(lu.b - capKnee, hdrSpan);
-                lu.b = capKnee + capSpan * log(1.0f + a * ex + 0.5f * a * a * ex * ex) * invLogNorm;
-            }
-        }
+        // Exact C2 rational soft shoulder r(e) = e*(1+e)/(1+e+e^2) (r(0)=0, r'(0)=1, r''(0)=0)
+        // preserving exact identity (min(luRaw, capKnee)) below capKnee and gated strictly by chroma
+        float capSpan = max(1.0f - capKnee, 0.05f);
+        float3 ex = max(luRaw - capKnee, float3(0.0f)) / capSpan;
+        float3 luCapped = min(luRaw, float3(capKnee)) + capSpan * ((ex * (1.0f + ex)) / (1.0f + ex + ex * ex));
+        float3 chromaGate = smoothstep(float3(0.0f), max(0.25f * posEff, float3(1e-4f)), posEff - float3(luma));
+        float3 lu = mix(luRaw, luCapped, chromaGate);
 
-        // Pure per-channel toe in shadows (rich twilight blue) -> 85% luminance-preserving across midtones
-        // and golden highlights (0.44..2.0) -> smoothly converges back to per-channel pc as luma -> W so
-        // extreme speculars & paper white naturally hit exact 1.000 white without dimming!
-        float wLuma = 0.85f * smoothstep(0.14f, 0.44f, luma) * (1.0f - smoothstep(2.0f, W, luma));
+        float hiEnd = max(W, 3.20f);
+        float wLuma = 0.85f * smoothstep(0.14f, 0.44f, luma) * (1.0f - smoothstep(1.80f, hiEnd, luma));
         float3 mapped = mix(pc, lu, wLuma);
 
-        float gamutScale = lScale * (1.0f - smoothstep(0.85f, 2.5f, luma));
+        float gamutScale = lScale * (1.0f - smoothstep(0.85f, 2.50f, luma));
         return mapped + gamutFloor * clamp(gamutScale, 0.0f, 1.5f);
     }
 
@@ -636,13 +646,97 @@ public enum ShaderSource {
         float clampedResScale = clamp(resScale, 1.0f, 1.5f);
         float2 pxUnit = float2(clampedResScale / srcW, clampedResScale / srcH);
 
-        // Emulsion MTF Micro-Softening (kept within <=1.5 source pixels to prevent multi-res ghosting)
-        if (u.grain0.x > 1e-4f && u.grainPhysics.z > 0.5f) {
+        float lutMode = u.lutMin.w;
+        bool isBWLUT = lutMode > 1.5f;
+        float lutIntensity = u.split1.y;
+        float lensChar = clamp(u.optics2.x, 0.0f, 1.0f);
+
+        // Diagonal-normalized radial coordinate rNorm in [0, 1] (shared by Lens Character & pre-curve Vignette)
+        float outAspect = float(outW) / max(float(outH), 1.0f);
+        float2 aspectScale = (outAspect >= 1.0f)
+            ? float2(outAspect, 1.0f)
+            : float2(1.0f, 1.0f / outAspect);
+        float2 vp = (uvOut - 0.5f) * 2.0f * aspectScale;
+        float maxR2 = dot(aspectScale, aspectScale);
+        float rNorm = sqrt(clamp(dot(vp, vp) / max(maxR2, 1e-5f), 0.0f, 1.0f));
+        float rEdge = smoothstep(0.26f, 0.96f, rNorm);
+
+        // Deterministic sub-pixel crystal-lattice micro-jitter breaks orthogonal digital Bayer razor edges
+        // while staying bit-exact 0.000000 error on uniform test frames
+        float2 uvBase = uvSrc;
+        float jitterDrive = max(lensChar, u.grain0.x);
+        if (jitterDrive > 0.01f && downsampleRatio <= 1.8f) {
+            uint jx = pcg32(gid.x * 747796405u ^ gid.y * 2891336453u ^ 0x9E3779B9u);
+            uint jy = pcg32(jx ^ 0x85EBCA6Bu);
+            float2 jOff = (float2(float(jx & 0xFFFFu), float(jy & 0xFFFFu)) / 65535.0f - 0.5f) * (0.22f * jitterDrive);
+            uvBase = clamp(uvSrc + jOff * pxUnit, 0.0f, 1.0f);
+            rgb = srcTex.sample(linearSampler, uvBase).rgb;
+        }
+
+        // Physical Lens Character (vintage glass / disposable meniscus lateral R/C dispersion + field-curvature softening)
+        if (lensChar > 1e-4f && rEdge > 1e-4f) {
+            float2 dCenter = uvBase - 0.5f;
+            float dLen = length(dCenter);
+            float2 radDir = (dLen > 1e-5f) ? (dCenter / dLen) : float2(1.0f, 0.0f);
+            float2 tanDir = float2(-radDir.y, radDir.x);
+
+            // Single-element lateral chromatic dispersion: Red shifts outward (+disp), Blue inward (-disp), 0 at center
+            float2 disp = radDir * (0.0020f * lensChar * rEdge);
+            float2 uvR = clamp(uvBase + disp, 0.0f, 1.0f);
+            float2 uvG = uvBase;
+            float2 uvB = clamp(uvBase - disp, 0.0f, 1.0f);
+            rgb = float3(
+                srcTex.sample(linearSampler, uvR).r,
+                (downsampleRatio > 1.8f) ? rgb.g : srcTex.sample(linearSampler, uvG).g,
+                srcTex.sample(linearSampler, uvB).b
+            );
+
+            // Radial/tangential field-curvature & spherical-aberration edge softening (kept strictly <= 2.4 * pxUnit)
+            float2 radStep = radDir * pxUnit * (2.20f * lensChar * rEdge);
+            float2 tanStep = tanDir * pxUnit * (1.50f * lensChar * rEdge);
+            float3 sR1 = float3(
+                srcTex.sample(linearSampler, clamp(uvR + radStep, 0.0f, 1.0f)).r,
+                srcTex.sample(linearSampler, clamp(uvG + radStep, 0.0f, 1.0f)).g,
+                srcTex.sample(linearSampler, clamp(uvB + radStep, 0.0f, 1.0f)).b
+            );
+            float3 sR2 = float3(
+                srcTex.sample(linearSampler, clamp(uvR - radStep, 0.0f, 1.0f)).r,
+                srcTex.sample(linearSampler, clamp(uvG - radStep, 0.0f, 1.0f)).g,
+                srcTex.sample(linearSampler, clamp(uvB - radStep, 0.0f, 1.0f)).b
+            );
+            float3 sT1 = float3(
+                srcTex.sample(linearSampler, clamp(uvR + tanStep, 0.0f, 1.0f)).r,
+                srcTex.sample(linearSampler, clamp(uvG + tanStep, 0.0f, 1.0f)).g,
+                srcTex.sample(linearSampler, clamp(uvB + tanStep, 0.0f, 1.0f)).b
+            );
+            float3 sT2 = float3(
+                srcTex.sample(linearSampler, clamp(uvR - tanStep, 0.0f, 1.0f)).r,
+                srcTex.sample(linearSampler, clamp(uvG - tanStep, 0.0f, 1.0f)).g,
+                srcTex.sample(linearSampler, clamp(uvB - tanStep, 0.0f, 1.0f)).b
+            );
+            float3 edgeSoft = (rgb * 2.0f + sR1 + sR2 + sT1 + sT2) / 6.0f;
+            rgb = mix(rgb, edgeSoft, clamp(0.65f * lensChar * rEdge, 0.0f, 0.75f));
+        }
+
+        // Always-on Three-Layer Mie-Scattering Emulsion Depth MTF (Blue sharp -> Green mid -> Red warm/soft)
+        // Automatically active whenever any film stock is selected (decoupled from grain toggle!)
+        if (lutMode > 0.5f && lutIntensity > 1e-4f) {
+            float grainSpread = (u.grain0.x > 1e-4f && u.grainPhysics.z > 0.5f) ? (1.0f + 0.30f * u.grain0.x) : 1.0f;
+            float2 mtfRadius = pxUnit * (0.85f * grainSpread);
+            float3 n1 = srcTex.sample(linearSampler, clamp(uvBase + float2( mtfRadius.x,  mtfRadius.y), 0.0f, 1.0f)).rgb;
+            float3 n2 = srcTex.sample(linearSampler, clamp(uvBase + float2(-mtfRadius.x,  mtfRadius.y), 0.0f, 1.0f)).rgb;
+            float3 n3 = srcTex.sample(linearSampler, clamp(uvBase + float2( mtfRadius.x, -mtfRadius.y), 0.0f, 1.0f)).rgb;
+            float3 n4 = srcTex.sample(linearSampler, clamp(uvBase + float2(-mtfRadius.x, -mtfRadius.y), 0.0f, 1.0f)).rgb;
+            float3 diagMean = (n1 + n2 + n3 + n4) * 0.25f;
+            float effInt = clamp(lutIntensity, 0.0f, 1.0f);
+            float3 layerMix = float3(0.40f, 0.25f, 0.13f) * effInt;
+            rgb = mix(rgb, diagMean, layerMix);
+        } else if (u.grain0.x > 1e-4f && u.grainPhysics.z > 0.5f) {
             float2 mtfRadius = pxUnit * (0.70f * (0.5f + max(u.grain0.y, 0.25f) * 0.5f) * u.grain0.x);
-            float3 n1 = srcTex.sample(linearSampler, uvSrc + float2( mtfRadius.x,  mtfRadius.y)).rgb;
-            float3 n2 = srcTex.sample(linearSampler, uvSrc + float2(-mtfRadius.x,  mtfRadius.y)).rgb;
-            float3 n3 = srcTex.sample(linearSampler, uvSrc + float2( mtfRadius.x, -mtfRadius.y)).rgb;
-            float3 n4 = srcTex.sample(linearSampler, uvSrc + float2(-mtfRadius.x, -mtfRadius.y)).rgb;
+            float3 n1 = srcTex.sample(linearSampler, clamp(uvBase + float2( mtfRadius.x,  mtfRadius.y), 0.0f, 1.0f)).rgb;
+            float3 n2 = srcTex.sample(linearSampler, clamp(uvBase + float2(-mtfRadius.x,  mtfRadius.y), 0.0f, 1.0f)).rgb;
+            float3 n3 = srcTex.sample(linearSampler, clamp(uvBase + float2( mtfRadius.x, -mtfRadius.y), 0.0f, 1.0f)).rgb;
+            float3 n4 = srcTex.sample(linearSampler, clamp(uvBase + float2(-mtfRadius.x, -mtfRadius.y), 0.0f, 1.0f)).rgb;
             float3 blurred = (rgb * 2.0f + n1 + n2 + n3 + n4) / 6.0f;
             rgb = mix(rgb, blurred, u.grain0.x * 0.42f);
         }
@@ -716,23 +810,20 @@ public enum ShaderSource {
             rgb *= exp2(highlights * hiMask * 1.15f);
         }
 
-        // Contrast around 0.18 middle gray (HDR-safe & wide-gamut-preserving filmic S-curve)
-        float contrast = u.basic0.y;
-        if (abs(contrast) > 1e-4f) {
-            float3 gamutFloor = min(rgb, float3(0.0f));
-            float cLuma = max(dot(rgb, float3(0.2126f, 0.7152f, 0.0722f)), 1e-5f);
-            float t = cLuma / (cLuma + 0.18f);
-            float k = exp2(contrast * 0.75f);
-            float tC = (t < 0.5f)
-                ? (0.5f * pow(2.0f * t, k))
-                : (1.0f - 0.5f * pow(2.0f * (1.0f - t), k));
-            float newLuma = 0.18f * tC / max(1.0f - tC, 1e-4f);
-            float lumaScale = newLuma / cLuma;
-            rgb *= lumaScale;
-            // Gentle filmic chroma coupling without neon oversaturation
-            float cSat = 1.0f + contrast * 0.10f;
-            float3 minAllowed = min(gamutFloor * lumaScale * max(cSat, 1.0f), float3(0.0f));
-            rgb = max(float3(newLuma) + (rgb - float3(newLuma)) * cSat, minAllowed);
+        // Uncoated vintage/plastic lens chamber micro-veiling flare pedestal in scene-linear light
+        if (lensChar > 1e-4f) {
+            float3 veilTint = isBWLUT ? float3(1.0f) : float3(1.04f, 1.00f, 0.92f);
+            rgb += (0.0010f * lensChar) * veilTint;
+        }
+
+        // Scene-Linear Optical Lens Vignette (diagonal-normalized cos^4 falloff BEFORE film H&D curve & spectral LUT
+        // so darkened corners naturally enter the film stock's cyan/emerald/warm shadow toe!)
+        float vignette = u.optics0.y;
+        if (vignette > 1e-4f) {
+            float cosTheta = cos(rNorm * 0.96f);
+            float vFalloff = pow(max(cosTheta, 0.0f), 4.0f);
+            float vFactor = mix(1.0f, vFalloff, vignette);
+            rgb *= vFactor;
         }
 
         // Capture pre-filmic HDR linear peak energy for physically-scaled halation extraction
@@ -742,24 +833,25 @@ public enum ShaderSource {
         float hdrPeak = min(max(hdrPos.r, max(hdrLuma, hdrMaxC * 0.90f)), 64.0f);
 
         // Process-aware Generalized Photographic H&D Filmic Base Curve (scene-referred linear -> display linear):
-        // Replaces Apple's consumer boost with a Capture-One-grade Film Standard curve for Original RAW
-        // and process-calibrated latitude shoulders for Negatives / Slide / Instant while keeping exact
-        // 0.18 -> 0.18 middle-gray anchor and finite paper white W across all 5 processes.
         // - Original RAW (0): p=1.38, q=1.45, W=5.5, capKnee=0.86 (Film Standard)
-        // - Color Negative (1): p=1.28, q=1.40, W=6.4, capKnee=0.82 (multi-stop negative latitude)
+        // - Color Negative (1): p=1.27, q=1.38, W=6.5, capKnee=0.82 (RA-4 Endura paper latitude)
         // - B&W Negative (2): p=1.26, q=1.36, W=6.2, capKnee=0.80 (silver-gelatin latitude)
-        // - Slide / Reversal (3): p=1.35, q=1.68, W=4.2, capKnee=0.90 (punchy backlit slide clarity)
-        // - Instant (4): p=1.30, q=1.44, W=5.0, capKnee=0.85
+        // - Slide / Reversal (3): p=1.36, q=1.72, W=3.9, capKnee=0.90 (crisp direct-positive slide clarity)
+        // - Instant (4): p=1.31, q=1.48, W=4.6, capKnee=0.85
+        // - Cinema Negative / ECN-2 (5): p=1.31, q=1.42, W=6.4, capKnee=0.82 (2383/2393 print density & wide latitude)
+        uint lutFlags = uint(round(u.film1.z));
+        bool isHDRP3LUT = ((lutFlags & 1u) != 0u) && (lutMode > 0.5f) && (lutIntensity > 1e-4f);
+
         int filmProcess = int(round(u.film0.x));
-        float shoulderBlend = (u.lutMin.w > 0.5f) ? clamp(u.split1.y, 0.0f, 1.0f) : 0.0f;
+        float shoulderBlend = (lutMode > 0.5f) ? clamp(lutIntensity, 0.0f, 1.0f) : 0.0f;
         float targetP = 1.38f;
         float targetQ = 1.45f;
         float targetW = 5.5f;
         float targetCap = 0.86f;
-        if (filmProcess == 1 || filmProcess == 5) {
-            targetP = 1.28f;
-            targetQ = 1.40f;
-            targetW = 6.4f;
+        if (filmProcess == 1) {
+            targetP = 1.27f;
+            targetQ = 1.38f;
+            targetW = 6.5f;
             targetCap = 0.82f;
         } else if (filmProcess == 2) {
             targetP = 1.26f;
@@ -767,30 +859,84 @@ public enum ShaderSource {
             targetW = 6.2f;
             targetCap = 0.80f;
         } else if (filmProcess == 3) {
-            targetP = 1.35f;
-            targetQ = 1.68f;
-            targetW = 4.2f;
+            targetP = 1.36f;
+            targetQ = 1.72f;
+            targetW = 3.9f;
             targetCap = 0.90f;
         } else if (filmProcess == 4) {
-            targetP = 1.30f;
-            targetQ = 1.44f;
-            targetW = 5.0f;
+            targetP = 1.31f;
+            targetQ = 1.48f;
+            targetW = 4.6f;
             targetCap = 0.85f;
+        } else if (filmProcess == 5) {
+            targetP = 1.31f;
+            targetQ = 1.42f;
+            targetW = 6.4f;
+            targetCap = 0.82f;
         }
         float filmP = mix(1.38f, targetP, shoulderBlend);
         float filmQ = mix(1.45f, targetQ, shoulderBlend);
         float filmW = mix(5.5f, targetW, shoulderBlend);
         float filmCap = mix(0.86f, targetCap, shoulderBlend);
 
-        float preFilmicMax = max(rgb.r, max(rgb.g, rgb.b));
-        rgb = applyFilmicToneMap(rgb, filmP, filmQ, filmW, filmCap);
+        float3 rgbBase = applyFilmicToneMap(rgb, filmP, filmQ, filmW, u.film1.x, u.film1.y, filmCap);
 
-        // Gentle dye-layer highlight desaturation only for genuine >1.8 HDR overexposure on color film stocks
-        if (preFilmicMax > 1.8f && u.lutMin.w > 0.5f && u.lutMin.w < 1.5f) {
-            float desatMax = (filmProcess == 1 || filmProcess == 5) ? 0.22f : 0.12f;
-            float hiDesat = smoothstep(1.8f, 5.5f, preFilmicMax) * desatMax * shoulderBlend;
-            float rolledLuma = dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
-            rgb = mix(rgb, float3(rolledLuma), hiDesat);
+        if (isHDRP3LUT) {
+            // Dual-Track v2: Native 48^3 Display P3 HDR Spectral .dlut (flags & 1 != 0)
+            float hdrWhite = max(u.film1.w, 1.0f);
+            float3 p3Scene = linearSRGBToP3(rgb);
+            float3 p3Neg = min(p3Scene, float3(0.0f));
+            float3 p3Pos = clamp(p3Scene, 0.0f, hdrWhite);
+            float normFactor = (hdrWhite + 0.18f) / hdrWhite;
+            float3 rP3 = clamp((p3Pos / (p3Pos + 0.18f)) * normFactor, 0.0f, 1.0f);
+            float3 uP3 = select(pow(max(rP3, float3(1e-7f)), float3(0.65f)), float3(0.0f), p3Pos <= 1e-7f);
+
+            float3 lutP3SRGB = clamp(sampleLUTTetrahedral(
+                lutTex,
+                uP3,
+                u.split1.z,
+                u.lutMin.xyz,
+                u.lutMax.xyz
+            ), 0.0f, 1.0f);
+            float3 lutP3Lin = srgbToLinear(lutP3SRGB);
+            if (!isBWLUT) {
+                float p3LumaIn = dot(p3Pos, float3(0.228975f, 0.691739f, 0.079286f));
+                float p3LumaOut = dot(lutP3Lin, float3(0.228975f, 0.691739f, 0.079286f));
+                float negScale = (p3LumaIn > 1e-5f) ? clamp(p3LumaOut / p3LumaIn, 0.0f, 1.5f) : 1.0f;
+                negScale *= (1.0f - smoothstep(0.85f, 2.50f, p3LumaIn));
+                lutP3Lin += p3Neg * (0.75f * negScale);
+            }
+            float3 rgbLUTLin = linearP3ToSRGB(lutP3Lin);
+            if (isBWLUT) {
+                float bwY = dot(rgbLUTLin, float3(0.2126f, 0.7152f, 0.0722f));
+                rgbLUTLin = float3(clamp(bwY, 0.0f, 1.0f));
+            }
+            rgb = isBWLUT ? rgbLUTLin : mix(rgbBase, rgbLUTLin, lutIntensity);
+        } else {
+            rgb = rgbBase;
+        }
+
+        // Print-Paper Grade Contrast in display-linear space (exact 0.0 / 0.18 / 1.0 three-point Mobius odds S-curve):
+        // Keeps negative/slide highlight latitude intact without blowing highlights into flat white clipping.
+        float contrast = u.basic0.y;
+        if (abs(contrast) > 1e-4f) {
+            float3 gamutFloor = min(rgb, float3(0.0f));
+            float cLuma = max(dot(rgb, float3(0.2126f, 0.7152f, 0.0722f)), 1e-5f);
+            float newLuma = cLuma;
+            float lumaScale = 1.0f;
+            if (cLuma < 1.0f) {
+                float uOdds = clamp((0.82f * cLuma) / max(0.82f * cLuma + 0.18f * (1.0f - cLuma), 1e-5f), 0.0f, 1.0f);
+                float kC = exp2(contrast * 0.75f);
+                float uC = (uOdds < 0.5f)
+                    ? (0.5f * pow(max(2.0f * uOdds, 1e-7f), kC))
+                    : (1.0f - 0.5f * pow(max(2.0f * (1.0f - uOdds), 1e-7f), kC));
+                newLuma = (0.18f * uC) / max(0.82f * (1.0f - uC) + 0.18f * uC, 1e-5f);
+                lumaScale = newLuma / cLuma;
+            }
+            rgb *= lumaScale;
+            float cSat = 1.0f + contrast * 0.10f;
+            float3 minAllowed = min(gamutFloor * lumaScale * max(cSat, 1.0f), float3(0.0f));
+            rgb = max(float3(newLuma) + (rgb - float3(newLuma)) * cSat, minAllowed);
         }
 
         // Per-stock middle-gray (0.18) H&D exposure calibration (white-anchored Mobius rational curve):
@@ -830,23 +976,6 @@ public enum ShaderSource {
                 boosted = float3(lumaSat) + (boosted - float3(lumaSat)) * safeScale;
             }
             rgb = max(boosted, max(gamutFloor * 1.15f, float3(-0.5f)));
-        }
-
-        // Optical Lens Vignette in linear space (diagonal-normalized cos^4 falloff)
-        float vignette = u.optics0.y;
-        if (vignette > 1e-4f) {
-            float outAspect = float(outW) / max(float(outH), 1.0f);
-            float2 aspectScale = (outAspect >= 1.0f)
-                ? float2(outAspect, 1.0f)
-                : float2(1.0f, 1.0f / outAspect);
-            float2 vp = (uvOut - 0.5f) * 2.0f * aspectScale;
-            float maxR2 = dot(aspectScale, aspectScale);
-            float rNorm = sqrt(clamp(dot(vp, vp) / max(maxR2, 1e-5f), 0.0f, 1.0f));
-            float cosTheta = cos(rNorm * 0.96f);
-            float vFalloff = pow(max(cosTheta, 0.0f), 4.0f);
-            float vFactor = mix(1.0f, vFalloff, vignette);
-            rgb *= vFactor;
-            hdrPeak *= vFactor;
         }
 
         // 2b. Physical 35mm Film Light-Leak Exposure (pre-curve, pre-LUT, pre-grain, pre-halation)
@@ -898,11 +1027,13 @@ public enum ShaderSource {
         );
         float3 srgb = curvedRGB + gamutDelta;
 
-        // 4. Film 3D LUT with Tetrahedral Interpolation
-        float lutMode = u.lutMin.w;
-        bool isBWLUT = lutMode > 1.5f;
-        float lutIntensity = u.split1.y;
-        if (lutMode > 0.5f && lutIntensity > 1e-4f) {
+        // 4. Film 3D LUT with Tetrahedral Interpolation (flags == 0 Display-Referred sRGB track)
+        if (isHDRP3LUT) {
+            if (isBWLUT) {
+                float bwMono = dot(clamp(srgb, 0.0f, 1.0f), float3(0.2126f, 0.7152f, 0.0722f));
+                srgb = float3(clamp(bwMono, 0.0f, 1.0f));
+            }
+        } else if (lutMode > 0.5f && lutIntensity > 1e-4f) {
             int inputSpace = int(round(u.split1.w));
             float3 srgbIn = clamp(srgb, 0.0f, 1.0f);
             float3 preLUTDelta = srgb - srgbIn;
@@ -1172,7 +1303,7 @@ public enum ShaderSource {
         texture2d<float, access::sample> baseTex [[texture(0)]],
         texture2d<float, access::sample> abTex [[texture(1)]],
         texture2d<float, access::write> dstTex [[texture(2)]],
-        constant float4& params [[buffer(0)]], // x: clarity (-1..1), y: outW, z: outH
+        constant float4& params [[buffer(0)]], // x: clarity (-1..1), y: outW, z: outH, w: scannerTone (0..1)
         uint2 gid [[thread_position_in_grid]]
     ) {
         uint w = uint(params.y);
@@ -1191,47 +1322,72 @@ public enum ShaderSource {
         float I = dot(baseRGB, lumaW);
 
         float2 ab = abTex.sample(s, uv).rg;
+        float envBaseLuma = clamp(ab.x * I + ab.y, 0.0f, 1.0f);
         float midMask = smoothstep(0.02f, 0.14f, I) * (1.0f - smoothstep(0.86f, 0.99f, I));
         float clarity = params.x;
+        float scannerTone = clamp(params.w, 0.0f, 1.0f);
 
-        float lumaDelta;
-        if (clarity > 0.0f) {
-            // Positive clarity: band-pass out sensor micro-noise (resolution-normalized) while punching mid-frequency texture
-            float resNorm = clamp(max(float(w), float(h)) / 2048.0f, 1.0f, 2.5f);
-            float2 off = texel * (0.75f * resNorm);
-            float n1 = dot(clamp(baseTex.sample(s, uv + float2( off.x,  off.y)).rgb, 0.0f, 1.0f), lumaW);
-            float n2 = dot(clamp(baseTex.sample(s, uv + float2(-off.x,  off.y)).rgb, 0.0f, 1.0f), lumaW);
-            float n3 = dot(clamp(baseTex.sample(s, uv + float2( off.x, -off.y)).rgb, 0.0f, 1.0f), lumaW);
-            float n4 = dot(clamp(baseTex.sample(s, uv + float2(-off.x, -off.y)).rgb, 0.0f, 1.0f), lumaW);
-            float ISmooth = (I * 2.0f + n1 + n2 + n3 + n4) / 6.0f;
+        float3 outRGB = baseRGB;
+        if (abs(clarity) > 1e-4f) {
+            float lumaDelta;
+            if (clarity > 0.0f) {
+                // Positive clarity: band-pass out sensor micro-noise (resolution-normalized) while punching mid-frequency texture
+                float resNorm = clamp(max(float(w), float(h)) / 2048.0f, 1.0f, 2.5f);
+                float2 off = texel * (0.75f * resNorm);
+                float n1 = dot(clamp(baseTex.sample(s, uv + float2( off.x,  off.y)).rgb, 0.0f, 1.0f), lumaW);
+                float n2 = dot(clamp(baseTex.sample(s, uv + float2(-off.x,  off.y)).rgb, 0.0f, 1.0f), lumaW);
+                float n3 = dot(clamp(baseTex.sample(s, uv + float2( off.x, -off.y)).rgb, 0.0f, 1.0f), lumaW);
+                float n4 = dot(clamp(baseTex.sample(s, uv + float2(-off.x, -off.y)).rgb, 0.0f, 1.0f), lumaW);
+                float ISmooth = (I * 2.0f + n1 + n2 + n3 + n4) / 6.0f;
 
-            float baseLuma = clamp(ab.x * ISmooth + ab.y, 0.0f, 1.0f);
-            float midDetail = ISmooth - baseLuma;
-            float detailGate = smoothstep(0.0015f, 0.008f, abs(midDetail));
-            lumaDelta = clamp(midDetail * clarity * midMask * detailGate * 1.65f, -0.40f, 0.40f);
-        } else {
-            // Negative clarity: smoothly melt fine-to-medium texture toward edge-preserving baseLuma
-            float baseLuma = clamp(ab.x * I + ab.y, 0.0f, 1.0f);
-            float detail = I - baseLuma;
-            lumaDelta = clamp(detail * clarity * midMask * 0.95f, -0.40f, 0.40f);
+                float baseLuma = clamp(ab.x * ISmooth + ab.y, 0.0f, 1.0f);
+                float midDetail = ISmooth - baseLuma;
+                float detailGate = smoothstep(0.0015f, 0.008f, abs(midDetail));
+                lumaDelta = clamp(midDetail * clarity * midMask * detailGate * 1.65f, -0.40f, 0.40f);
+            } else {
+                // Negative clarity: smoothly melt fine-to-medium texture toward edge-preserving baseLuma
+                float detail = I - envBaseLuma;
+                lumaDelta = clamp(detail * clarity * midMask * 0.95f, -0.40f, 0.40f);
+            }
+
+            float newLuma = clamp(I + lumaDelta, 0.0f, 1.0f);
+            if (I > 0.02f) {
+                float ratio = clamp(newLuma / I, 0.30f, 2.20f);
+                outRGB = mix(baseRGB + float3(newLuma - I), baseRGB * ratio, 0.65f);
+            } else {
+                outRGB = baseRGB + float3(newLuma - I);
+            }
+            if (clarity < 0.0f) {
+                // Subtle dreamy chroma softening on smoothed midtones
+                float chromaSoft = (-clarity) * midMask * 0.14f;
+                outRGB = mix(outRGB, float3(newLuma), chromaSoft);
+                gamutDelta *= (1.0f - chromaSoft);
+            }
         }
 
-        float newLuma = clamp(I + lumaDelta, 0.0f, 1.0f);
+        float3 finalSRGB = outRGB + gamutDelta;
 
-        float3 outRGB;
-        if (I > 0.02f) {
-            float ratio = clamp(newLuma / I, 0.30f, 2.20f);
-            outRGB = mix(baseRGB + float3(newLuma - I), baseRGB * ratio, 0.65f);
-        } else {
-            outRGB = baseRGB + float3(newLuma - I);
+        // Frontier / Noritsu Lab Scanner Low-Frequency Shadow Latitude Support (zero halo!):
+        // Driven purely by the 2nd-order guided-filter envelope envBaseLuma so local pixel-to-pixel
+        // contrast & chroma ratios remain 100% crisp and unwashed while dark backlit zones open up airily.
+        if (scannerTone > 1e-4f) {
+            float outAspect = float(w) / max(float(h), 1.0f);
+            float2 aspectScale = (outAspect >= 1.0f)
+                ? float2(outAspect, 1.0f)
+                : float2(1.0f, 1.0f / outAspect);
+            float2 vp = (uv - 0.5f) * 2.0f * aspectScale;
+            float maxR2 = dot(aspectScale, aspectScale);
+            float rNorm2 = clamp(dot(vp, vp) / max(maxR2, 1e-5f), 0.0f, 1.0f);
+            float centerMask = 1.0f - 0.72f * rNorm2;
+            float blackAnchor = smoothstep(0.018f, 0.12f, I);
+            float envLin = clamp(srgbToLinearChannel(envBaseLuma), 0.0f, 1.0f);
+            float shadowZone = pow(clamp(1.0f - envLin / 0.28f, 0.0f, 1.0f), 1.35f) * blackAnchor * centerMask;
+            float scanGain = exp2(scannerTone * (3.42f * shadowZone));
+            float3 linScan = srgbToLinear(finalSRGB) * scanGain;
+            finalSRGB = linearToSRGB(linScan);
         }
-        if (clarity < 0.0f) {
-            // Subtle dreamy chroma softening on smoothed midtones
-            float chromaSoft = (-clarity) * midMask * 0.14f;
-            outRGB = mix(outRGB, float3(newLuma), chromaSoft);
-            gamutDelta *= (1.0f - chromaSoft);
-        }
-        dstTex.write(float4(clamp(outRGB + gamutDelta, -0.5f, 1.25f), rawBase4.a), gid);
+
+        dstTex.write(float4(clamp(finalSRGB, -0.5f, 1.25f), rawBase4.a), gid);
     }
 
     // MARK: - Blind Develop (One-of-One Analog Imperfections)
@@ -2430,14 +2586,19 @@ public enum ShaderSource {
         float2 uv,
         float2 ddx,
         float2 ddy,
-        bool isLinear
+        bool isLinear,
+        bool isWideGamutP3
     ) {
         if (uv.x < 0.0f || uv.x > 1.0f || uv.y < 0.0f || uv.y > 1.0f) {
             return float3(0.043f, 0.043f, 0.047f); // #0B0B0C canvas
         }
         float3 c = tex.sample(s, uv, gradient2d(ddx, ddy)).rgb;
         if (isLinear) {
-            c = linearToSRGB(applyFilmicToneMap(c, 1.38f, 1.45f, 5.5f, 0.86f));
+            c = linearToSRGB(applyFilmicToneMap(c, 1.38f, 1.45f, 5.5f, 0.36102339f, 1.00820167f, 0.86f));
+        }
+        if (isWideGamutP3) {
+            float3 p3Lin = clamp(linearSRGBToP3(srgbToLinear(c)), 0.0f, 1.0f);
+            return linearToSRGB(linearP3ToSRGB(p3Lin));
         }
         return clamp(c, 0.0f, 1.0f);
     }
@@ -2449,6 +2610,7 @@ public enum ShaderSource {
     ) {
         constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::linear);
         bool isLinear = u.flags.x > 0.5f;
+        bool isWideGamutP3 = u.flags.y > 0.5f;
         float2 drawSize = max(u.loupe1.yz, float2(1.0f));
         float2 fragPx = in.position.xy;
         float2 ndc = float2(
@@ -2459,7 +2621,7 @@ public enum ShaderSource {
         float2 photoUV = ndcToPhotoUV(ndc, u.viewTransform);
         float2 dUVdx = dfdx(photoUV);
         float2 dUVdy = dfdy(photoUV);
-        float3 baseCol = sampleDisplayPhoto(tex, s, photoUV, dUVdx, dUVdy, isLinear);
+        float3 baseCol = sampleDisplayPhoto(tex, s, photoUV, dUVdx, dUVdy, isLinear, isWideGamutP3);
 
         if (u.loupe1.x > 0.5f) {
             float2 centerPx = u.loupe0.xy;
@@ -2497,7 +2659,7 @@ public enum ShaderSource {
                 );
                 float2 loupePhotoUV = ndcToPhotoUV(centerNDC, u.viewTransform);
                 float2 sampleUV = loupePhotoUV + (photoUV - loupePhotoUV) / mag;
-                float3 lensCol = sampleDisplayPhoto(tex, s, sampleUV, dUVdx / mag, dUVdy / mag, isLinear);
+                float3 lensCol = sampleDisplayPhoto(tex, s, sampleUV, dUVdx / mag, dUVdy / mag, isLinear, isWideGamutP3);
 
                 // Subtle optical edge vignette inside lens
                 float rNorm = clamp(dist / max(lensR, 1.0f), 0.0f, 1.0f);

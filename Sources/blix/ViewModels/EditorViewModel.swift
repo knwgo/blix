@@ -2538,30 +2538,130 @@ final class EditorViewModel: ObservableObject {
 
     // MARK: - Film Stock & Grain
 
+    var activeStockRecipe: FilmCharacterRecipe {
+        CuratedFilmCatalog.stock(for: params.filmLUT.selectedPresetID)?.characterRecipe ?? .rawDefault
+    }
+
+    private static func matchesHalation(_ a: HalationSettings, _ b: HalationSettings) -> Bool {
+        if a == b { return true }
+        if a.intensity < 1e-3 && b.intensity < 1e-3 { return true }
+        return a.mode == b.mode
+            && abs(a.intensity - b.intensity) < 1e-3
+            && abs(a.threshold - b.threshold) < 1e-3
+            && abs(a.radius - b.radius) < 1e-3
+    }
+
+    private static func matchesGrain(_ a: FilmGrainSettings, _ b: FilmGrainSettings) -> Bool {
+        if a == b { return true }
+        if a.profile == .none && b.profile == .none { return true }
+        return a.profile == b.profile
+            && abs(a.intensity - b.intensity) < 1e-3
+            && abs(a.size - b.size) < 1e-3
+            && abs(a.roughness - b.roughness) < 1e-3
+            && abs(a.chromaAmount - b.chromaAmount) < 1e-3
+    }
+
+    var hasModifiedStockRecipe: Bool {
+        let selectedStock = CuratedFilmCatalog.stock(for: params.filmLUT.selectedPresetID)
+        let recipe = selectedStock?.characterRecipe ?? .rawDefault
+        if let selectedStock, selectedStock.category != .blackAndWhite, abs(params.filmLUT.intensity - 1.0) > 1e-3 {
+            return true
+        }
+        if abs(params.lensCharacter - recipe.lensCharacter) > 1e-3 { return true }
+        if abs(params.vignette - recipe.vignette) > 1e-3 { return true }
+        if abs(params.sharpness - recipe.sharpness) > 1e-3 { return true }
+        if abs(params.clarity - recipe.clarity) > 1e-3 { return true }
+        if abs(params.mist - recipe.mist) > 1e-3 { return true }
+        if !Self.matchesHalation(params.halation, recipe.halation) { return true }
+        if !Self.matchesGrain(params.grain, recipe.grain) { return true }
+        return false
+    }
+
+    func resetToActiveStockRecipe() {
+        let recipe = activeStockRecipe
+        var next = params
+        next.filmLUT.intensity = 1.0
+        next.lensCharacter = recipe.lensCharacter
+        next.vignette = recipe.vignette
+        next.sharpness = recipe.sharpness
+        next.clarity = recipe.clarity
+        next.mist = recipe.mist
+        next.halation = recipe.halation
+        next.grain = recipe.grain
+        params = next
+        BlixFeedback.shared.play(.loupeClick)
+    }
+
+    static let brandDisplayOrder = ["Blix", "Kodak", "Fuji", "Ilford", "Agfa", "Polaroid", "Rollei", "Lomography"]
+
+    /// Intra-brand 3-tier sort rank for non-Blix brands:
+    /// `0` = standard unbadged color negative / color slide / color instant
+    /// `1` = cinema negative (`[电影 / CINE]`)
+    /// `2` = disposable (`kodakFunSaver800`, `[一次性 / FUN]`)
+    /// `3` = black & white (`[黑白 / B&W]`)
+    static func intraBrandSortTier(for stock: CuratedFilmStock) -> Int {
+        guard stock.brand != "Blix" else { return 0 }
+        if stock.category == .blackAndWhite { return 3 }
+        if stock.id == "kodakFunSaver800" { return 2 }
+        if stock.process == .cinemaNegative { return 1 }
+        return 0
+    }
+
+    static func sortBrandStocks(_ stocks: [CuratedFilmStock]) -> [CuratedFilmStock] {
+        stocks.enumerated()
+            .sorted { lhs, rhs in
+                let t0 = intraBrandSortTier(for: lhs.element)
+                let t1 = intraBrandSortTier(for: rhs.element)
+                if t0 != t1 { return t0 < t1 }
+                return lhs.offset < rhs.offset
+            }
+            .map(\.element)
+    }
+
     func selectStock(_ stock: CuratedFilmStock?) {
+        if stock?.id == params.filmLUT.selectedPresetID && params.filmLUT.customLUTPath == nil {
+            return
+        }
         let previousID = params.filmLUT.selectedPresetID
         let previousStock = CuratedFilmCatalog.stock(for: previousID)
+        let nextRecipe = stock?.characterRecipe ?? .rawDefault
+        let userMutedGrainOnPreviousStock = (previousStock != nil) && (params.grain.profile == .none)
+
+        var next = params
         if let stock = stock {
-            params.filmLUT.selectedPresetID = stock.id
-            params.filmLUT.customLUTPath = nil
-            params.filmLUT.inputSpace = .sRGB
-            if stock.category == .blackAndWhite {
-                params.filmLUT.intensity = 1.0
-            } else if previousStock == nil || previousStock?.category == .blackAndWhite || params.filmLUT.intensity == 0 {
-                params.filmLUT.intensity = 0.75
-            }
+            next.filmLUT.selectedPresetID = stock.id
+            next.filmLUT.customLUTPath = nil
+            next.filmLUT.inputSpace = .sRGB
+            next.filmLUT.intensity = 1.0
         } else {
-            params.filmLUT.selectedPresetID = nil
-            params.filmLUT.customLUTPath = nil
-            params.filmLUT.intensity = 0.75
+            next.filmLUT.selectedPresetID = nil
+            next.filmLUT.customLUTPath = nil
+            next.filmLUT.intensity = 1.0
         }
+
+        // Strict orthogonal layering:
+        // - Tone (exposure, contrast, highlights, shadows, scannerTone, fade, curves),
+        //   Color (CMY / Temp-Tint, saturation, splitToning), and Crop (geometry) belong 100% to the photo.
+        // - Film LUT + Optics (lensCharacter, vignette, halation, mist, clarity, sharpness, grain) belong 100% to the stock.
+        next.lensCharacter = nextRecipe.lensCharacter
+        next.vignette = nextRecipe.vignette
+        next.halation = nextRecipe.halation
+        next.mist = nextRecipe.mist
+        next.clarity = nextRecipe.clarity
+        next.sharpness = nextRecipe.sharpness
+        if stock != nil && userMutedGrainOnPreviousStock {
+            next.grain = .none
+        } else {
+            next.grain = nextRecipe.grain
+        }
+
+        params = next
         if previousID != params.filmLUT.selectedPresetID {
             BlixFeedback.shared.play(.filmAdvance)
         }
     }
 
-    var visibleFilmStocks: [CuratedFilmStock] {
-        let brandOrder = ["Blix", "Kodak", "Fuji", "Ilford", "Agfa", "Polaroid", "Rollei", "Lomography"]
+    var groupedVisibleFilmStocks: [(brand: String, stocks: [CuratedFilmStock])] {
         let filtered = CuratedFilmCatalog.allStocks.filter { stock in
             switch filmShelfFilter {
             case .all: return true
@@ -2570,9 +2670,14 @@ final class EditorViewModel: ObservableObject {
             case .bw: return stock.category == .blackAndWhite
             }
         }
-        return brandOrder.flatMap { brand in
-            filtered.filter { $0.brand == brand }
+        return Self.brandDisplayOrder.compactMap { brand in
+            let matching = Self.sortBrandStocks(filtered.filter { $0.brand == brand })
+            return matching.isEmpty ? nil : (brand, matching)
         }
+    }
+
+    var visibleFilmStocks: [CuratedFilmStock] {
+        groupedVisibleFilmStocks.flatMap(\.stocks)
     }
 
     func selectNextStock() {
@@ -2604,7 +2709,12 @@ final class EditorViewModel: ObservableObject {
     }
 
     func selectGrainProfile(_ profile: GrainProfile) {
-        params.grain = profile.defaultSettings
+        let recipeGrain = activeStockRecipe.grain
+        if profile != .none && profile == recipeGrain.profile {
+            params.grain = recipeGrain
+        } else {
+            params.grain = profile.defaultSettings
+        }
     }
 
     func rotate90(clockwise: Bool) {

@@ -3,8 +3,9 @@ import BlixCore
 
 enum DarkroomStage: Int, CaseIterable, Identifiable {
     case emulsion
-    case develop
     case tone
+    case color
+    case optics
     case easel
 
     var id: Int { rawValue }
@@ -12,8 +13,9 @@ enum DarkroomStage: Int, CaseIterable, Identifiable {
     var icon: String {
         switch self {
         case .emulsion: return "film"
-        case .develop: return "dial.medium"
-        case .tone: return "point.topleft.down.curvedto.point.bottomright.up"
+        case .tone: return "dial.medium"
+        case .color: return "paintpalette"
+        case .optics: return "camera.aperture"
         case .easel: return "crop.rotate"
         }
     }
@@ -22,8 +24,9 @@ enum DarkroomStage: Int, CaseIterable, Identifiable {
     func title(settings: AppSettings) -> String {
         switch self {
         case .emulsion: return settings.t(.stageEmulsion)
-        case .develop: return settings.t(.stageDevelop)
         case .tone: return settings.t(.stageTone)
+        case .color: return settings.t(.stageColor)
+        case .optics: return settings.t(.stageOptics)
         case .easel: return settings.t(.stageEasel)
         }
     }
@@ -44,8 +47,8 @@ struct InspectorView: View {
                 .padding(.top, 10)
                 .padding(.bottom, 6)
 
-            // 4-Stage Analog Lab Bench Tab Bar (clean recessed pill bar)
-            HStack(spacing: 3) {
+            // 5-Stage Analog Lab Bench Tab Bar (compact single-line recessed pill bar)
+            HStack(spacing: 2) {
                 ForEach(DarkroomStage.allCases) { stage in
                     let selected = activeStage == stage
                     Button {
@@ -55,12 +58,15 @@ struct InspectorView: View {
                     } label: {
                         VStack(spacing: 3) {
                             Image(systemName: stage.icon)
-                                .font(.system(size: 12.5, weight: selected ? .semibold : .regular))
+                                .font(.system(size: 12, weight: selected ? .semibold : .regular))
                             Text(stage.title(settings: settings))
-                                .font(.system(size: 10, weight: selected ? .semibold : .medium))
+                                .font(.system(size: 9.5, weight: selected ? .semibold : .medium))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
                         }
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 7)
+                        .padding(.vertical, 6.5)
+                        .padding(.horizontal, 2)
                         .background(
                             RoundedRectangle(cornerRadius: 7)
                                 .fill(selected ? Color(red: 0.141, green: 0.141, blue: 0.161) : Color.clear)
@@ -90,10 +96,12 @@ struct InspectorView: View {
                     switch activeStage {
                     case .emulsion:
                         emulsionStage
-                    case .develop:
-                        developStage
                     case .tone:
                         toneStage
+                    case .color:
+                        colorStage
+                    case .optics:
+                        opticsStage
                     case .easel:
                         easelStage
                     }
@@ -107,23 +115,8 @@ struct InspectorView: View {
 
     // MARK: - Stage 1: Emulsion, Halation & Silver Grain
 
-    private var filteredStocks: [CuratedFilmStock] {
-        CuratedFilmCatalog.allStocks.filter { stock in
-            switch viewModel.filmShelfFilter {
-            case .all: return true
-            case .favorites: return settings.favoriteStockIDs.contains(stock.id)
-            case .color: return stock.category == .color
-            case .bw: return stock.category == .blackAndWhite
-            }
-        }
-    }
-
     private var groupedStocks: [(brand: String, stocks: [CuratedFilmStock])] {
-        let brandOrder = ["Blix", "Kodak", "Fuji", "Ilford", "Agfa", "Polaroid", "Rollei", "Lomography"]
-        return brandOrder.compactMap { brand in
-            let matching = filteredStocks.filter { $0.brand == brand }
-            return matching.isEmpty ? nil : (brand, matching)
-        }
+        viewModel.groupedVisibleFilmStocks
     }
 
     private var emulsionStage: some View {
@@ -191,6 +184,7 @@ struct InspectorView: View {
                                             accent: cardAccent,
                                             isMonochrome: isBW,
                                             tag: stockTag(for: stock),
+                                            bwTag: settings.t(.stockTagBW),
                                             isSelected: viewModel.params.filmLUT.selectedPresetID == stock.id,
                                             isFavorite: settings.favoriteStockIDs.contains(stock.id),
                                             onSelect: { viewModel.selectStock(stock) },
@@ -209,7 +203,7 @@ struct InspectorView: View {
                             }
                         }
                     }
-                    .frame(height: 244)
+                    .frame(height: 448)
                     .onChange(of: viewModel.params.filmLUT.selectedPresetID) { _, newID in
                         if let id = newID {
                             withAnimation(.easeInOut(duration: 0.15)) {
@@ -219,167 +213,67 @@ struct InspectorView: View {
                     }
                 }
 
-                let selectedStock = CuratedFilmCatalog.stock(for: viewModel.params.filmLUT.selectedPresetID)
-                if viewModel.activeLUT != nil && selectedStock?.category != .blackAndWhite {
-                    BlixSlider(
-                        title: settings.t(.developerStrength),
-                        value: $viewModel.params.filmLUT.intensity,
-                        range: 0...1,
-                        defaultValue: 0.75,
-                        format: "%.0f%%",
-                        multiplier: 100
-                    )
-                }
-            }
+                if let selectedStock = CuratedFilmCatalog.stock(for: viewModel.params.filmLUT.selectedPresetID) {
+                    let showStrength = viewModel.activeLUT != nil && selectedStock.category != .blackAndWhite
+                    let showReset = viewModel.hasModifiedStockRecipe
+                    if showStrength || showReset {
+                        Rectangle()
+                            .fill(BlixTheme.hairline)
+                            .frame(height: 1)
+                    }
 
-            BlixSectionCard(title: settings.t(.filmAtmosphere)) {
-                BlixSlider(
-                    title: settings.t(.halationAmount),
-                    value: $viewModel.params.halation.intensity,
-                    range: 0...1,
-                    defaultValue: 0,
-                    format: "%.0f%%",
-                    multiplier: 100
-                )
-                if viewModel.params.halation.intensity > 0.001 {
-                    let isBW = CuratedFilmCatalog.stock(for: viewModel.params.filmLUT.selectedPresetID)?.category == .blackAndWhite
-                    VStack(alignment: .leading, spacing: 10) {
-                        if !isBW {
-                            BlixSegmentedControl(
-                                selection: $viewModel.params.halation.mode,
-                                options: [
-                                    BlixSegmentOption(value: HalationMode.halation, title: settings.t(.halationModeClassic)),
-                                    BlixSegmentOption(value: HalationMode.bloom, title: settings.t(.halationModeBloom))
-                                ],
-                                accentColor: BlixTheme.safelightAmber,
-                                compact: true
-                            )
-                        }
+                    if showStrength {
                         BlixSlider(
-                            title: settings.t(.halationThreshold),
-                            value: $viewModel.params.halation.threshold,
-                            range: 0.5...0.98,
-                            defaultValue: 0.80,
+                            title: settings.t(.developerStrength),
+                            value: $viewModel.params.filmLUT.intensity,
+                            range: 0...1,
+                            defaultValue: 1.0,
                             format: "%.0f%%",
                             multiplier: 100
                         )
-                        BlixSlider(
-                            title: settings.t(.halationRadius),
-                            value: $viewModel.params.halation.radius,
-                            range: 0.5...3.0,
-                            defaultValue: 1.5,
-                            format: "%.2fx"
-                        )
                     }
-                    .padding(10)
-                    .background(BlixTheme.recessBg.opacity(0.75), in: RoundedRectangle(cornerRadius: 8))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8)
-                            .stroke(Color.white.opacity(0.05), lineWidth: 0.75)
-                    )
-                }
 
-                Rectangle()
-                    .fill(BlixTheme.hairline)
-                    .frame(height: 1)
-                    .padding(.vertical, 2)
-
-                BlixSlider(
-                    title: settings.t(.blackMist),
-                    value: $viewModel.params.mist,
-                    range: 0...1,
-                    defaultValue: 0,
-                    format: "%.0f%%",
-                    multiplier: 100
-                )
-                BlixSlider(
-                    title: settings.t(.filmFade),
-                    value: $viewModel.params.fade,
-                    range: 0...1,
-                    defaultValue: 0,
-                    format: "%.0f%%",
-                    multiplier: 100
-                )
-            }
-
-            BlixSectionCard(title: settings.t(.silverGrain)) {
-                Menu {
-                    ForEach(GrainProfile.allCases) { p in
-                        Button {
-                            viewModel.selectGrainProfile(p)
-                        } label: {
-                            if viewModel.params.grain.profile == p {
-                                Label(grainProfileLabel(p), systemImage: "checkmark")
-                            } else {
-                                Text(grainProfileLabel(p))
+                    if showReset {
+                        HStack {
+                            Spacer()
+                            BlixPillButton(
+                                settings.t(.resetStockRecipe),
+                                icon: "arrow.counterclockwise",
+                                style: .ghost,
+                                compact: true
+                            ) {
+                                viewModel.resetToActiveStockRecipe()
                             }
                         }
                     }
-                } label: {
-                    BlixMenuLabel(
-                        title: grainProfileLabel(viewModel.params.grain.profile),
-                        isActive: viewModel.params.grain.profile != .none
-                    )
-                }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-            } content: {
-                if viewModel.params.grain.profile != .none {
-                    BlixSlider(
-                        title: settings.t(.grainAmount),
-                        value: $viewModel.params.grain.intensity,
-                        range: 0...1,
-                        defaultValue: viewModel.params.grain.profile.defaultSettings.intensity,
-                        format: "%.0f%%",
-                        multiplier: 100
-                    )
-                    BlixSlider(
-                        title: settings.t(.grainSize),
-                        value: $viewModel.params.grain.size,
-                        range: 0.5...3.0,
-                        defaultValue: viewModel.params.grain.profile.defaultSettings.size,
-                        format: "%.2fx"
-                    )
-                    BlixSlider(
-                        title: settings.t(.grainRoughness),
-                        value: $viewModel.params.grain.roughness,
-                        range: 0...1,
-                        defaultValue: viewModel.params.grain.profile.defaultSettings.roughness,
-                        format: "%.0f%%",
-                        multiplier: 100
-                    )
-                    let isBWStock = CuratedFilmCatalog.stock(for: viewModel.params.filmLUT.selectedPresetID)?.category == .blackAndWhite
-                    if !isBWStock && viewModel.params.grain.profile != .silverMono {
-                        BlixSlider(
-                            title: settings.t(.grainChroma),
-                            value: $viewModel.params.grain.chromaAmount,
-                            range: 0...1,
-                            defaultValue: viewModel.params.grain.profile.defaultSettings.chromaAmount,
-                            format: "%.0f%%",
-                            multiplier: 100
-                        )
-                    }
-                } else {
-                    Text(grainProfileLabel(.none))
-                        .font(.system(size: 11))
-                        .foregroundStyle(BlixTheme.warmStone.opacity(0.75))
                 }
             }
         }
     }
 
-    // MARK: - Stage 2: Develop (Linear Light)
+    // MARK: - Stage 2: Tone (Exposure, Latitude, Fade & Tone Curve)
 
-    private var developStage: some View {
+    private var toneStage: some View {
         VStack(alignment: .leading, spacing: 12) {
-            BlixSectionCard(title: settings.t(.stageDevelop)) {
+            BlixSectionCard(title: settings.t(.exposureAndLatitudeSection)) {
                 BlixSlider(title: settings.t(.exposure), value: $viewModel.params.exposure, range: -4...4, defaultValue: 0, format: "%+.2f EV")
                 BlixSlider(title: settings.t(.contrast), value: $viewModel.params.contrast, range: -1...1, defaultValue: 0, format: "%+.2f")
                 BlixSlider(title: settings.t(.highlights), value: $viewModel.params.highlights, range: -1...1, defaultValue: 0, format: "%+.2f")
                 BlixSlider(title: settings.t(.shadows), value: $viewModel.params.shadows, range: -1...1, defaultValue: 0, format: "%+.2f")
+                BlixSlider(title: settings.t(.scannerTone), value: $viewModel.params.scannerTone, range: 0...1, defaultValue: 0, format: "%.0f%%", multiplier: 100)
+                BlixSlider(title: settings.t(.filmFade), value: $viewModel.params.fade, range: 0...1, defaultValue: 0, format: "%.0f%%", multiplier: 100)
             }
 
+            BlixSectionCard(title: settings.t(.toneCurves)) {
+                CurveEditorView(curves: $viewModel.params.curves, settings: settings)
+            }
+        }
+    }
+
+    // MARK: - Stage 3: Color (CMY / White Balance, Saturation & Split Toning)
+
+    private var colorStage: some View {
+        VStack(alignment: .leading, spacing: 12) {
             BlixSectionCard(title: settings.t(.colorBalanceSection)) {
                 BlixSegmentedControl(
                     selection: $viewModel.params.colorBalanceMode,
@@ -446,22 +340,6 @@ struct InspectorView: View {
                 BlixSlider(title: settings.t(.saturation), value: $viewModel.params.saturation, range: -1...1, defaultValue: 0, format: "%+.2f")
             }
 
-            BlixSectionCard(title: settings.t(.opticsSection)) {
-                BlixSlider(title: settings.t(.clarity), value: $viewModel.params.clarity, range: -1...1, defaultValue: 0, format: "%+.0f", multiplier: 100)
-                BlixSlider(title: settings.t(.sharpness), value: $viewModel.params.sharpness, range: -1...1, defaultValue: 0, format: "%+.0f", multiplier: 100)
-                BlixSlider(title: settings.t(.vignette), value: $viewModel.params.vignette, range: 0...1, defaultValue: 0, format: "%.0f%%", multiplier: 100)
-            }
-        }
-    }
-
-    // MARK: - Stage 3: Tone (Curves & Split Toning)
-
-    private var toneStage: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            BlixSectionCard(title: settings.t(.toneCurves)) {
-                CurveEditorView(curves: $viewModel.params.curves, settings: settings)
-            }
-
             BlixSectionCard(title: settings.t(.splitToning)) {
                 VStack(alignment: .leading, spacing: 9) {
                     Text(settings.t(.shadowTint))
@@ -484,7 +362,181 @@ struct InspectorView: View {
         }
     }
 
-    // MARK: - Stage 4: Easel (Crop & Rotate)
+    // MARK: - Stage 4: Optics (Lens Aberration, Halation, Clarity & Film Grain)
+
+    private var opticsStage: some View {
+        let recipe = viewModel.activeStockRecipe
+        let grainDefaults: FilmGrainSettings = (viewModel.params.grain.profile != .none && viewModel.params.grain.profile == recipe.grain.profile)
+            ? recipe.grain
+            : viewModel.params.grain.profile.defaultSettings
+
+        return VStack(alignment: .leading, spacing: 12) {
+            BlixSectionCard(title: settings.t(.lensAndGlowSection)) {
+                BlixSlider(
+                    title: settings.t(.lensCharacter),
+                    value: $viewModel.params.lensCharacter,
+                    range: 0...1,
+                    defaultValue: recipe.lensCharacter,
+                    format: "%.0f%%",
+                    multiplier: 100
+                )
+                BlixSlider(
+                    title: settings.t(.vignette),
+                    value: $viewModel.params.vignette,
+                    range: 0...1,
+                    defaultValue: recipe.vignette,
+                    format: "%.0f%%",
+                    multiplier: 100
+                )
+
+                BlixSlider(
+                    title: settings.t(.halationAmount),
+                    value: $viewModel.params.halation.intensity,
+                    range: 0...1,
+                    defaultValue: recipe.halation.intensity,
+                    format: "%.0f%%",
+                    multiplier: 100
+                )
+                if viewModel.params.halation.intensity > 0.001 {
+                    let isBW = CuratedFilmCatalog.stock(for: viewModel.params.filmLUT.selectedPresetID)?.category == .blackAndWhite
+                    VStack(alignment: .leading, spacing: 10) {
+                        if !isBW {
+                            BlixSegmentedControl(
+                                selection: $viewModel.params.halation.mode,
+                                options: [
+                                    BlixSegmentOption(value: HalationMode.halation, title: settings.t(.halationModeClassic)),
+                                    BlixSegmentOption(value: HalationMode.bloom, title: settings.t(.halationModeBloom))
+                                ],
+                                accentColor: BlixTheme.safelightAmber,
+                                compact: true
+                            )
+                        }
+                        BlixSlider(
+                            title: settings.t(.halationThreshold),
+                            value: $viewModel.params.halation.threshold,
+                            range: 0.5...0.98,
+                            defaultValue: recipe.halation.threshold,
+                            format: "%.0f%%",
+                            multiplier: 100
+                        )
+                        BlixSlider(
+                            title: settings.t(.halationRadius),
+                            value: $viewModel.params.halation.radius,
+                            range: 0.5...3.0,
+                            defaultValue: recipe.halation.radius,
+                            format: "%.2fx"
+                        )
+                    }
+                    .padding(10)
+                    .background(BlixTheme.recessBg.opacity(0.75), in: RoundedRectangle(cornerRadius: 8))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8)
+                            .stroke(Color.white.opacity(0.05), lineWidth: 0.75)
+                    )
+                }
+
+                BlixSlider(
+                    title: settings.t(.blackMist),
+                    value: $viewModel.params.mist,
+                    range: 0...1,
+                    defaultValue: recipe.mist,
+                    format: "%.0f%%",
+                    multiplier: 100
+                )
+
+                Rectangle()
+                    .fill(BlixTheme.hairline)
+                    .frame(height: 1)
+                    .padding(.vertical, 2)
+
+                BlixSlider(
+                    title: settings.t(.clarity),
+                    value: $viewModel.params.clarity,
+                    range: -1...1,
+                    defaultValue: recipe.clarity,
+                    format: "%+.0f",
+                    multiplier: 100
+                )
+                BlixSlider(
+                    title: settings.t(.sharpness),
+                    value: $viewModel.params.sharpness,
+                    range: -1...1,
+                    defaultValue: recipe.sharpness,
+                    format: "%+.0f",
+                    multiplier: 100
+                )
+            }
+
+            BlixSectionCard(title: settings.t(.silverGrain)) {
+                Menu {
+                    grainMenuButton(.none)
+
+                    Divider()
+
+                    ForEach([GrainProfile.fine100, .warm200, .medium400, .coarse800, .night1600]) { p in
+                        grainMenuButton(p)
+                    }
+
+                    Divider()
+
+                    ForEach([GrainProfile.monoFine100, .silverMono, .monoPush1600]) { p in
+                        grainMenuButton(p)
+                    }
+                } label: {
+                    BlixMenuLabel(
+                        title: grainProfileLabel(viewModel.params.grain.profile),
+                        isActive: viewModel.params.grain.profile != .none
+                    )
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+            } content: {
+                if viewModel.params.grain.profile != .none {
+                    BlixSlider(
+                        title: settings.t(.grainAmount),
+                        value: $viewModel.params.grain.intensity,
+                        range: 0...1,
+                        defaultValue: grainDefaults.intensity,
+                        format: "%.0f%%",
+                        multiplier: 100
+                    )
+                    BlixSlider(
+                        title: settings.t(.grainSize),
+                        value: $viewModel.params.grain.size,
+                        range: 0.5...3.0,
+                        defaultValue: grainDefaults.size,
+                        format: "%.2fx"
+                    )
+                    BlixSlider(
+                        title: settings.t(.grainRoughness),
+                        value: $viewModel.params.grain.roughness,
+                        range: 0...1,
+                        defaultValue: grainDefaults.roughness,
+                        format: "%.0f%%",
+                        multiplier: 100
+                    )
+                    let isBWStock = CuratedFilmCatalog.stock(for: viewModel.params.filmLUT.selectedPresetID)?.category == .blackAndWhite
+                    if !isBWStock && !viewModel.params.grain.profile.isMonochrome {
+                        BlixSlider(
+                            title: settings.t(.grainChroma),
+                            value: $viewModel.params.grain.chromaAmount,
+                            range: 0...1,
+                            defaultValue: grainDefaults.chromaAmount,
+                            format: "%.0f%%",
+                            multiplier: 100
+                        )
+                    }
+                } else {
+                    Text(grainProfileLabel(.none))
+                        .font(.system(size: 11))
+                        .foregroundStyle(BlixTheme.warmStone.opacity(0.75))
+                }
+            }
+        }
+    }
+
+    // MARK: - Stage 5: Easel (Crop & Rotate)
 
     private var easelStage: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -579,13 +631,27 @@ struct InspectorView: View {
         }
     }
 
+    @ViewBuilder
+    private func grainMenuButton(_ profile: GrainProfile) -> some View {
+        Button {
+            viewModel.selectGrainProfile(profile)
+        } label: {
+            if viewModel.params.grain.profile == profile {
+                Label(grainProfileLabel(profile), systemImage: "checkmark")
+            } else {
+                Text(grainProfileLabel(profile))
+            }
+        }
+    }
+
     private func stockTag(for stock: CuratedFilmStock) -> String? {
         switch stock.id {
         case "blixNeutral100": return settings.t(.stockTagNeutral)
         case "blixPrint200": return settings.t(.stockTagPrint)
         case "blixSlide50": return settings.t(.stockTagSlide)
+        case "kodakFunSaver800": return settings.t(.stockTagDisposable)
         default:
-            return stock.process == .cinemaNegative ? "CINE" : nil
+            return stock.process == .cinemaNegative ? settings.t(.stockTagCinema) : nil
         }
     }
 
@@ -593,9 +659,13 @@ struct InspectorView: View {
         switch profile {
         case .none: return settings.t(.grainNone)
         case .fine100: return settings.t(.grainFine100)
+        case .warm200: return settings.t(.grainWarm200)
         case .medium400: return settings.t(.grainClassic400)
         case .coarse800: return settings.t(.grainCoarse800)
+        case .night1600: return settings.t(.grainNight1600)
+        case .monoFine100: return settings.t(.grainMono100)
         case .silverMono: return settings.t(.grainMono400)
+        case .monoPush1600: return settings.t(.grainMono1600)
         }
     }
 
@@ -976,6 +1046,7 @@ private struct FilmBoxCard: View {
     let accent: Color
     let isMonochrome: Bool
     var tag: String? = nil
+    var bwTag: String = "B&W"
     let isSelected: Bool
     let isFavorite: Bool?
     let onSelect: () -> Void
@@ -1015,7 +1086,7 @@ private struct FilmBoxCard: View {
                             .padding(.vertical, 2)
                             .background(accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 3))
                     } else if isMonochrome {
-                        Text("B&W")
+                        Text(bwTag)
                             .font(.system(size: 8, weight: .bold, design: .monospaced))
                             .foregroundStyle(Color(white: 0.72))
                             .padding(.horizontal, 4)

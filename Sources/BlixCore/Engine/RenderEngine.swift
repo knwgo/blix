@@ -41,6 +41,8 @@ public struct ProcessUniforms {
     public var optics0: SIMD4<Float>
     public var optics1: SIMD4<Float>
     public var film0: SIMD4<Float>
+    public var film1: SIMD4<Float>
+    public var optics2: SIMD4<Float>
 }
 
 public struct DisplayUniforms {
@@ -52,7 +54,7 @@ public struct DisplayUniforms {
 }
 
 public struct DisplayFragmentUniforms {
-    public var flags: SIMD4<Float>         // x: isLinearSource
+    public var flags: SIMD4<Float>         // x: isLinearSource, y: isWideGamutP3
     public var viewTransform: SIMD4<Float> // scaleX, scaleY, offsetX, offsetY
     public var loupe0: SIMD4<Float>        // centerPxX, centerPxY, radiusPx, magnification
     public var loupe1: SIMD4<Float>        // active (0/1), drawableW, drawableH, 0
@@ -121,6 +123,7 @@ public final class RenderEngine: @unchecked Sendable {
     public let lightLeakAccumulatePipeline: MTLComputePipelineState
     public let histogramPipeline: MTLComputePipelineState
     public let displayPipeline: MTLRenderPipelineState
+    public let wideGamutDisplayPipeline: MTLRenderPipelineState
 
     private let dummyLUTTexture: MTLTexture
     private let dummyLeakTexture: MTLTexture
@@ -216,8 +219,14 @@ public final class RenderEngine: @unchecked Sendable {
         rpDesc.vertexFunction = vertFn
         rpDesc.fragmentFunction = fragFn
         rpDesc.colorAttachments[0].pixelFormat = .bgra8Unorm
+
+        let wgDesc = MTLRenderPipelineDescriptor()
+        wgDesc.vertexFunction = vertFn
+        wgDesc.fragmentFunction = fragFn
+        wgDesc.colorAttachments[0].pixelFormat = .rgba16Float
         do {
             self.displayPipeline = try device.makeRenderPipelineState(descriptor: rpDesc)
+            self.wideGamutDisplayPipeline = try device.makeRenderPipelineState(descriptor: wgDesc)
         } catch {
             throw RenderEngineError.pipelineCreationFailed(error.localizedDescription)
         }
@@ -820,13 +829,42 @@ public final class RenderEngine: @unchecked Sendable {
         let lutModeFlag: Float = (lut == nil) ? 0.0 : (isBWStock ? 2.0 : 1.0)
         let stockExposureEV: Float = (lut == nil) ? 0.0 : ((selectedStock?.exposureBiasEV ?? 0.0) * effectiveLUTIntensity)
         let halationActive = params.halation.intensity > 0.001
+        let clarityOrScannerActive = (abs(params.clarity) > 0.001) || (params.scannerTone > 0.001)
         let hasOpticalPostPasses = (params.sharpness < -0.001)
-            || (abs(params.clarity) > 0.001)
+            || clarityOrScannerActive
             || (params.mist > 0.001)
             || halationActive
         let grainActive = (params.grain.profile != .none) && (params.grain.intensity > 0.0001)
         let inlineGrainFlag: Float = (grainActive && !hasOpticalPostPasses) ? 1.0 : 0.0
         let grainSeedFloat: Float = grainSeed == 0 ? 0.0 : Float(grainSeed % 16_777_215) + 1.0
+
+        let shoulderBlend: Float = (lut != nil) ? max(0.0, min(1.0, effectiveLUTIntensity)) : 0.0
+        let targetP: Float
+        let targetQ: Float
+        let targetW: Float
+        switch Int(processCode.rounded()) {
+        case 1:
+            targetP = 1.27; targetQ = 1.38; targetW = 6.5
+        case 2:
+            targetP = 1.26; targetQ = 1.36; targetW = 6.2
+        case 3:
+            targetP = 1.36; targetQ = 1.72; targetW = 3.9
+        case 4:
+            targetP = 1.31; targetQ = 1.48; targetW = 4.6
+        case 5:
+            targetP = 1.31; targetQ = 1.42; targetW = 6.4
+        default:
+            targetP = 1.38; targetQ = 1.45; targetW = 5.5
+        }
+        let filmP = 1.38 + (targetP - 1.38) * shoulderBlend
+        let filmQ = 1.45 + (targetQ - 1.45) * shoulderBlend
+        let filmW = 5.50 + (targetW - 5.50) * shoulderBlend
+        let pq = Double(filmP) * Double(filmQ)
+        let u0q = pow(0.18, pq)
+        let uWq = pow(Double(filmW), pq)
+        let m0q = pow(0.18, Double(filmQ))
+        let filmK = Float((1.0 - m0q) / max(m0q / u0q - 1.0 / uWq, 1e-5))
+        let filmScale = Float(pow(1.0 + Double(filmK) / uWq, 1.0 / Double(filmQ)))
 
         var uniforms = ProcessUniforms(
             basic0: SIMD4<Float>(params.exposure, params.contrast, params.highlights, params.shadows),
@@ -859,7 +897,7 @@ public final class RenderEngine: @unchecked Sendable {
                 params.grain.profile == .none ? 0.0 : params.grain.intensity,
                 params.grain.size,
                 params.grain.roughness,
-                isBWStock ? 0.0 : params.grain.chromaAmount
+                (isBWStock || params.grain.profile.isMonochrome) ? 0.0 : params.grain.chromaAmount
             ),
             cropRect: SIMD4<Float>(
                 params.geometry.cropX,
@@ -897,6 +935,18 @@ public final class RenderEngine: @unchecked Sendable {
                 grainSeedFloat,
                 halationActive ? 1.0 : 0.0,
                 stockExposureEV
+            ),
+            film1: SIMD4<Float>(
+                filmK,
+                filmScale,
+                Float(lut?.flags ?? 0),
+                8.0
+            ),
+            optics2: SIMD4<Float>(
+                max(0.0, min(1.0, params.lensCharacter)),
+                max(0.0, min(1.0, params.scannerTone)),
+                0.0,
+                0.0
             )
         )
 
@@ -1006,7 +1056,7 @@ public final class RenderEngine: @unchecked Sendable {
 
         var activePasses: [PostPass] = []
         if params.sharpness < -0.001 { activePasses.append(.desharpen) }
-        if abs(params.clarity) > 0.001 { activePasses.append(.clarity) }
+        if clarityOrScannerActive { activePasses.append(.clarity) }
         if params.mist > 0.001 { activePasses.append(.mist) }
         if params.halation.intensity > 0.001 { activePasses.append(.halation) }
         if grainActive && hasOpticalPostPasses { activePasses.append(.grain) }
@@ -1103,7 +1153,12 @@ public final class RenderEngine: @unchecked Sendable {
                 runBlurPasses(texA: clarB, texB: clarA, width: clarW, height: clarH, radii: [1.4, 2.8])
 
                 let compDispatch = Self.dispatchSizes(for: clarityCompositePipeline, width: dims.width, height: dims.height)
-                var compParams = SIMD4<Float>(params.clarity, Float(dims.width), Float(dims.height), 0)
+                var compParams = SIMD4<Float>(
+                    params.clarity,
+                    Float(dims.width),
+                    Float(dims.height),
+                    max(0.0, min(1.0, params.scannerTone))
+                )
                 encoder.setComputePipelineState(clarityCompositePipeline)
                 encoder.setTexture(currentInput, index: 0)
                 encoder.setTexture(clarB, index: 1)

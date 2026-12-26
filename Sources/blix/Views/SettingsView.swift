@@ -264,10 +264,27 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: - Tab 2: Darkroom Engine (RAW Decoding & Grain Physics)
+    // MARK: - Tab 2: Darkroom Engine (Canvas Gamut, RAW Decoding & Grain Physics)
 
     private var darkroomTabContent: some View {
         VStack(alignment: .leading, spacing: 18) {
+            SettingsGroup(title: settings.t(.canvasDisplaySection)) {
+                SettingsRow(
+                    title: settings.t(.darkroomCanvasGamutLabel),
+                    subtitle: settings.t(.darkroomCanvasGamutDesc)
+                ) {
+                    BlixSegmentedControl(
+                        selection: $settings.darkroomCanvasGamut,
+                        options: DarkroomCanvasGamut.allCases.map {
+                            BlixSegmentOption(value: $0, title: $0.displayName)
+                        },
+                        accentColor: BlixTheme.safelightAmber,
+                        compact: true
+                    )
+                    .frame(width: 192)
+                }
+            }
+
             SettingsGroup(title: settings.t(.rawDecodingSection)) {
                 SettingsToggleRow(
                     title: settings.t(.enableLibRawFallbackLabel),
