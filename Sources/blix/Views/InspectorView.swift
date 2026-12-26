@@ -42,10 +42,19 @@ struct InspectorView: View {
     var body: some View {
         VStack(spacing: 0) {
             // Pinned Real-Time Histogram
-            HistogramView(data: viewModel.histogram)
-                .padding(.horizontal, 12)
-                .padding(.top, 10)
-                .padding(.bottom, 6)
+            HistogramView(
+                data: viewModel.histogram,
+                settings: settings,
+                isShadowOverlayOn: viewModel.showShadowClipping,
+                isHighlightOverlayOn: viewModel.showHighlightClipping,
+                onToggleShadowOverlay: { viewModel.toggleShadowClipping() },
+                onToggleHighlightOverlay: { viewModel.toggleHighlightClipping() },
+                onHoverShadow: { viewModel.peekShadowClipping = $0 },
+                onHoverHighlight: { viewModel.peekHighlightClipping = $0 }
+            )
+            .padding(.horizontal, 12)
+            .padding(.top, 10)
+            .padding(.bottom, 6)
 
             // 5-Stage Analog Lab Bench Tab Bar (compact single-line recessed pill bar)
             HStack(spacing: 2) {

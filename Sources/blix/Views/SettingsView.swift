@@ -72,6 +72,9 @@ struct SettingsView: View {
         .onChange(of: settings.grainPhysics) { _, _ in
             viewModel.reprocess()
         }
+        .onChange(of: settings.darkroomCanvasGamut) { _, _ in
+            viewModel.reprocess()
+        }
     }
 
     // MARK: - Left Navigation Sidebar

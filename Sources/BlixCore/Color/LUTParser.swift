@@ -31,6 +31,77 @@ public struct LUT3D: Sendable {
         self.domainMax = domainMax
         self.data = data
     }
+
+    /// O(1) cached black-corner voxel `(0, 0, 0)` (zero GPU readback).
+    public var blackCorner: SIMD3<Float> {
+        guard let first = data.first else { return SIMD3<Float>(0, 0, 0) }
+        return SIMD3<Float>(first.x, first.y, first.z)
+    }
+
+    /// O(1) cached white-corner voxel `(size-1, size-1, size-1)` (zero GPU readback).
+    public var whiteCorner: SIMD3<Float> {
+        guard let last = data.last else { return SIMD3<Float>(1, 1, 1) }
+        return SIMD3<Float>(last.x, last.y, last.z)
+    }
+
+    /// O(1) CPU tetrahedral lookup matching Metal `sampleLUTTetrahedral` (zero GPU readback).
+    public func sampleTetrahedral(_ rgb: SIMD3<Float>) -> SIMD3<Float> {
+        guard size >= 2, data.count >= size * size * size else {
+            return simd_clamp(rgb, SIMD3<Float>(repeating: 0), SIMD3<Float>(repeating: 1))
+        }
+        let span = simd_max(domainMax - domainMin, SIMD3<Float>(repeating: 1e-5))
+        let norm = simd_clamp((rgb - domainMin) / span, SIMD3<Float>(repeating: 0), SIMD3<Float>(repeating: 1))
+        let maxIdx = Float(size - 1)
+        let pos = norm * maxIdx
+        let maxInt = size - 1
+        let i0x = min(maxInt, max(0, Int(floor(pos.x))))
+        let i0y = min(maxInt, max(0, Int(floor(pos.y))))
+        let i0z = min(maxInt, max(0, Int(floor(pos.z))))
+        let i1x = min(maxInt, i0x + 1)
+        let i1y = min(maxInt, i0y + 1)
+        let i1z = min(maxInt, i0z + 1)
+        let fx = pos.x - Float(i0x)
+        let fy = pos.y - Float(i0y)
+        let fz = pos.z - Float(i0z)
+
+        @inline(__always)
+        func read(_ rx: Int, _ gy: Int, _ bz: Int) -> SIMD3<Float> {
+            let v = data[rx + gy * size + bz * size * size]
+            return SIMD3<Float>(v.x, v.y, v.z)
+        }
+
+        let c000 = read(i0x, i0y, i0z)
+        let c111 = read(i1x, i1y, i1z)
+        if fx >= fy {
+            if fy >= fz {
+                let c1 = read(i1x, i0y, i0z)
+                let c2 = read(i1x, i1y, i0z)
+                return c000 + fx * (c1 - c000) + fy * (c2 - c1) + fz * (c111 - c2)
+            } else if fx >= fz {
+                let c1 = read(i1x, i0y, i0z)
+                let c2 = read(i1x, i0y, i1z)
+                return c000 + fx * (c1 - c000) + fz * (c2 - c1) + fy * (c111 - c2)
+            } else {
+                let c1 = read(i0x, i0y, i1z)
+                let c2 = read(i1x, i0y, i1z)
+                return c000 + fz * (c1 - c000) + fx * (c2 - c1) + fy * (c111 - c2)
+            }
+        } else {
+            if fz >= fy {
+                let c1 = read(i0x, i0y, i1z)
+                let c2 = read(i0x, i1y, i1z)
+                return c000 + fz * (c1 - c000) + fy * (c2 - c1) + fx * (c111 - c2)
+            } else if fz >= fx {
+                let c1 = read(i0x, i1y, i0z)
+                let c2 = read(i0x, i1y, i1z)
+                return c000 + fy * (c1 - c000) + fz * (c2 - c1) + fx * (c111 - c2)
+            } else {
+                let c1 = read(i0x, i1y, i0z)
+                let c2 = read(i1x, i1y, i0z)
+                return c000 + fy * (c1 - c000) + fx * (c2 - c1) + fz * (c111 - c2)
+            }
+        }
+    }
 }
 
 public enum LUTParserError: LocalizedError {

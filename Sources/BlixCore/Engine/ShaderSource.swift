@@ -29,10 +29,18 @@ public enum ShaderSource {
     };
 
     struct DisplayFragmentUniforms {
-        float4 flags;         // x: isLinearSource, y: isWideGamutP3
-        float4 viewTransform; // scaleX, scaleY, offsetX, offsetY
-        float4 loupe0;        // centerPxX, centerPxY, radiusPx, magnification
-        float4 loupe1;        // active (0/1), drawableW, drawableH, 0
+        float4 flags;               // x: isLinearSource, y: isWideGamutP3, z: showShadowOverlay, w: showHighlightOverlay
+        float4 viewTransform;       // scaleX, scaleY, offsetX, offsetY
+        float4 loupe0;              // centerPxX, centerPxY, radiusPx, magnification
+        float4 loupe1;              // active (0/1), drawableW, drawableH, 0
+        float4 shadowThresholds;    // xyz: active-gamut shadow crush thresholds, w: 0
+        float4 highlightThresholds; // xyz: active-gamut highlight clip thresholds, w: 0
+    };
+
+    struct HistogramUniforms {
+        uint4 gridInfo;             // x: gridW, y: gridH, z: bins, w: isWideGamutP3 (0/1)
+        float4 shadowThresholds;    // xyz: active-gamut shadow crush thresholds, w: 0
+        float4 highlightThresholds; // xyz: active-gamut highlight clip thresholds, w: 0
     };
 
     struct BlindUniforms {
@@ -574,6 +582,7 @@ public enum ShaderSource {
         texture1d<float, access::read> curveTex [[texture(2)]],
         texture3d<float, access::read> lutTex [[texture(3)]],
         texture2d<float, access::sample> leakTex [[texture(4)]],
+        texture2d<float, access::sample> hiABTex [[texture(5)]],
         constant ProcessUniforms& u [[buffer(0)]],
         uint2 gid [[thread_position_in_grid]]
     ) {
@@ -788,20 +797,42 @@ public enum ShaderSource {
                 rgb *= exp2(shadows * shMask * 1.6f);
             }
         }
-        if (highlights < -1e-4f) {
+        if (highlights < -1e-3f) {
             float h = -highlights;
             float pivot = 0.18f;
-            if (peakLuma > pivot) {
-                float uExcess = peakLuma - pivot;
-                // Strictly monotonic HDR compression (p = 0.82 < 1 guarantees f'(u) > 0 for all u >= 0)
-                float compressed = pivot + uExcess / pow(1.0f + (1.80f * h) * uExcess, 0.82f);
-                float gain = compressed / max(peakLuma, 1e-5f);
+            float3 hiPos = max(rgb, float3(0.0f));
+            float hiLuma = dot(hiPos, float3(0.2126f, 0.7152f, 0.0722f));
+            float hiMaxC = max(hiPos.r, max(hiPos.g, hiPos.b));
+            float hiPeak = max(hiLuma, hiMaxC * 0.85f);
+            if (hiPeak > pivot) {
+                // Edge-preserving scene-linear Guided Filter highlight shoulder:
+                // compresses the smooth macro envelope `envLin` above 0.18 while preserving local
+                // fur/cloud micro-contrast (`hiPeak - pivot`), with exact 0.000 shift on <= 0.18
+                // shadows/midtones and a C1 soft-cap only on extreme isolated specular pinpoints.
+                float gPx = log2(max(hiPeak, 1e-4f) + 0.0625f);
+                float2 ab = hiABTex.sample(linearSampler, uvSrc).rg;
+                float gEnv = ab.x * gPx + ab.y;
+                float envLin = max(exp2(clamp(gEnv, -8.0f, 8.0f)) - 0.0625f, 0.0f);
+
+                float uEnv = max(envLin - pivot, 0.0f);
+                float sEnv = 1.0f / pow(1.0f + (1.80f * h) * uEnv, 0.82f);
+                float uPx = hiPeak - pivot;
+                float uScaled = uPx * sEnv;
+
+                float capKnee = max(1.60f * uEnv * sEnv, 0.25f);
+                if (uScaled > capKnee) {
+                    float ex = uScaled - capKnee;
+                    uScaled = capKnee + ex / pow(1.0f + (1.40f * h) * ex, 0.78f);
+                }
+
+                float targetPeak = pivot + uScaled;
+                float gain = targetPeak / max(hiPeak, 1e-5f);
                 rgb *= gain;
 
                 // Subtle hue-preserving desaturation only on extreme recovered HDR highlights
-                if (peakLuma > 0.75f) {
+                if (hiPeak > 0.75f) {
                     float recLuma = dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
-                    float satDrop = smoothstep(0.75f, 1.80f, peakLuma) * h * 0.18f;
+                    float satDrop = smoothstep(0.75f, 1.80f, hiPeak) * h * 0.18f;
                     rgb = mix(rgb, float3(recLuma), satDrop);
                 }
             }
@@ -1242,7 +1273,46 @@ public enum ShaderSource {
         dstTex.write(float4(clamp(out, -0.5f, 1.25f), outA), gid);
     }
 
-    // MARK: - Guided Filter Clarity Kernels
+    // MARK: - Guided Filter Clarity & Scene-Linear Highlight Kernels
+
+    kernel void highlight_prepare(
+        texture2d<float, access::sample> srcTex [[texture(0)]],
+        texture2d<float, access::write> dstTex [[texture(1)]],
+        constant float4& params [[buffer(0)]], // x: w, y: h, z: expGain, w: 0
+        constant float4& wbGain [[buffer(1)]], // xyz: wbGain, w: 0
+        uint2 gid [[thread_position_in_grid]]
+    ) {
+        uint w = uint(params.x);
+        uint h = uint(params.y);
+        if (gid.x >= w || gid.y >= h) return;
+
+        constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+        float ratio = max(float(srcTex.get_width()) / float(w), float(srcTex.get_height()) / float(h));
+        int gridN = clamp(int(ceil(ratio * 0.5f)), 1, 8);
+        float2 cellSize = float2(1.0f / float(w), 1.0f / float(h));
+        float2 uvBase = float2(gid) * cellSize;
+        float3 wb = max(wbGain.xyz, float3(0.2f));
+        float expGain = params.z;
+
+        float sumG = 0.0f;
+        float sumGG = 0.0f;
+        for (int sy = 0; sy < gridN; sy++) {
+            float v = uvBase.y + ((float(sy) + 0.5f) / float(gridN)) * cellSize.y;
+            for (int sx = 0; sx < gridN; sx++) {
+                float uCoord = uvBase.x + ((float(sx) + 0.5f) / float(gridN)) * cellSize.x;
+                float3 rgb = srcTex.sample(s, float2(uCoord, v)).rgb * wb * expGain;
+                float3 pos = max(rgb, float3(0.0f));
+                float luma = dot(pos, float3(0.2126f, 0.7152f, 0.0722f));
+                float maxC = max(pos.r, max(pos.g, pos.b));
+                float peakL = max(luma, maxC * 0.85f);
+                float g = log2(max(peakL, 1e-4f) + 0.0625f);
+                sumG += g;
+                sumGG += g * g;
+            }
+        }
+        float invCount = 1.0f / float(gridN * gridN);
+        dstTex.write(float4(sumG * invCount, sumGG * invCount, 0.0f, 1.0f), gid);
+    }
 
     kernel void clarity_prepare(
         texture2d<float, access::sample> srcTex [[texture(0)]],
@@ -2512,18 +2582,28 @@ public enum ShaderSource {
     kernel void blix_histogram(
         texture2d<float, access::sample> srcTex [[texture(0)]],
         device atomic_uint* histBuf [[buffer(0)]],
-        constant uint4& gridInfo [[buffer(1)]],
+        constant HistogramUniforms& hu [[buffer(1)]],
         uint2 gid [[thread_position_in_grid]]
     ) {
-        uint gridW = gridInfo.x;
-        uint gridH = gridInfo.y;
-        uint bins = gridInfo.z;
+        uint gridW = hu.gridInfo.x;
+        uint gridH = hu.gridInfo.y;
+        uint bins = hu.gridInfo.z;
+        bool isWideGamutP3 = (hu.gridInfo.w != 0u);
         if (gid.x >= gridW || gid.y >= gridH || bins < 2) return;
 
         constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::nearest);
         float2 uv = (float2(gid) + 0.5f) / float2(gridW, gridH);
-        float3 rgb = clamp(srcTex.sample(s, uv).rgb, 0.0f, 1.0f);
-        float l = 0.2126f * rgb.x + 0.7152f * rgb.y + 0.0722f * rgb.z;
+        float3 raw = srcTex.sample(s, uv).rgb;
+        float3 rgb;
+        float l;
+        if (isWideGamutP3) {
+            float3 p3Lin = clamp(linearSRGBToP3(srgbToLinear(raw)), 0.0f, 1.0f);
+            rgb = clamp(linearToSRGB(p3Lin), 0.0f, 1.0f);
+            l = 0.228975f * rgb.x + 0.691739f * rgb.y + 0.079286f * rgb.z;
+        } else {
+            rgb = clamp(raw, 0.0f, 1.0f);
+            l = 0.2126f * rgb.x + 0.7152f * rgb.y + 0.0722f * rgb.z;
+        }
 
         uint maxIdx = bins - 1;
         uint rBin = min(maxIdx, uint(rgb.x * float(bins)));
@@ -2536,11 +2616,30 @@ public enum ShaderSource {
         atomic_fetch_add_explicit(&histBuf[bins * 2u + bBin], 1u, memory_order_relaxed);
         atomic_fetch_add_explicit(&histBuf[bins * 3u + lBin], 1u, memory_order_relaxed);
 
-        if (l <= 0.005f) {
-            atomic_fetch_add_explicit(&histBuf[bins * 4u], 1u, memory_order_relaxed);
+        uint clipBase = bins * 4u;
+        float3 shThr = hu.shadowThresholds.xyz;
+        float3 hiThr = hu.highlightThresholds.xyz;
+
+        if (rgb.x <= shThr.x && rgb.y <= shThr.y && rgb.z <= shThr.z) {
+            atomic_fetch_add_explicit(&histBuf[clipBase], 1u, memory_order_relaxed);
         }
-        if (l >= 0.995f) {
-            atomic_fetch_add_explicit(&histBuf[bins * 4u + 1u], 1u, memory_order_relaxed);
+        bool hiR = (rgb.x >= hiThr.x);
+        bool hiG = (rgb.y >= hiThr.y);
+        bool hiB = (rgb.z >= hiThr.z);
+        if (hiR || hiG || hiB) {
+            atomic_fetch_add_explicit(&histBuf[clipBase + 1u], 1u, memory_order_relaxed);
+            if (hiR && hiG && hiB) {
+                atomic_fetch_add_explicit(&histBuf[clipBase + 2u], 1u, memory_order_relaxed);
+            }
+            if (hiR) {
+                atomic_fetch_add_explicit(&histBuf[clipBase + 3u], 1u, memory_order_relaxed);
+            }
+            if (hiG) {
+                atomic_fetch_add_explicit(&histBuf[clipBase + 4u], 1u, memory_order_relaxed);
+            }
+            if (hiB) {
+                atomic_fetch_add_explicit(&histBuf[clipBase + 5u], 1u, memory_order_relaxed);
+            }
         }
     }
 
@@ -2586,21 +2685,56 @@ public enum ShaderSource {
         float2 uv,
         float2 ddx,
         float2 ddy,
-        bool isLinear,
-        bool isWideGamutP3
+        constant DisplayFragmentUniforms& u
     ) {
         if (uv.x < 0.0f || uv.x > 1.0f || uv.y < 0.0f || uv.y > 1.0f) {
             return float3(0.043f, 0.043f, 0.047f); // #0B0B0C canvas
         }
+        bool isLinear = u.flags.x > 0.5f;
+        bool isWideGamutP3 = u.flags.y > 0.5f;
+        bool showShadowOverlay = u.flags.z > 0.5f;
+        bool showHighlightOverlay = u.flags.w > 0.5f;
+
         float3 c = tex.sample(s, uv, gradient2d(ddx, ddy)).rgb;
         if (isLinear) {
             c = linearToSRGB(applyFilmicToneMap(c, 1.38f, 1.45f, 5.5f, 0.36102339f, 1.00820167f, 0.86f));
         }
+
+        float3 displayCol;
+        float3 activeCol;
         if (isWideGamutP3) {
             float3 p3Lin = clamp(linearSRGBToP3(srgbToLinear(c)), 0.0f, 1.0f);
-            return linearToSRGB(linearP3ToSRGB(p3Lin));
+            displayCol = linearToSRGB(linearP3ToSRGB(p3Lin));
+            if (!(showShadowOverlay || showHighlightOverlay)) {
+                return displayCol;
+            }
+            activeCol = clamp(linearToSRGB(p3Lin), 0.0f, 1.0f);
+        } else {
+            displayCol = clamp(c, 0.0f, 1.0f);
+            if (!(showShadowOverlay || showHighlightOverlay)) {
+                return displayCol;
+            }
+            activeCol = displayCol;
         }
-        return clamp(c, 0.0f, 1.0f);
+
+        float3 shThr = u.shadowThresholds.xyz;
+        float3 hiThr = u.highlightThresholds.xyz;
+        bool isShadowClip = showShadowOverlay
+            && (activeCol.x <= shThr.x && activeCol.y <= shThr.y && activeCol.z <= shThr.z);
+        bool hiR = (activeCol.x >= hiThr.x);
+        bool hiG = (activeCol.y >= hiThr.y);
+        bool hiB = (activeCol.z >= hiThr.z);
+        bool isHiAny = showHighlightOverlay && (hiR || hiG || hiB);
+        bool isHiAll = isHiAny && (hiR && hiG && hiB);
+
+        if (isHiAll) {
+            return mix(displayCol, float3(0.95f, 0.19f, 0.19f), 0.86f);
+        } else if (isHiAny) {
+            return mix(displayCol, float3(0.96f, 0.50f, 0.14f), 0.82f);
+        } else if (isShadowClip) {
+            return mix(displayCol, float3(0.18f, 0.48f, 0.98f), 0.84f);
+        }
+        return displayCol;
     }
 
     fragment float4 display_fragment(
@@ -2609,8 +2743,6 @@ public enum ShaderSource {
         constant DisplayFragmentUniforms& u [[buffer(0)]]
     ) {
         constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::linear);
-        bool isLinear = u.flags.x > 0.5f;
-        bool isWideGamutP3 = u.flags.y > 0.5f;
         float2 drawSize = max(u.loupe1.yz, float2(1.0f));
         float2 fragPx = in.position.xy;
         float2 ndc = float2(
@@ -2621,7 +2753,7 @@ public enum ShaderSource {
         float2 photoUV = ndcToPhotoUV(ndc, u.viewTransform);
         float2 dUVdx = dfdx(photoUV);
         float2 dUVdy = dfdy(photoUV);
-        float3 baseCol = sampleDisplayPhoto(tex, s, photoUV, dUVdx, dUVdy, isLinear, isWideGamutP3);
+        float3 baseCol = sampleDisplayPhoto(tex, s, photoUV, dUVdx, dUVdy, u);
 
         if (u.loupe1.x > 0.5f) {
             float2 centerPx = u.loupe0.xy;
@@ -2659,7 +2791,7 @@ public enum ShaderSource {
                 );
                 float2 loupePhotoUV = ndcToPhotoUV(centerNDC, u.viewTransform);
                 float2 sampleUV = loupePhotoUV + (photoUV - loupePhotoUV) / mag;
-                float3 lensCol = sampleDisplayPhoto(tex, s, sampleUV, dUVdx / mag, dUVdy / mag, isLinear, isWideGamutP3);
+                float3 lensCol = sampleDisplayPhoto(tex, s, sampleUV, dUVdx / mag, dUVdy / mag, u);
 
                 // Subtle optical edge vignette inside lens
                 float rNorm = clamp(dist / max(lensR, 1.0f), 0.0f, 1.0f);

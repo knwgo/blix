@@ -54,22 +54,68 @@ public struct DisplayUniforms {
 }
 
 public struct DisplayFragmentUniforms {
-    public var flags: SIMD4<Float>         // x: isLinearSource, y: isWideGamutP3
-    public var viewTransform: SIMD4<Float> // scaleX, scaleY, offsetX, offsetY
-    public var loupe0: SIMD4<Float>        // centerPxX, centerPxY, radiusPx, magnification
-    public var loupe1: SIMD4<Float>        // active (0/1), drawableW, drawableH, 0
+    public var flags: SIMD4<Float>               // x: isLinearSource, y: isWideGamutP3, z: showShadowOverlay, w: showHighlightOverlay
+    public var viewTransform: SIMD4<Float>       // scaleX, scaleY, offsetX, offsetY
+    public var loupe0: SIMD4<Float>              // centerPxX, centerPxY, radiusPx, magnification
+    public var loupe1: SIMD4<Float>              // active (0/1), drawableW, drawableH, 0
+    public var shadowThresholds: SIMD4<Float>    // xyz: active-gamut shadow crush thresholds, w: 0
+    public var highlightThresholds: SIMD4<Float> // xyz: active-gamut highlight clip thresholds, w: 0
 
     public init(
         flags: SIMD4<Float>,
         viewTransform: SIMD4<Float>,
         loupe0: SIMD4<Float>,
-        loupe1: SIMD4<Float>
+        loupe1: SIMD4<Float>,
+        shadowThresholds: SIMD4<Float> = SIMD4<Float>(0.006, 0.006, 0.006, 0),
+        highlightThresholds: SIMD4<Float> = SIMD4<Float>(0.980, 0.980, 0.980, 0)
     ) {
         self.flags = flags
         self.viewTransform = viewTransform
         self.loupe0 = loupe0
         self.loupe1 = loupe1
+        self.shadowThresholds = shadowThresholds
+        self.highlightThresholds = highlightThresholds
     }
+}
+
+public struct HistogramUniforms {
+    public var gridInfo: SIMD4<UInt32>           // x: gridW, y: gridH, z: bins, w: isWideGamutP3 (0/1)
+    public var shadowThresholds: SIMD4<Float>    // xyz: active-gamut shadow crush thresholds, w: 0
+    public var highlightThresholds: SIMD4<Float> // xyz: active-gamut highlight clip thresholds, w: 0
+
+    public init(
+        gridInfo: SIMD4<UInt32>,
+        shadowThresholds: SIMD4<Float>,
+        highlightThresholds: SIMD4<Float>
+    ) {
+        self.gridInfo = gridInfo
+        self.shadowThresholds = shadowThresholds
+        self.highlightThresholds = highlightThresholds
+    }
+}
+
+public struct ClippingChannels: OptionSet, Sendable, Equatable {
+    public let rawValue: UInt8
+    public init(rawValue: UInt8) { self.rawValue = rawValue }
+    public static let red   = ClippingChannels(rawValue: 1 << 0)
+    public static let green = ClippingChannels(rawValue: 1 << 1)
+    public static let blue  = ClippingChannels(rawValue: 1 << 2)
+    public static let all: ClippingChannels = [.red, .green, .blue]
+}
+
+public struct ClippingThresholds: Sendable, Equatable {
+    public let shadow: SIMD3<Float>
+    public let highlight: SIMD3<Float>
+
+    public init(shadow: SIMD3<Float>, highlight: SIMD3<Float>) {
+        self.shadow = shadow
+        self.highlight = highlight
+    }
+
+    public static let standard = ClippingThresholds(
+        shadow: SIMD3<Float>(0.006, 0.006, 0.006),
+        highlight: SIMD3<Float>(0.980, 0.980, 0.980)
+    )
 }
 
 public struct BlindUniforms {
@@ -90,6 +136,43 @@ public struct HistogramData: Sendable {
     public let luma: [Float]
     public let shadowClipped: Bool
     public let highlightClipped: Bool
+    public let shadowClippedChannels: ClippingChannels
+    public let highlightClippedChannels: ClippingChannels
+    public let highlightAllChannelsClipped: Bool
+    public let shadowClippedFraction: Float
+    public let highlightClippedFraction: Float
+    public let thresholds: ClippingThresholds
+    public let isWideGamutP3: Bool
+
+    public init(
+        red: [Float],
+        green: [Float],
+        blue: [Float],
+        luma: [Float],
+        shadowClipped: Bool,
+        highlightClipped: Bool,
+        shadowClippedChannels: ClippingChannels = [],
+        highlightClippedChannels: ClippingChannels = [],
+        highlightAllChannelsClipped: Bool = false,
+        shadowClippedFraction: Float = 0,
+        highlightClippedFraction: Float = 0,
+        thresholds: ClippingThresholds = .standard,
+        isWideGamutP3: Bool = false
+    ) {
+        self.red = red
+        self.green = green
+        self.blue = blue
+        self.luma = luma
+        self.shadowClipped = shadowClipped
+        self.highlightClipped = highlightClipped
+        self.shadowClippedChannels = shadowClippedChannels
+        self.highlightClippedChannels = highlightClippedChannels
+        self.highlightAllChannelsClipped = highlightAllChannelsClipped
+        self.shadowClippedFraction = shadowClippedFraction
+        self.highlightClippedFraction = highlightClippedFraction
+        self.thresholds = thresholds
+        self.isWideGamutP3 = isWideGamutP3
+    }
 
     public static let empty = HistogramData(
         red: [Float](repeating: 0, count: 128),
@@ -113,6 +196,7 @@ public final class RenderEngine: @unchecked Sendable {
     public let halationExtractPipeline: MTLComputePipelineState
     public let halationBlurPipeline: MTLComputePipelineState
     public let halationCompositePipeline: MTLComputePipelineState
+    public let highlightPreparePipeline: MTLComputePipelineState
     public let clarityPreparePipeline: MTLComputePipelineState
     public let clarityABPipeline: MTLComputePipelineState
     public let clarityCompositePipeline: MTLComputePipelineState
@@ -127,9 +211,11 @@ public final class RenderEngine: @unchecked Sendable {
 
     private let dummyLUTTexture: MTLTexture
     private let dummyLeakTexture: MTLTexture
+    private let dummyHighlightABTexture: MTLTexture
     private let cacheLock = NSLock()
     private var cachedCurveTexture: MTLTexture?
     private var cachedCurves: ToneCurves?
+    private var cachedBakedCurves: [SIMD4<Float>]?
 
     private var cachedLUTTexture: MTLTexture?
     private var cachedLUTID: UUID?
@@ -145,8 +231,11 @@ public final class RenderEngine: @unchecked Sendable {
     private var previewMistB: MTLTexture?
     private var previewHaloA: MTLTexture?
     private var previewHaloB: MTLTexture?
+    private var previewHiA: MTLTexture?
+    private var previewHiB: MTLTexture?
     private let histogramBins: Int = 128
-    private let histogramBufferLength: Int = (128 * 4 + 2) * MemoryLayout<UInt32>.stride
+    private let histogramClipCounterCount: Int = 6
+    private let histogramBufferLength: Int = (128 * 4 + 6) * MemoryLayout<UInt32>.stride
 
     public init() throws {
         guard let device = MTLCreateSystemDefaultDevice(),
@@ -182,6 +271,7 @@ public final class RenderEngine: @unchecked Sendable {
               let extractFn = library.makeFunction(name: "halation_extract"),
               let blurFn = library.makeFunction(name: "halation_blur"),
               let compFn = library.makeFunction(name: "halation_composite"),
+              let hiPrepFn = library.makeFunction(name: "highlight_prepare"),
               let clarPrepFn = library.makeFunction(name: "clarity_prepare"),
               let clarABFn = library.makeFunction(name: "clarity_ab"),
               let clarCompFn = library.makeFunction(name: "clarity_composite"),
@@ -198,6 +288,7 @@ public final class RenderEngine: @unchecked Sendable {
             self.halationExtractPipeline = try device.makeComputePipelineState(function: extractFn)
             self.halationBlurPipeline = try device.makeComputePipelineState(function: blurFn)
             self.halationCompositePipeline = try device.makeComputePipelineState(function: compFn)
+            self.highlightPreparePipeline = try device.makeComputePipelineState(function: hiPrepFn)
             self.clarityPreparePipeline = try device.makeComputePipelineState(function: clarPrepFn)
             self.clarityABPipeline = try device.makeComputePipelineState(function: clarABFn)
             self.clarityCompositePipeline = try device.makeComputePipelineState(function: clarCompFn)
@@ -274,6 +365,21 @@ public final class RenderEngine: @unchecked Sendable {
             bytesPerRow: 8
         )
         self.dummyLeakTexture = dummyLeak
+
+        // Create 1x1 .private dummy texture for guided-filter highlight slot when highlights >= 0
+        // (strictly .private for discrete AMD Radeon GPU compatibility)
+        let dummyHiDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rg16Float,
+            width: 1,
+            height: 1,
+            mipmapped: false
+        )
+        dummyHiDesc.usage = [.shaderRead, .shaderWrite]
+        dummyHiDesc.storageMode = .private
+        guard let dummyHi = device.makeTexture(descriptor: dummyHiDesc) else {
+            throw RenderEngineError.textureAllocationFailed
+        }
+        self.dummyHighlightABTexture = dummyHi
     }
 
     /// Hardware 2D `MTLTexture` dimension ceiling on Apple Silicon / modern macOS GPUs.
@@ -465,6 +571,20 @@ public final class RenderEngine: @unchecked Sendable {
                     throw RenderEngineError.textureAllocationFailed
                 }
                 return t
+            },
+            highlightTexProvider: { _, w, h in
+                let desc = MTLTextureDescriptor.texture2DDescriptor(
+                    pixelFormat: .rg16Float,
+                    width: w,
+                    height: h,
+                    mipmapped: false
+                )
+                desc.usage = [.shaderRead, .shaderWrite]
+                desc.storageMode = .private
+                guard let t = self.device.makeTexture(descriptor: desc) else {
+                    throw RenderEngineError.textureAllocationFailed
+                }
+                return t
             }
         )
 
@@ -500,6 +620,7 @@ public final class RenderEngine: @unchecked Sendable {
         lut: LUT3D?,
         grainPhysics: GrainPhysicsOptions = GrainPhysicsOptions(),
         grainSeed: UInt32 = 0,
+        useWideGamutP3: Bool = false,
         completion: @escaping @Sendable (Result<(MTLTexture, HistogramData), Error>) -> Void
     ) {
         do {
@@ -512,9 +633,19 @@ public final class RenderEngine: @unchecked Sendable {
             )
 
             let glowDims = Self.computeGlowDimensions(dims: dims)
+            let needsHighlightGuided = params.highlights < -0.001
+            let hiDims = needsHighlightGuided
+                ? Self.computeHighlightDimensions(sourceWidth: source.width, sourceHeight: source.height)
+                : (w: 1, h: 1)
             guard let histBuf = device.makeBuffer(length: histogramBufferLength, options: .storageModeShared) else {
                 throw RenderEngineError.textureAllocationFailed
             }
+            memset(histBuf.contents(), 0, histogramBufferLength)
+            let thresholds = computeEffectiveClippingThresholds(
+                params: params,
+                lut: lut,
+                useWideGamutP3: useWideGamutP3
+            )
 
             previewLock.lock()
             let usesSharedPool: Bool
@@ -525,6 +656,8 @@ public final class RenderEngine: @unchecked Sendable {
             let mistB: MTLTexture
             let haloA: MTLTexture
             let haloB: MTLTexture
+            let hiA: MTLTexture
+            let hiB: MTLTexture
             do {
                 if !isPreviewPoolInFlight {
                     usesSharedPool = true
@@ -536,11 +669,19 @@ public final class RenderEngine: @unchecked Sendable {
                     mistB = try ensureScratchTexture(&previewMistB, width: glowDims.w, height: glowDims.h)
                     haloA = try ensureScratchTexture(&previewHaloA, width: glowDims.w, height: glowDims.h)
                     haloB = try ensureScratchTexture(&previewHaloB, width: glowDims.w, height: glowDims.h)
+                    if needsHighlightGuided {
+                        hiA = try ensureScratchTexture(&previewHiA, width: hiDims.w, height: hiDims.h, pixelFormat: .rg16Float)
+                        hiB = try ensureScratchTexture(&previewHiB, width: hiDims.w, height: hiDims.h, pixelFormat: .rg16Float)
+                    } else {
+                        hiA = dummyHighlightABTexture
+                        hiB = dummyHighlightABTexture
+                    }
                 } else {
                     usesSharedPool = false
                     var tmpOut: MTLTexture?
                     var tw0: MTLTexture?, tw1: MTLTexture?
                     var tmA: MTLTexture?, tmB: MTLTexture?, thA: MTLTexture?, thB: MTLTexture?
+                    var tHiA: MTLTexture?, tHiB: MTLTexture?
                     let outDesc = MTLTextureDescriptor.texture2DDescriptor(
                         pixelFormat: .rgba16Float,
                         width: dims.width,
@@ -558,6 +699,13 @@ public final class RenderEngine: @unchecked Sendable {
                     mistB = try ensureScratchTexture(&tmB, width: glowDims.w, height: glowDims.h)
                     haloA = try ensureScratchTexture(&thA, width: glowDims.w, height: glowDims.h)
                     haloB = try ensureScratchTexture(&thB, width: glowDims.w, height: glowDims.h)
+                    if needsHighlightGuided {
+                        hiA = try ensureScratchTexture(&tHiA, width: hiDims.w, height: hiDims.h, pixelFormat: .rg16Float)
+                        hiB = try ensureScratchTexture(&tHiB, width: hiDims.w, height: hiDims.h, pixelFormat: .rg16Float)
+                    } else {
+                        hiA = dummyHighlightABTexture
+                        hiB = dummyHighlightABTexture
+                    }
                 }
                 previewLock.unlock()
             } catch {
@@ -580,6 +728,7 @@ public final class RenderEngine: @unchecked Sendable {
 
             let workPool = [work0, work1]
             let glowPool = [mistA, mistB, haloA, haloB]
+            let hiPool = [hiA, hiB]
 
             do {
                 try encodePipeline(
@@ -593,7 +742,8 @@ public final class RenderEngine: @unchecked Sendable {
                     grainPhysics: grainPhysics,
                     grainSeed: grainSeed,
                     workTexProvider: { idx in workPool[idx] },
-                    glowTexProvider: { slot, _, _ in glowPool[slot] }
+                    glowTexProvider: { slot, _, _ in glowPool[slot] },
+                    highlightTexProvider: { slot, _, _ in hiPool[slot] }
                 )
             } catch {
                 encoder.endEncoding()
@@ -601,15 +751,19 @@ public final class RenderEngine: @unchecked Sendable {
                 throw error
             }
 
-            let gridW: UInt32 = 240
-            let gridH: UInt32 = 160
+            let gridW: UInt32 = 320
+            let gridH: UInt32 = 240
             let bins = UInt32(histogramBins)
-            var gridInfo = SIMD4<UInt32>(gridW, gridH, bins, 0)
+            var histUniforms = HistogramUniforms(
+                gridInfo: SIMD4<UInt32>(gridW, gridH, bins, useWideGamutP3 ? 1 : 0),
+                shadowThresholds: SIMD4<Float>(thresholds.shadow, 0),
+                highlightThresholds: SIMD4<Float>(thresholds.highlight, 0)
+            )
 
             encoder.setComputePipelineState(histogramPipeline)
             encoder.setTexture(dstTexture, index: 0)
             encoder.setBuffer(histBuf, offset: 0, index: 0)
-            encoder.setBytes(&gridInfo, length: MemoryLayout<SIMD4<UInt32>>.stride, index: 1)
+            encoder.setBytes(&histUniforms, length: MemoryLayout<HistogramUniforms>.stride, index: 1)
 
             let histDispatch = Self.dispatchSizes(for: histogramPipeline, width: Int(gridW), height: Int(gridH))
             encoder.dispatchThreadgroups(histDispatch.groups, threadsPerThreadgroup: histDispatch.threadsPerGroup)
@@ -618,13 +772,21 @@ public final class RenderEngine: @unchecked Sendable {
 
             let binCount = histogramBins
             let sampledTotal = Int(gridW * gridH)
+            let capturedThresholds = thresholds
+            let capturedWideGamutP3 = useWideGamutP3
             cmdBuffer.addCompletedHandler { buf in
                 releasePoolIfNeeded()
                 if buf.status != .completed {
                     completion(.failure(RenderEngineError.commandBufferFailed))
                     return
                 }
-                let hist = Self.parseHistogramBuffer(histBuf, bins: binCount, sampledTotal: sampledTotal)
+                let hist = Self.parseHistogramBuffer(
+                    histBuf,
+                    bins: binCount,
+                    sampledTotal: sampledTotal,
+                    thresholds: capturedThresholds,
+                    isWideGamutP3: capturedWideGamutP3
+                )
                 completion(.success((dstTexture, hist)))
             }
 
@@ -661,6 +823,16 @@ public final class RenderEngine: @unchecked Sendable {
         )
     }
 
+    private static func computeHighlightDimensions(sourceWidth: Int, sourceHeight: Int) -> (w: Int, h: Int) {
+        let longEdge = max(sourceWidth, sourceHeight)
+        let targetLong = min(512, max(16, longEdge))
+        let scale = Double(targetLong) / Double(max(1, longEdge))
+        return (
+            w: max(16, Int((Double(sourceWidth) * scale).rounded())),
+            h: max(16, Int((Double(sourceHeight) * scale).rounded()))
+        )
+    }
+
     private func nextPreviewOutputTexture(width: Int, height: Int) throws -> MTLTexture {
         if previewOutputRing.count < 2 ||
             previewOutputRing[0].width != width ||
@@ -687,12 +859,20 @@ public final class RenderEngine: @unchecked Sendable {
         return tex
     }
 
-    private func ensureScratchTexture(_ slot: inout MTLTexture?, width: Int, height: Int) throws -> MTLTexture {
-        if let existing = slot, existing.width == width, existing.height == height {
+    private func ensureScratchTexture(
+        _ slot: inout MTLTexture?,
+        width: Int,
+        height: Int,
+        pixelFormat: MTLPixelFormat = .rgba16Float
+    ) throws -> MTLTexture {
+        if let existing = slot,
+           existing.width == width,
+           existing.height == height,
+           existing.pixelFormat == pixelFormat {
             return existing
         }
         let desc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .rgba16Float,
+            pixelFormat: pixelFormat,
             width: width,
             height: height,
             mipmapped: false
@@ -706,14 +886,26 @@ public final class RenderEngine: @unchecked Sendable {
         return tex
     }
 
+    private struct HistogramClipCounts {
+        var shAll: Int = 0
+        var hiAny: Int = 0
+        var hiAll: Int = 0
+        var hiR: Int = 0
+        var hiG: Int = 0
+        var hiB: Int = 0
+    }
+
+    private static let clippingAreaThreshold: Float = 0.0005 // 0.05%
+
     private static func normalizeHistogram(
         rBins: [Int],
         gBins: [Int],
         bBins: [Int],
         lBins: [Int],
-        shadowClipCount: Int,
-        hiClipCount: Int,
-        sampledTotal: Int
+        clipCounts: HistogramClipCounts,
+        sampledTotal: Int,
+        thresholds: ClippingThresholds,
+        isWideGamutP3: Bool
     ) -> HistogramData {
         let bins = lBins.count
         let fullPeak = max(1, max(rBins.max() ?? 1, gBins.max() ?? 1, bBins.max() ?? 1, lBins.max() ?? 1))
@@ -747,18 +939,59 @@ public final class RenderEngine: @unchecked Sendable {
             arr.map { min(1.0, Float($0) / denom) }
         }
 
+        let totalF = Float(max(1, sampledTotal))
+        let shAllFrac = Float(clipCounts.shAll) / totalF
+        let hiAnyFrac = Float(clipCounts.hiAny) / totalF
+        let hiAllFrac = Float(clipCounts.hiAll) / totalF
+        let hiRFrac = Float(clipCounts.hiR) / totalF
+        let hiGFrac = Float(clipCounts.hiG) / totalF
+        let hiBFrac = Float(clipCounts.hiB) / totalF
+
+        let shadowClipped = shAllFrac >= clippingAreaThreshold
+        let shadowClippedChannels: ClippingChannels = shadowClipped ? .all : []
+
+        let highlightClipped = hiAnyFrac >= clippingAreaThreshold
+        let highlightAllChannelsClipped = hiAllFrac >= clippingAreaThreshold
+        var highlightClippedChannels: ClippingChannels = []
+        if highlightClipped {
+            if hiRFrac >= clippingAreaThreshold { highlightClippedChannels.insert(.red) }
+            if hiGFrac >= clippingAreaThreshold { highlightClippedChannels.insert(.green) }
+            if hiBFrac >= clippingAreaThreshold { highlightClippedChannels.insert(.blue) }
+            if highlightClippedChannels.isEmpty {
+                let maxC = max(clipCounts.hiR, max(clipCounts.hiG, clipCounts.hiB))
+                if maxC > 0 {
+                    if clipCounts.hiR == maxC { highlightClippedChannels.insert(.red) }
+                    if clipCounts.hiG == maxC { highlightClippedChannels.insert(.green) }
+                    if clipCounts.hiB == maxC { highlightClippedChannels.insert(.blue) }
+                }
+            }
+        }
+
         return HistogramData(
             red: norm(rBins),
             green: norm(gBins),
             blue: norm(bBins),
             luma: norm(lBins),
-            shadowClipped: Float(shadowClipCount) / Float(max(1, sampledTotal)) > 0.015,
-            highlightClipped: Float(hiClipCount) / Float(max(1, sampledTotal)) > 0.015
+            shadowClipped: shadowClipped,
+            highlightClipped: highlightClipped,
+            shadowClippedChannels: shadowClippedChannels,
+            highlightClippedChannels: highlightClippedChannels,
+            highlightAllChannelsClipped: highlightAllChannelsClipped,
+            shadowClippedFraction: shAllFrac,
+            highlightClippedFraction: hiAnyFrac,
+            thresholds: thresholds,
+            isWideGamutP3: isWideGamutP3
         )
     }
 
-    private static func parseHistogramBuffer(_ buffer: MTLBuffer, bins: Int, sampledTotal: Int) -> HistogramData {
-        let ptr = buffer.contents().bindMemory(to: UInt32.self, capacity: bins * 4 + 2)
+    private static func parseHistogramBuffer(
+        _ buffer: MTLBuffer,
+        bins: Int,
+        sampledTotal: Int,
+        thresholds: ClippingThresholds,
+        isWideGamutP3: Bool
+    ) -> HistogramData {
+        let ptr = buffer.contents().bindMemory(to: UInt32.self, capacity: bins * 4 + 6)
         var rBins = [Int](repeating: 0, count: bins)
         var gBins = [Int](repeating: 0, count: bins)
         var bBins = [Int](repeating: 0, count: bins)
@@ -770,17 +1003,25 @@ public final class RenderEngine: @unchecked Sendable {
             bBins[i] = Int(ptr[bins * 2 + i])
             lBins[i] = Int(ptr[bins * 3 + i])
         }
-        let shadowClipCount = Int(ptr[bins * 4])
-        let hiClipCount = Int(ptr[bins * 4 + 1])
+        let clipBase = bins * 4
+        let clipCounts = HistogramClipCounts(
+            shAll: Int(ptr[clipBase]),
+            hiAny: Int(ptr[clipBase + 1]),
+            hiAll: Int(ptr[clipBase + 2]),
+            hiR: Int(ptr[clipBase + 3]),
+            hiG: Int(ptr[clipBase + 4]),
+            hiB: Int(ptr[clipBase + 5])
+        )
 
         return normalizeHistogram(
             rBins: rBins,
             gBins: gBins,
             bBins: bBins,
             lBins: lBins,
-            shadowClipCount: shadowClipCount,
-            hiClipCount: hiClipCount,
-            sampledTotal: sampledTotal
+            clipCounts: clipCounts,
+            sampledTotal: sampledTotal,
+            thresholds: thresholds,
+            isWideGamutP3: isWideGamutP3
         )
     }
 
@@ -795,7 +1036,8 @@ public final class RenderEngine: @unchecked Sendable {
         grainPhysics: GrainPhysicsOptions,
         grainSeed: UInt32,
         workTexProvider: (Int) throws -> MTLTexture,
-        glowTexProvider: (Int, Int, Int) throws -> MTLTexture
+        glowTexProvider: (Int, Int, Int) throws -> MTLTexture,
+        highlightTexProvider: (Int, Int, Int) throws -> MTLTexture
     ) throws {
         let curveTex = try getOrBuildCurveTexture(curves: params.curves)
         let lutTex: MTLTexture
@@ -1050,6 +1292,40 @@ public final class RenderEngine: @unchecked Sendable {
             leakFieldTexture = leakAccB
         }
 
+        // Pre-pass: <=512px 2nd-Order Fast Guided Filter in log scene-linear luminance for Highlights < 0
+        // (zero full-res copy, <2MB .private .rg16Float VRAM, resolution-invariant across 512..8256px)
+        var highlightABTexture: MTLTexture = dummyHighlightABTexture
+        if params.highlights < -0.001 {
+            let hiDims = Self.computeHighlightDimensions(sourceWidth: source.width, sourceHeight: source.height)
+            let hiA = try highlightTexProvider(0, hiDims.w, hiDims.h)
+            let hiB = try highlightTexProvider(1, hiDims.w, hiDims.h)
+            let hiScale = Float(max(hiDims.w, hiDims.h)) / 512.0
+            let hiRadii: [Float] = [max(0.5, 1.5 * hiScale), max(0.5, 3.0 * hiScale)]
+
+            let prepDispatch = Self.dispatchSizes(for: highlightPreparePipeline, width: hiDims.w, height: hiDims.h)
+            var hiPrepParams = SIMD4<Float>(Float(hiDims.w), Float(hiDims.h), exp2(params.exposure), 0)
+            var hiWB = wbGain
+            encoder.setComputePipelineState(highlightPreparePipeline)
+            encoder.setTexture(source, index: 0)
+            encoder.setTexture(hiA, index: 1)
+            encoder.setBytes(&hiPrepParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+            encoder.setBytes(&hiWB, length: MemoryLayout<SIMD4<Float>>.stride, index: 1)
+            encoder.dispatchThreadgroups(prepDispatch.groups, threadsPerThreadgroup: prepDispatch.threadsPerGroup)
+
+            runBlurPasses(texA: hiA, texB: hiB, width: hiDims.w, height: hiDims.h, radii: hiRadii)
+
+            let abDispatch = Self.dispatchSizes(for: clarityABPipeline, width: hiDims.w, height: hiDims.h)
+            var abParams = SIMD4<Float>(0.28, Float(hiDims.w), Float(hiDims.h), 0)
+            encoder.setComputePipelineState(clarityABPipeline)
+            encoder.setTexture(hiA, index: 0)
+            encoder.setTexture(hiB, index: 1)
+            encoder.setBytes(&abParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+            encoder.dispatchThreadgroups(abDispatch.groups, threadsPerThreadgroup: abDispatch.threadsPerGroup)
+
+            runBlurPasses(texA: hiB, texB: hiA, width: hiDims.w, height: hiDims.h, radii: hiRadii)
+            highlightABTexture = hiB
+        }
+
         enum PostPass {
             case desharpen, clarity, mist, halation, grain, blind
         }
@@ -1079,6 +1355,7 @@ public final class RenderEngine: @unchecked Sendable {
         encoder.setTexture(curveTex, index: 2)
         encoder.setTexture(lutTex, index: 3)
         encoder.setTexture(leakFieldTexture, index: 4)
+        encoder.setTexture(highlightABTexture, index: 5)
         encoder.setBytes(&uniforms, length: MemoryLayout<ProcessUniforms>.stride, index: 0)
 
         encoder.dispatchThreadgroups(processDispatch.groups, threadsPerThreadgroup: processDispatch.threadsPerGroup)
@@ -1286,8 +1563,424 @@ public final class RenderEngine: @unchecked Sendable {
         cacheLock.lock()
         cachedCurveTexture = tex
         cachedCurves = curves
+        cachedBakedCurves = baked
         cacheLock.unlock()
         return tex
+    }
+
+    private func getOrBakeCurvesCPU(_ curves: ToneCurves) -> [SIMD4<Float>] {
+        cacheLock.lock()
+        if let cached = cachedBakedCurves, cachedCurves == curves {
+            cacheLock.unlock()
+            return cached
+        }
+        cacheLock.unlock()
+        return SplineCurve.bake(curves: curves, resolution: 1024)
+    }
+
+    // MARK: - Effective Pipeline Clipping Thresholds (O(1) CPU, Zero GPU Readback)
+
+    @inline(__always)
+    private static func linearToSRGBChannelCPU(_ c: Float) -> Float {
+        let a = abs(c)
+        let enc: Float = (a <= 0.0031308) ? (12.92 * a) : (1.055 * pow(a, 1.0 / 2.4) - 0.055)
+        return c < 0 ? -enc : enc
+    }
+
+    @inline(__always)
+    private static func linearToSRGBCPU(_ c: SIMD3<Float>) -> SIMD3<Float> {
+        SIMD3<Float>(
+            linearToSRGBChannelCPU(c.x),
+            linearToSRGBChannelCPU(c.y),
+            linearToSRGBChannelCPU(c.z)
+        )
+    }
+
+    @inline(__always)
+    private static func srgbToLinearChannelCPU(_ c: Float) -> Float {
+        let a = abs(c)
+        let lin: Float = (a <= 0.04045) ? (a / 12.92) : pow((a + 0.055) / 1.055, 2.4)
+        return c < 0 ? -lin : lin
+    }
+
+    @inline(__always)
+    private static func srgbToLinearCPU(_ c: SIMD3<Float>) -> SIMD3<Float> {
+        SIMD3<Float>(
+            srgbToLinearChannelCPU(c.x),
+            srgbToLinearChannelCPU(c.y),
+            srgbToLinearChannelCPU(c.z)
+        )
+    }
+
+    @inline(__always)
+    private static func linearSRGBToP3CPU(_ c: SIMD3<Float>) -> SIMD3<Float> {
+        SIMD3<Float>(
+            0.822462 * c.x + 0.177538 * c.y,
+            0.033194 * c.x + 0.966806 * c.y,
+            0.017083 * c.x + 0.072397 * c.y + 0.910520 * c.z
+        )
+    }
+
+    @inline(__always)
+    private static func linearP3ToSRGBCPU(_ c: SIMD3<Float>) -> SIMD3<Float> {
+        SIMD3<Float>(
+            1.224940 * c.x - 0.224940 * c.y,
+            -0.042057 * c.x + 1.042057 * c.y,
+            -0.019638 * c.x - 0.078636 * c.y + 1.098274 * c.z
+        )
+    }
+
+    @inline(__always)
+    private static func smoothstepCPU(_ edge0: Float, _ edge1: Float, _ x: Float) -> Float {
+        let span = max(edge1 - edge0, 1e-6)
+        let t = max(0.0, min(1.0, (x - edge0) / span))
+        return t * t * (3.0 - 2.0 * t)
+    }
+
+    @inline(__always)
+    private static func toActiveGamutCPU(_ extSRGB: SIMD3<Float>, useWideGamutP3: Bool) -> SIMD3<Float> {
+        if useWideGamutP3 {
+            let p3Lin = simd_clamp(
+                linearSRGBToP3CPU(srgbToLinearCPU(extSRGB)),
+                SIMD3<Float>(repeating: 0),
+                SIMD3<Float>(repeating: 1)
+            )
+            return simd_clamp(linearToSRGBCPU(p3Lin), SIMD3<Float>(repeating: 0), SIMD3<Float>(repeating: 1))
+        }
+        return simd_clamp(extSRGB, SIMD3<Float>(repeating: 0), SIMD3<Float>(repeating: 1))
+    }
+
+    @inline(__always)
+    private static func hdFilmicChannelCPU(_ x: Float, p: Float, q: Float, W: Float, k: Float, scale: Float) -> Float {
+        if x <= 1e-7 { return 0.0 }
+        let xc = max(1e-7, min(x, W))
+        let xp = pow(xc, p)
+        let denom = pow(pow(xp, q) + k, 1.0 / q)
+        return (scale * xp) / max(denom, 1e-6)
+    }
+
+    private static func applyFilmicToneMapCPU(
+        _ rgb: SIMD3<Float>,
+        p: Float,
+        q: Float,
+        W: Float,
+        k: Float,
+        scale: Float,
+        capKnee: Float
+    ) -> SIMD3<Float> {
+        let gamutFloor = simd_min(rgb, SIMD3<Float>(repeating: 0))
+        let pos = simd_max(rgb, SIMD3<Float>(repeating: 0))
+        let lumaW = SIMD3<Float>(0.2126, 0.7152, 0.0722)
+        let luma0 = simd_dot(pos, lumaW)
+        let thresh = SIMD3<Float>(max(luma0, 1.35), max(luma0, 1.35), max(luma0, 1.15))
+        let dSpill = simd_max(pos - thresh, SIMD3<Float>(repeating: 0))
+        let d2 = dSpill * dSpill
+        let eSpill = (d2 * dSpill) / (d2 + 0.85 * dSpill + SIMD3<Float>(repeating: 0.25))
+        let gGR = smoothstepCPU(0, max(0.35 * pos.y, 1e-4), max(pos.y - pos.x, 0))
+        let gBR = smoothstepCPU(0, max(0.35 * pos.z, 1e-4), max(pos.z - pos.x, 0))
+        let gRG = smoothstepCPU(0, max(0.35 * pos.x, 1e-4), max(pos.x - pos.y, 0))
+        let gBG = smoothstepCPU(0, max(0.35 * pos.z, 1e-4), max(pos.z - pos.y, 0))
+        let gRB = smoothstepCPU(0, max(0.35 * pos.x, 1e-4), max(pos.x - pos.z, 0))
+        let gGB = smoothstepCPU(0, max(0.35 * pos.y, 1e-4), max(pos.y - pos.z, 0))
+        let posEff = pos + SIMD3<Float>(
+            0.12 * eSpill.y * gGR + 0.24 * eSpill.z * gBR,
+            0.14 * eSpill.x * gRG + 0.30 * eSpill.z * gBG,
+            0.10 * eSpill.x * gRB + 0.14 * eSpill.y * gGB
+        )
+        let pc = SIMD3<Float>(
+            hdFilmicChannelCPU(posEff.x, p: p, q: q, W: W, k: k, scale: scale),
+            hdFilmicChannelCPU(posEff.y, p: p, q: q, W: W, k: k, scale: scale),
+            hdFilmicChannelCPU(posEff.z, p: p, q: q, W: W, k: k, scale: scale)
+        )
+        let luma = simd_dot(posEff, lumaW)
+        let lMapped = hdFilmicChannelCPU(luma, p: p, q: q, W: W, k: k, scale: scale)
+        let lScale: Float = luma > 1e-6 ? (lMapped / luma) : 0.0
+        let luRaw = posEff * lScale
+        let ones = SIMD3<Float>(repeating: 1)
+        let capSpan = max(1.0 - capKnee, 0.05)
+        let ex = simd_max(luRaw - SIMD3<Float>(repeating: capKnee), SIMD3<Float>(repeating: 0)) / capSpan
+        let exNum = ex * (ones + ex)
+        let exDen = ones + ex + ex * ex
+        let luCapped = simd_min(luRaw, SIMD3<Float>(repeating: capKnee)) + (exNum / exDen) * capSpan
+        let chromaGate = SIMD3<Float>(
+            smoothstepCPU(0, max(0.25 * posEff.x, 1e-4), posEff.x - luma),
+            smoothstepCPU(0, max(0.25 * posEff.y, 1e-4), posEff.y - luma),
+            smoothstepCPU(0, max(0.25 * posEff.z, 1e-4), posEff.z - luma)
+        )
+        let lu = luRaw + (luCapped - luRaw) * chromaGate
+        let hiEnd = max(W, 3.20)
+        let wLuma = 0.85 * smoothstepCPU(0.14, 0.44, luma) * (1.0 - smoothstepCPU(1.80, hiEnd, luma))
+        let mapped = pc + (lu - pc) * wLuma
+        let gamutScale = max(0.0, min(1.5, lScale * (1.0 - smoothstepCPU(0.85, 2.50, luma))))
+        return mapped + gamutFloor * gamutScale
+    }
+
+    private static func hslToRGBCPU(_ h: Float, _ s: Float, _ l: Float) -> SIMD3<Float> {
+        let c = (1.0 - abs(2.0 * l - 1.0)) * s
+        let hp = (h - floor(h)) * 6.0
+        let x = c * (1.0 - abs(hp.truncatingRemainder(dividingBy: 2.0) - 1.0))
+        let rgb: SIMD3<Float>
+        if hp < 1.0 { rgb = SIMD3<Float>(c, x, 0) }
+        else if hp < 2.0 { rgb = SIMD3<Float>(x, c, 0) }
+        else if hp < 3.0 { rgb = SIMD3<Float>(0, c, x) }
+        else if hp < 4.0 { rgb = SIMD3<Float>(0, x, c) }
+        else if hp < 5.0 { rgb = SIMD3<Float>(x, 0, c) }
+        else { rgb = SIMD3<Float>(c, 0, x) }
+        let m = l - 0.5 * c
+        return rgb + SIMD3<Float>(repeating: m)
+    }
+
+    /// Computes active-gamut shadow & highlight clipping thresholds anchored to the current pipeline's
+    /// true black floor (`E=0` + `lensCharacter` veil) and saturated paper-white ceiling (`E=8.0`),
+    /// tracing LUT, Contrast, Tone Curves, Split Toning, Film Fade, and `sRGB`/`Display P3` gamut in O(1) on CPU.
+    public func computeEffectiveClippingThresholds(
+        params: EditParameters,
+        lut: LUT3D?,
+        useWideGamutP3: Bool
+    ) -> ClippingThresholds {
+        let selectedStock = CuratedFilmCatalog.stock(for: params.filmLUT.selectedPresetID)
+        let isBWStock = selectedStock?.category == .blackAndWhite
+        let processCode: Float = selectedStock?.process.shaderCode ?? 0.0
+        let effectiveLUTIntensity: Float = isBWStock ? 1.0 : params.filmLUT.intensity
+        let hasLUT = (lut != nil) && (effectiveLUTIntensity > 1e-4)
+        let isHDRP3LUT = hasLUT && (((lut?.flags ?? 0) & 1) != 0)
+        let stockExposureEV: Float = (lut == nil) ? 0.0 : ((selectedStock?.exposureBiasEV ?? 0.0) * effectiveLUTIntensity)
+        let lensChar = max(0.0, min(1.0, params.lensCharacter))
+
+        let shoulderBlend: Float = (lut != nil) ? max(0.0, min(1.0, effectiveLUTIntensity)) : 0.0
+        let targetP: Float, targetQ: Float, targetW: Float, targetCap: Float
+        switch Int(processCode.rounded()) {
+        case 1:  targetP = 1.27; targetQ = 1.38; targetW = 6.5; targetCap = 0.82
+        case 2:  targetP = 1.26; targetQ = 1.36; targetW = 6.2; targetCap = 0.80
+        case 3:  targetP = 1.36; targetQ = 1.72; targetW = 3.9; targetCap = 0.90
+        case 4:  targetP = 1.31; targetQ = 1.48; targetW = 4.6; targetCap = 0.85
+        case 5:  targetP = 1.31; targetQ = 1.42; targetW = 6.4; targetCap = 0.82
+        default: targetP = 1.38; targetQ = 1.45; targetW = 5.5; targetCap = 0.86
+        }
+        let filmP = 1.38 + (targetP - 1.38) * shoulderBlend
+        let filmQ = 1.45 + (targetQ - 1.45) * shoulderBlend
+        let filmW = 5.50 + (targetW - 5.50) * shoulderBlend
+        let filmCap = 0.86 + (targetCap - 0.86) * shoulderBlend
+        let pq = Double(filmP) * Double(filmQ)
+        let u0q = pow(0.18, pq)
+        let uWq = pow(Double(filmW), pq)
+        let m0q = pow(0.18, Double(filmQ))
+        let filmK = Float((1.0 - m0q) / max(m0q / u0q - 1.0 / uWq, 1e-5))
+        let filmScale = Float(pow(1.0 + Double(filmK) / uWq, 1.0 / Double(filmQ)))
+
+        let bakedCurves = getOrBakeCurvesCPU(params.curves)
+        let lumaW = SIMD3<Float>(0.2126, 0.7152, 0.0722)
+
+        @inline(__always)
+        func sampleCurve(_ x: Float, channel: Int) -> Float {
+            let clamped = max(0.0, min(1.0, x))
+            let pos = clamped * 1023.0
+            let i0 = min(1023, Int(pos))
+            let i1 = min(1023, i0 + 1)
+            let f = pos - Float(i0)
+            return bakedCurves[i0][channel] * (1.0 - f) + bakedCurves[i1][channel] * f
+        }
+
+        func evalEndpoint(_ linearIn: SIMD3<Float>) -> SIMD3<Float> {
+            var rgb = linearIn
+            // Uncoated lens veiling pedestal (matches blix_process)
+            if lensChar > 1e-4 {
+                let veilTint = isBWStock ? SIMD3<Float>(repeating: 1.0) : SIMD3<Float>(1.04, 1.00, 0.92)
+                rgb += (0.0010 * lensChar) * veilTint
+            }
+
+            let rgbBase = Self.applyFilmicToneMapCPU(rgb, p: filmP, q: filmQ, W: filmW, k: filmK, scale: filmScale, capKnee: filmCap)
+
+            if isHDRP3LUT, let lut = lut {
+                let hdrWhite: Float = 8.0
+                let p3Scene = Self.linearSRGBToP3CPU(rgb)
+                let p3Neg = simd_min(p3Scene, SIMD3<Float>(repeating: 0))
+                let p3Pos = simd_clamp(p3Scene, SIMD3<Float>(repeating: 0), SIMD3<Float>(repeating: hdrWhite))
+                let normFactor = (hdrWhite + 0.18) / hdrWhite
+                let rP3 = simd_clamp((p3Pos / (p3Pos + SIMD3<Float>(repeating: 0.18))) * normFactor, SIMD3<Float>(repeating: 0), SIMD3<Float>(repeating: 1))
+                let uP3 = SIMD3<Float>(
+                    p3Pos.x <= 1e-7 ? 0 : pow(max(rP3.x, 1e-7), 0.65),
+                    p3Pos.y <= 1e-7 ? 0 : pow(max(rP3.y, 1e-7), 0.65),
+                    p3Pos.z <= 1e-7 ? 0 : pow(max(rP3.z, 1e-7), 0.65)
+                )
+                let lutP3SRGB = simd_clamp(lut.sampleTetrahedral(uP3), SIMD3<Float>(repeating: 0), SIMD3<Float>(repeating: 1))
+                var lutP3Lin = Self.srgbToLinearCPU(lutP3SRGB)
+                if !isBWStock {
+                    let p3Weights = SIMD3<Float>(0.228975, 0.691739, 0.079286)
+                    let p3LumaIn = simd_dot(p3Pos, p3Weights)
+                    let p3LumaOut = simd_dot(lutP3Lin, p3Weights)
+                    var negScale: Float = p3LumaIn > 1e-5 ? max(0.0, min(1.5, p3LumaOut / p3LumaIn)) : 1.0
+                    negScale *= (1.0 - Self.smoothstepCPU(0.85, 2.50, p3LumaIn))
+                    lutP3Lin += p3Neg * (0.75 * negScale)
+                }
+                var rgbLUTLin = Self.linearP3ToSRGBCPU(lutP3Lin)
+                if isBWStock {
+                    let bwY = max(0.0, min(1.0, simd_dot(rgbLUTLin, lumaW)))
+                    rgbLUTLin = SIMD3<Float>(repeating: bwY)
+                }
+                rgb = isBWStock ? rgbLUTLin : (rgbBase + (rgbLUTLin - rgbBase) * effectiveLUTIntensity)
+            } else {
+                rgb = rgbBase
+            }
+
+            // Print-Paper Grade Contrast (0.0 / 0.18 / 1.0 three-point Mobius S-curve)
+            let contrast = params.contrast
+            if abs(contrast) > 1e-4 {
+                let gamutFloor = simd_min(rgb, SIMD3<Float>(repeating: 0))
+                let cLuma = max(simd_dot(rgb, lumaW), 1e-5)
+                var newLuma = cLuma
+                var lumaScale: Float = 1.0
+                if cLuma < 1.0 {
+                    let uOdds = max(0.0, min(1.0, (0.82 * cLuma) / max(0.82 * cLuma + 0.18 * (1.0 - cLuma), 1e-5)))
+                    let kC = exp2(contrast * 0.75)
+                    let uC: Float = (uOdds < 0.5)
+                        ? (0.5 * pow(max(2.0 * uOdds, 1e-7), kC))
+                        : (1.0 - 0.5 * pow(max(2.0 * (1.0 - uOdds), 1e-7), kC))
+                    newLuma = (0.18 * uC) / max(0.82 * (1.0 - uC) + 0.18 * uC, 1e-5)
+                    lumaScale = newLuma / cLuma
+                }
+                rgb *= lumaScale
+                let cSat = 1.0 + contrast * 0.10
+                let minAllowed = simd_min(gamutFloor * lumaScale * max(cSat, 1.0), SIMD3<Float>(repeating: 0))
+                rgb = simd_max(SIMD3<Float>(repeating: newLuma) + (rgb - SIMD3<Float>(repeating: newLuma)) * cSat, minAllowed)
+            }
+
+            // Per-stock middle-gray exposure calibration
+            if abs(stockExposureEV) > 1e-4 {
+                let gamutFloorS = simd_min(rgb, SIMD3<Float>(repeating: 0))
+                let posS = simd_max(rgb, SIMD3<Float>(repeating: 0))
+                let sLuma = max(simd_dot(posS, lumaW), 1e-5)
+                let maxChS = max(posS.x, max(posS.y, posS.z))
+                let targetMid = max(0.04, min(0.55, 0.18 * exp2(stockExposureEV)))
+                let aMid = (0.82 * targetMid) / max(0.18 * (1.0 - targetMid), 1e-4)
+                let anchorSig = (aMid > 1.0) ? max(sLuma, maxChS) : (sLuma + (maxChS - sLuma) * 0.65)
+                let aEff = aMid + (1.0 - aMid) * Self.smoothstepCPU(0.68, 1.0, anchorSig)
+                let mappedLuma = (aEff * sLuma) / max(1.0 + (aEff - 1.0) * sLuma, 1e-4)
+                let scaleS = mappedLuma / sLuma
+                rgb = simd_max(rgb * scaleS, simd_min(gamutFloorS * scaleS, SIMD3<Float>(repeating: 0)))
+            }
+
+            // Saturation
+            let sat = 1.0 + params.saturation
+            if abs(params.saturation) > 1e-4 {
+                let gamutFloor = simd_min(rgb, SIMD3<Float>(repeating: 0))
+                let minCh = min(rgb.x, min(rgb.y, rgb.z))
+                let lumaSat = simd_dot(rgb, lumaW)
+                var effSat = sat
+                if sat > 1.0 {
+                    let maxCh = max(rgb.x, max(rgb.y, rgb.z))
+                    let curSat: Float = maxCh > 1e-4 ? max(0.0, min(1.0, (maxCh - max(minCh, 0.0)) / maxCh)) : 0.0
+                    effSat = 1.0 + (sat - 1.0) * (1.0 - 0.55 * curSat * curSat)
+                }
+                var boosted = SIMD3<Float>(repeating: lumaSat) + (rgb - SIMD3<Float>(repeating: lumaSat)) * effSat
+                let minB = min(boosted.x, min(boosted.y, boosted.z))
+                if minCh >= 0.0 && minB < 0.0 && lumaSat > 1e-5 {
+                    let safeScale = lumaSat / max(lumaSat - minB, 1e-5)
+                    boosted = SIMD3<Float>(repeating: lumaSat) + (boosted - SIMD3<Float>(repeating: lumaSat)) * safeScale
+                }
+                rgb = simd_max(boosted, simd_max(gamutFloor * 1.15, SIMD3<Float>(repeating: -0.5)))
+            }
+
+            // Extended sRGB + 1D Tone Curves
+            let srgbFull = simd_clamp(Self.linearToSRGBCPU(rgb), SIMD3<Float>(repeating: -0.5), SIMD3<Float>(repeating: 1.25))
+            let srgbClamped = simd_clamp(srgbFull, SIMD3<Float>(repeating: 0), SIMD3<Float>(repeating: 1))
+            let gamutDelta = srgbFull - srgbClamped
+            let mR = sampleCurve(srgbClamped.x, channel: 3)
+            let mG = sampleCurve(srgbClamped.y, channel: 3)
+            let mB = sampleCurve(srgbClamped.z, channel: 3)
+            var srgb = SIMD3<Float>(
+                sampleCurve(mR, channel: 0),
+                sampleCurve(mG, channel: 1),
+                sampleCurve(mB, channel: 2)
+            ) + gamutDelta
+
+            // flags == 0 Display-Referred sRGB LUT (or B&W clamp on flags == 1)
+            if isHDRP3LUT {
+                if isBWStock {
+                    let bwMono = max(0.0, min(1.0, simd_dot(simd_clamp(srgb, SIMD3<Float>(repeating: 0), SIMD3<Float>(repeating: 1)), lumaW)))
+                    srgb = SIMD3<Float>(repeating: bwMono)
+                }
+            } else if hasLUT, let lut = lut {
+                let srgbIn = simd_clamp(srgb, SIMD3<Float>(repeating: 0), SIMD3<Float>(repeating: 1))
+                let preLUTDelta = srgb - srgbIn
+                var lutIn = srgbIn
+                switch params.filmLUT.inputSpace {
+                case .sRGB:
+                    break
+                case .rec709:
+                    let lin = simd_max(Self.srgbToLinearCPU(srgbIn), SIMD3<Float>(repeating: 0))
+                    func r709(_ c: Float) -> Float { c < 0.018 ? (4.5 * c) : (1.099 * pow(c, 0.45) - 0.099) }
+                    lutIn = SIMD3<Float>(r709(lin.x), r709(lin.y), r709(lin.z))
+                case .cineonLog:
+                    let lin = simd_max(Self.srgbToLinearCPU(srgbIn), SIMD3<Float>(repeating: 0))
+                    func clog(_ c: Float) -> Float { max(0.0, min(1.0, (685.0 + 300.0 * log10(max(c, 1e-5) * (1.0 - 0.0108) + 0.0108)) / 1023.0)) }
+                    lutIn = SIMD3<Float>(clog(lin.x), clog(lin.y), clog(lin.z))
+                case .linear:
+                    lutIn = Self.srgbToLinearCPU(srgbIn)
+                }
+                let lutOut = simd_clamp(lut.sampleTetrahedral(lutIn), SIMD3<Float>(repeating: 0), SIMD3<Float>(repeating: 1))
+                if isBWStock {
+                    srgb = lutOut
+                } else {
+                    let targetSRGB = lutOut + preLUTDelta * 0.75
+                    srgb = srgb + (targetSRGB - srgb) * effectiveLUTIntensity
+                }
+            }
+
+            // Split Toning
+            let shSat = params.splitToning.shadowSaturation
+            let hiSat = params.splitToning.highlightSaturation
+            if shSat > 1e-4 || hiSat > 1e-4 {
+                let stClamped = simd_clamp(srgb, SIMD3<Float>(repeating: 0), SIMD3<Float>(repeating: 1))
+                let pLuma = simd_dot(stClamped, lumaW)
+                let pivot = max(0.1, min(0.9, 0.5 - params.splitToning.balance * 0.35))
+                let shWeight = max(0.0, min(1.0, (pivot - pLuma) / pivot))
+                let hiWeight = max(0.0, min(1.0, (pLuma - pivot) / (1.0 - pivot)))
+                let blackGuard = Self.smoothstepCPU(0.0, 0.10, pLuma)
+                let whiteGuard = 1.0 - Self.smoothstepCPU(0.90, 1.0, pLuma)
+                var shColor = Self.hslToRGBCPU(params.splitToning.shadowHue, 1.0, 0.5) - SIMD3<Float>(repeating: 0.5)
+                var hiColor = Self.hslToRGBCPU(params.splitToning.highlightHue, 1.0, 0.5) - SIMD3<Float>(repeating: 0.5)
+                shColor -= SIMD3<Float>(repeating: simd_dot(shColor, lumaW))
+                hiColor -= SIMD3<Float>(repeating: simd_dot(hiColor, lumaW))
+                let stDelta = shColor * (shSat * 0.42 * shWeight * shWeight * blackGuard)
+                    + hiColor * (hiSat * 0.42 * hiWeight * hiWeight * whiteGuard)
+                let minFloor = simd_min(srgb, SIMD3<Float>(repeating: 0))
+                let maxCeil = simd_max(srgb, SIMD3<Float>(repeating: 1))
+                srgb = simd_clamp(srgb + stDelta, minFloor, maxCeil)
+            }
+
+            // Film Fade
+            let fade = params.fade
+            if fade > 1e-4 {
+                let fLuma = max(0.0, min(1.0, simd_dot(srgb, lumaW)))
+                let lift = fade * 0.14
+                let toe = max(1.0 - fLuma / 0.48, 0.0)
+                let toe2 = toe * toe
+                let matteMix = fade * toe2 * 0.28
+                let matteRGB = srgb + (SIMD3<Float>(repeating: fLuma) - srgb) * matteMix
+                let minFloor = simd_min(srgb, SIMD3<Float>(repeating: 0))
+                let maxCeil = simd_max(srgb, SIMD3<Float>(repeating: 1))
+                srgb = simd_clamp(matteRGB + SIMD3<Float>(repeating: lift * toe2), minFloor, maxCeil)
+            }
+
+            return Self.toActiveGamutCPU(srgb, useWideGamutP3: useWideGamutP3)
+        }
+
+        let bEff = evalEndpoint(SIMD3<Float>(0, 0, 0))
+        let wEff = evalEndpoint(SIMD3<Float>(8.0, 8.0, 8.0))
+
+        let hiThresh = simd_clamp(
+            simd_min(SIMD3<Float>(repeating: 0.980), wEff - SIMD3<Float>(repeating: 0.020)),
+            SIMD3<Float>(repeating: 0.10),
+            SIMD3<Float>(repeating: 0.980)
+        )
+        let shRaw = simd_clamp(
+            bEff + SIMD3<Float>(repeating: 0.006),
+            SIMD3<Float>(repeating: 0.005),
+            SIMD3<Float>(repeating: 0.90)
+        )
+        let shThresh = simd_min(shRaw, hiThresh - SIMD3<Float>(repeating: 0.02))
+        return ClippingThresholds(shadow: shThresh, highlight: hiThresh)
     }
 
     private func getOrBuildLUTTexture(lut: LUT3D) throws -> MTLTexture {
@@ -1333,7 +2026,12 @@ public final class RenderEngine: @unchecked Sendable {
 
     // MARK: - Real-Time Histogram
 
-    public func computeHistogram(from texture: MTLTexture, bins: Int = 128) -> HistogramData {
+    public func computeHistogram(
+        from texture: MTLTexture,
+        bins: Int = 128,
+        thresholds: ClippingThresholds = .standard,
+        useWideGamutP3: Bool = false
+    ) -> HistogramData {
         guard (texture.storageMode == .shared || texture.storageMode == .managed), texture.pixelFormat == .rgba16Float else {
             return .empty
         }
@@ -1355,27 +2053,44 @@ public final class RenderEngine: @unchecked Sendable {
         var bBins = [Int](repeating: 0, count: bins)
         var lBins = [Int](repeating: 0, count: bins)
 
-        // Stride to sample ~40,000 pixels for smooth 128-bin curves with instant responsiveness
-        let pixelStride = max(1, totalPixels / 40000)
+        // Stride to sample ~76,800 pixels matching GPU 320x240 blix_histogram grid density
+        let pixelStride = max(1, totalPixels / 76_800)
         let maxIdx = bins - 1
         var sampled = 0
-        var shadowClipCount = 0
-        var hiClipCount = 0
+        var clipCounts = HistogramClipCounts()
+        let shThr = thresholds.shadow
+        let hiThr = thresholds.highlight
 
         for p in stride(from: 0, to: totalPixels, by: pixelStride) {
             let base = p * 4
-            let r = max(0, min(1, HalfFloat.toFloat(pixels[base])))
-            let g = max(0, min(1, HalfFloat.toFloat(pixels[base + 1])))
-            let b = max(0, min(1, HalfFloat.toFloat(pixels[base + 2])))
-            let l = 0.2126 * r + 0.7152 * g + 0.0722 * b
+            let raw = SIMD3<Float>(
+                HalfFloat.toFloat(pixels[base]),
+                HalfFloat.toFloat(pixels[base + 1]),
+                HalfFloat.toFloat(pixels[base + 2])
+            )
+            let rgb = Self.toActiveGamutCPU(raw, useWideGamutP3: useWideGamutP3)
+            let l: Float = useWideGamutP3
+                ? (0.228975 * rgb.x + 0.691739 * rgb.y + 0.079286 * rgb.z)
+                : (0.2126 * rgb.x + 0.7152 * rgb.y + 0.0722 * rgb.z)
 
-            rBins[min(maxIdx, Int(r * Float(bins)))] += 1
-            gBins[min(maxIdx, Int(g * Float(bins)))] += 1
-            bBins[min(maxIdx, Int(b * Float(bins)))] += 1
+            rBins[min(maxIdx, Int(rgb.x * Float(bins)))] += 1
+            gBins[min(maxIdx, Int(rgb.y * Float(bins)))] += 1
+            bBins[min(maxIdx, Int(rgb.z * Float(bins)))] += 1
             lBins[min(maxIdx, Int(l * Float(bins)))] += 1
 
-            if l <= 0.005 { shadowClipCount += 1 }
-            if l >= 0.995 { hiClipCount += 1 }
+            if rgb.x <= shThr.x && rgb.y <= shThr.y && rgb.z <= shThr.z {
+                clipCounts.shAll += 1
+            }
+            let hiR = rgb.x >= hiThr.x
+            let hiG = rgb.y >= hiThr.y
+            let hiB = rgb.z >= hiThr.z
+            if hiR || hiG || hiB {
+                clipCounts.hiAny += 1
+                if hiR && hiG && hiB { clipCounts.hiAll += 1 }
+                if hiR { clipCounts.hiR += 1 }
+                if hiG { clipCounts.hiG += 1 }
+                if hiB { clipCounts.hiB += 1 }
+            }
             sampled += 1
         }
 
@@ -1384,9 +2099,10 @@ public final class RenderEngine: @unchecked Sendable {
             gBins: gBins,
             bBins: bBins,
             lBins: lBins,
-            shadowClipCount: shadowClipCount,
-            hiClipCount: hiClipCount,
-            sampledTotal: sampled
+            clipCounts: clipCounts,
+            sampledTotal: sampled,
+            thresholds: thresholds,
+            isWideGamutP3: useWideGamutP3
         )
     }
 }

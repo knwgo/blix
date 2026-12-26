@@ -159,6 +159,12 @@ struct BlixApp: App {
                 .keyboardShortcut("z", modifiers: [])
                 .disabled(viewModel.metadata == nil && !(viewModel.workspaceMode == .contactSheet && viewModel.isLoupeMode))
 
+                Button(settings.t(.toggleClippingWarnings)) {
+                    viewModel.toggleClippingWarnings()
+                }
+                .keyboardShortcut("j", modifiers: [])
+                .disabled(viewModel.workspaceMode != .darkroom || viewModel.metadata == nil || viewModel.isCropping)
+
                 Divider()
 
                 Button(settings.t(.pickAction)) {

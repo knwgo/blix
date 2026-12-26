@@ -215,6 +215,9 @@ struct MetalCanvasView: NSViewRepresentable {
     let renderEngine: RenderEngine?
     let isLinearSource: Bool
     var useWideGamutP3: Bool = false
+    var showShadowClipping: Bool = false
+    var showHighlightClipping: Bool = false
+    var clippingThresholds: ClippingThresholds = .standard
     @Binding var zoomScale: CGFloat
     @Binding var panOffset: CGSize
     let isInteractive: Bool
@@ -315,6 +318,9 @@ struct MetalCanvasView: NSViewRepresentable {
             || coord.lastTextureID != textureID
             || coord.lastIsLinearSource != isLinearSource
             || coord.lastUseWideGamutP3 != useWideGamutP3
+            || coord.lastShowShadowClipping != showShadowClipping
+            || coord.lastShowHighlightClipping != showHighlightClipping
+            || coord.lastClippingThresholds != clippingThresholds
             || coord.lastZoomScale != zoomScale
             || coord.lastPanOffset != panOffset
             || coord.lastIsLoupeActive != effectiveLoupeActive
@@ -327,6 +333,9 @@ struct MetalCanvasView: NSViewRepresentable {
         coord.texture = texture
         coord.isLinearSource = isLinearSource
         coord.useWideGamutP3 = useWideGamutP3
+        coord.showShadowClipping = showShadowClipping
+        coord.showHighlightClipping = showHighlightClipping
+        coord.clippingThresholds = clippingThresholds
         coord.zoomScale = zoomScale
         coord.panOffset = panOffset
         coord.isLoupeActive = effectiveLoupeActive
@@ -348,6 +357,9 @@ struct MetalCanvasView: NSViewRepresentable {
             coord.lastTextureID = textureID
             coord.lastIsLinearSource = isLinearSource
             coord.lastUseWideGamutP3 = useWideGamutP3
+            coord.lastShowShadowClipping = showShadowClipping
+            coord.lastShowHighlightClipping = showHighlightClipping
+            coord.lastClippingThresholds = clippingThresholds
             coord.lastZoomScale = zoomScale
             coord.lastPanOffset = panOffset
             coord.lastIsLoupeActive = effectiveLoupeActive
@@ -362,6 +374,9 @@ struct MetalCanvasView: NSViewRepresentable {
         var texture: MTLTexture?
         var isLinearSource: Bool = false
         var useWideGamutP3: Bool = false
+        var showShadowClipping: Bool = false
+        var showHighlightClipping: Bool = false
+        var clippingThresholds: ClippingThresholds = .standard
         var zoomScale: CGFloat = 1.0
         var panOffset: CGSize = .zero
         var isLoupeActive: Bool = false
@@ -372,6 +387,9 @@ struct MetalCanvasView: NSViewRepresentable {
         var lastTextureID: ObjectIdentifier?
         var lastIsLinearSource: Bool = false
         var lastUseWideGamutP3: Bool = false
+        var lastShowShadowClipping: Bool = false
+        var lastShowHighlightClipping: Bool = false
+        var lastClippingThresholds: ClippingThresholds = .standard
         var lastZoomScale: CGFloat = 1.0
         var lastPanOffset: CGSize = .zero
         var lastIsLoupeActive: Bool = false
@@ -483,11 +501,20 @@ struct MetalCanvasView: NSViewRepresentable {
                 let centerPxY = (boundsH - Float(pt.y)) * backingY
                 let radiusPx = Float(loupeRadiusPt) * backingX
 
+                let shT = clippingThresholds.shadow
+                let hiT = clippingThresholds.highlight
                 var fragUniforms = DisplayFragmentUniforms(
-                    flags: SIMD4<Float>(isLinearSource ? 1.0 : 0.0, useWideGamutP3 ? 1.0 : 0.0, 0, 0),
+                    flags: SIMD4<Float>(
+                        isLinearSource ? 1.0 : 0.0,
+                        useWideGamutP3 ? 1.0 : 0.0,
+                        showShadowClipping ? 1.0 : 0.0,
+                        showHighlightClipping ? 1.0 : 0.0
+                    ),
                     viewTransform: vt,
                     loupe0: SIMD4<Float>(centerPxX, centerPxY, radiusPx, Float(loupeMagnification.factor)),
-                    loupe1: SIMD4<Float>(loupeActiveNow ? 1.0 : 0.0, viewW, viewH, 0)
+                    loupe1: SIMD4<Float>(loupeActiveNow ? 1.0 : 0.0, viewW, viewH, 0),
+                    shadowThresholds: SIMD4<Float>(shT.x, shT.y, shT.z, 0),
+                    highlightThresholds: SIMD4<Float>(hiT.x, hiT.y, hiT.z, 0)
                 )
 
                 encoder.setRenderPipelineState(engine.wideGamutDisplayPipeline)

@@ -59,7 +59,9 @@ enum L10n {
         case catalogSection, clearCatalogCache, cacheClearedMsg
         case grainNone, grainFine100, grainWarm200, grainClassic400, grainCoarse800, grainNight1600, grainMono100, grainMono400, grainMono1600
         case aspectOriginal, aspectFree, aspect3x2, aspect4x3, aspect1x1, aspect4x5, aspect16x9
-        case menuWorkspace, menuDarkroom, toggleLoupeZoom, opticalLoupe, opticalLoupeHint
+        case menuWorkspace, menuDarkroom, toggleLoupeZoom, opticalLoupe, opticalLoupeHint, toggleClippingWarnings
+        case shadowClippingTitle, shadowClippingNone, highlightClippingTitle, highlightChannelOverflowTitle, highlightClippingNone
+        case clippingToggleHint, clippingActiveHint
         case lightTableBacklight, lightTableBacklightHint, lightTableShowDeveloped, lightTableShowOriginal
         case activeRollsTitle, addRoll, rescanRoll, renameRoll, finishRoll, rollOffline, rollOfflineHint, renameRollPrompt
         case cleanRejectedBtn, rejectReviewTitle, rejectReviewNotice, rescuePhoto, moveToTrashAction, confirmTrashTitle, confirmTrashBtn, allRejectedRescued, toggleSidebar
@@ -87,6 +89,14 @@ enum L10n {
         .toggleLoupeZoom: ("开关光学观片镜", "Toggle Optical Loupe"),
         .opticalLoupe: ("观片镜", "Optical Loupe"),
         .opticalLoupeHint: ("按 Z 开关观片镜 · 滚轮切换倍率", "Press Z to toggle Loupe · Scroll to change magnification"),
+        .toggleClippingWarnings: ("开关死黑 / 死白提示", "Toggle Clipping Warnings"),
+        .shadowClippingTitle: ("阴影死黑", "Shadow Clipping"),
+        .shadowClippingNone: ("无阴影死黑", "No Shadow Clipping"),
+        .highlightClippingTitle: ("高光死白", "Highlight Clipping"),
+        .highlightChannelOverflowTitle: ("高光通道溢出", "Highlight Channel Clipping"),
+        .highlightClippingNone: ("无高光死白", "No Highlight Clipping"),
+        .clippingToggleHint: ("点击或按 J 显示画布提示", "Click or press J to show canvas overlay"),
+        .clippingActiveHint: ("画布提示已开启 · 点击或按 J 关闭", "Canvas overlay active · Click or press J to hide"),
         .lightTableBacklight: ("灯箱", "Light Table"),
         .lightTableBacklightHint: ("开关 5000K 灯箱背光", "Toggle 5000K Light Table Backlight"),
         .lightTableShowDeveloped: ("成片", "Developed"),

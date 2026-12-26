@@ -118,6 +118,10 @@ final class EditorViewModel: ObservableObject {
         didSet {
             if workspaceMode != oldValue {
                 resetLightTableZoom()
+                if workspaceMode != .darkroom {
+                    peekShadowClipping = false
+                    peekHighlightClipping = false
+                }
             }
             if workspaceMode == .contactSheet && isLoupeMode, let url = selectedItemURL {
                 loadLoupePreview(for: url)
@@ -227,6 +231,10 @@ final class EditorViewModel: ObservableObject {
     @Published var showExportSheet = false
     @Published var showSettingsSheet = false
     @Published var histogram: HistogramData?
+    @Published var showShadowClipping = false
+    @Published var showHighlightClipping = false
+    @Published var peekShadowClipping = false
+    @Published var peekHighlightClipping = false
     @Published var isUpgradingFullRes = false
     @Published var isFullResReady = false
     @Published private(set) var renderVersion: Int = 0
@@ -433,6 +441,61 @@ final class EditorViewModel: ObservableObject {
 
     var isDisplayingLinearFallback: Bool {
         fullResOutputTexture == nil && outputTexture == nil
+    }
+
+    var effectiveShowShadowClipping: Bool {
+        !isCropping && (showShadowClipping || peekShadowClipping)
+    }
+
+    var effectiveShowHighlightClipping: Bool {
+        !isCropping && (showHighlightClipping || peekHighlightClipping)
+    }
+
+    var activeClippingThresholds: ClippingThresholds {
+        if showBefore || isDisplayingLinearFallback {
+            return .standard
+        }
+        let useP3 = settings.darkroomCanvasGamut == .displayP3
+        if let hist = histogram, hist.isWideGamutP3 == useP3 {
+            return hist.thresholds
+        }
+        guard let engine = renderEngine else { return .standard }
+        return engine.computeEffectiveClippingThresholds(
+            params: params,
+            lut: activeLUT,
+            useWideGamutP3: useP3
+        )
+    }
+
+    func toggleClippingWarnings() {
+        guard workspaceMode == .darkroom, metadata != nil, !isCropping else { return }
+        if NSApp.keyWindow?.firstResponder is NSTextView { return }
+        if showShadowClipping || showHighlightClipping {
+            showShadowClipping = false
+            showHighlightClipping = false
+            peekShadowClipping = false
+            peekHighlightClipping = false
+        } else {
+            showShadowClipping = true
+            showHighlightClipping = true
+        }
+        BlixFeedback.shared.play(.loupeClick)
+    }
+
+    func toggleShadowClipping() {
+        showShadowClipping.toggle()
+        if !showShadowClipping {
+            peekShadowClipping = false
+        }
+        BlixFeedback.shared.play(.loupeClick)
+    }
+
+    func toggleHighlightClipping() {
+        showHighlightClipping.toggle()
+        if !showHighlightClipping {
+            peekHighlightClipping = false
+        }
+        BlixFeedback.shared.play(.loupeClick)
     }
 
     init(settings: AppSettings) {
@@ -2240,13 +2303,15 @@ final class EditorViewModel: ObservableObject {
         let physics = settings.grainPhysics
 
         let grainSeed = currentActiveURL.map { RenderEngine.grainSeed(for: $0) } ?? 0
+        let useWideGamutP3 = settings.darkroomCanvasGamut == .displayP3
 
         engine.renderPreviewAsync(
             source: source,
             params: effectiveParams,
             lut: lut,
             grainPhysics: physics,
-            grainSeed: grainSeed
+            grainSeed: grainSeed,
+            useWideGamutP3: useWideGamutP3
         ) { result in
             Task { @MainActor [weak self] in
                 guard let self = self else { return }

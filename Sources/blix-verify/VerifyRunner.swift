@@ -1854,6 +1854,8 @@ struct VerifyRunner {
             try check(out.width == 256 && out.height == 256, "Synthetic Metal GPU render")
             print("[PASS] 11. Metal GPU render (synthetic texture; no sample RAW in workspace)")
             try runDualTrackSensitometryAndP3Verify(catalog: catalog)
+            try runClippingDetectionAndOverlayVerify(catalog: catalog)
+            try runGuidedHighlightRolloffVerify(catalog: catalog)
             print("=== All checks passed! ===")
             return
         }
@@ -2073,6 +2075,8 @@ struct VerifyRunner {
         }
 
         try runDualTrackSensitometryAndP3Verify(catalog: catalog)
+        try runClippingDetectionAndOverlayVerify(catalog: catalog)
+        try runGuidedHighlightRolloffVerify(catalog: catalog)
         print("=== All checks passed! ===")
     }
 
@@ -3150,6 +3154,600 @@ struct VerifyRunner {
             ))
         }
 
+        // 12h-9. All-70 (67 .dlut + 3 built-in) Neutral-Gray Per-Channel Monotonicity & Highlight Slope Continuity Gate
+        try verifyDLUTMonotonicityAndSlopeContinuity(catalog: catalog)
+
         print("[PASS] 12. Hybrid Empirical-Spectral 70-Stock flags=1 Display P3 HDR Engine, One-Click Film Soul, De-Digital Optics, Wide-Gamut P3 Display & Codable Safety")
+    }
+
+    static func verifyDLUTMonotonicityAndSlopeContinuity(catalog: CuratedFilmCatalog) throws {
+        func srgbToLin(_ c: Double) -> Double {
+            let a = abs(c)
+            let lin = (a <= 0.04045) ? (a / 12.92) : pow((a + 0.055) / 1.055, 2.4)
+            return (c < 0.0) ? -lin : lin
+        }
+        func linToSRGB(_ c: Double) -> Double {
+            let a = abs(c)
+            let enc = (a <= 0.0031308) ? (12.92 * a) : (1.055 * pow(a, 1.0 / 2.4) - 0.055)
+            return (c < 0.0) ? -enc : enc
+        }
+        let mP3ToSRGB = simd_double3x3(rows: [
+            SIMD3<Double>( 1.2249401, -0.2249401, 0.0),
+            SIMD3<Double>(-0.0420569,  1.0420569, 0.0),
+            SIMD3<Double>(-0.0196376, -0.0786360, 1.0982736)
+        ])
+        func evalGraySRGB(_ lut: LUT3D, _ e: Double) -> SIMD3<Double> {
+            let cp = min(max(e, 0.0), 8.0)
+            let u = cp <= 0.0 ? 0.0 : pow((cp / (cp + 0.18)) * (8.18 / 8.0), 0.65)
+            let sz = lut.size
+            let pos = u * Double(sz - 1)
+            let i0 = min(Int(floor(pos)), sz - 1)
+            let i1 = min(i0 + 1, sz - 1)
+            let f = pos - Double(i0)
+            let v0 = lut.data[i0 + i0 * sz + i0 * sz * sz]
+            let v1 = lut.data[i1 + i1 * sz + i1 * sz * sz]
+            let p3s = SIMD3<Double>(
+                Double(v0.x) * (1.0 - f) + Double(v1.x) * f,
+                Double(v0.y) * (1.0 - f) + Double(v1.y) * f,
+                Double(v0.z) * (1.0 - f) + Double(v1.z) * f
+            )
+            let sLin = mP3ToSRGB * SIMD3<Double>(srgbToLin(p3s.x), srgbToLin(p3s.y), srgbToLin(p3s.z))
+            return SIMD3<Double>(linToSRGB(sLin.x), linToSRGB(sLin.y), linToSRGB(sLin.z))
+        }
+
+        let refit20: Set<String> = [
+            "kodakVision3_50D", "fuji160c", "rolleiIR400",
+            "kodachrome25", "agfaUltra100", "provia100f", "agfavista200",
+            "ektachrome100", "kodachrome64", "astia100f", "agfaVista100",
+            "fujiNatura1600", "kodakEktachromeE100", "kodakUltramax400", "sensia100",
+            "kodakVericolor160", "elitechrome200", "agfaPrecisa100", "lomoXPro200", "fujiC200"
+        ]
+        var grayEs: [Double] = [0.0]
+        let nLog = 64
+        let eMin = 0.05, eMax = 8.0
+        for k in 0..<nLog {
+            let t = Double(k) / Double(nLog - 1)
+            grayEs.append(eMin * pow(eMax / eMin, t))
+        }
+        let lumaW = SIMD3<Double>(0.2126, 0.7152, 0.0722)
+
+        var checkedCount = 0
+        var worstStepAll = ("", 0.0)
+        var worstRatioAll = ("", 0.0)
+
+        for st in CuratedFilmCatalog.allStocks {
+            checkedCount += 1
+            let lut = try XCTUnwrapCompat(catalog.loadLUT(for: st.id), "Missing LUT for \(st.id)")
+            let pts = grayEs.map { evalGraySRGB(lut, $0) }
+            let lums = pts.map { simd_dot($0, lumaW) }
+
+            // Full-range E in [0..8.0] scalar luma monotonicity
+            var minLumaStep = Double.greatestFiniteMagnitude
+            for i in 1..<lums.count {
+                minLumaStep = min(minLumaStep, lums[i] - lums[i - 1])
+            }
+            try check(minLumaStep >= -0.0005,
+                      "12h-9 \(st.id) neutral-gray luma must be monotonic across E in [0..8.0] (minDeltaL=\(minLumaStep))")
+
+            // Per-channel monotonicity across E in [0.05..8.0]
+            var minChStep = Double.greatestFiniteMagnitude
+            var maxCumDrop = 0.0
+            var runMax = pts[1]
+            for i in 2..<pts.count {
+                let d = pts[i] - pts[i - 1]
+                minChStep = min(minChStep, min(d.x, min(d.y, d.z)))
+                runMax = simd_max(runMax, pts[i])
+                let drop = runMax - pts[i]
+                maxCumDrop = max(maxCumDrop, max(drop.x, max(drop.y, drop.z)))
+            }
+            let isRefit = refit20.contains(st.id)
+            let stepFloor = isRefit ? -0.0015 : -0.0035
+            let cumCeil = isRefit ? 0.0015 : 0.0055
+            try check(minChStep >= stepFloor && maxCumDrop <= cumCeil,
+                      "12h-9 \(st.id) per-channel neutral monotonicity failed (minStep=\(minChStep) >= \(stepFloor), cumDrop=\(maxCumDrop) <= \(cumCeil))")
+
+            // Highlight slope continuity: max dL/dEV in E in [0.72..1.35] vs pre-slope in E in [0.50..0.72]
+            let preIndices = grayEs.indices.filter { grayEs[$0] >= 0.50 && grayEs[$0] <= 0.72 }
+            let hiIndices = grayEs.indices.filter { grayEs[$0] >= 0.72 && grayEs[$0] <= 1.35 }
+            let preSlope = (lums[preIndices.last!] - lums[preIndices.first!]) / log2(grayEs[preIndices.last!] / grayEs[preIndices.first!])
+            var maxHiSlope = 0.0
+            for k in 0..<(hiIndices.count - 1) {
+                let i0 = hiIndices[k], i1 = hiIndices[k + 1]
+                let sl = (lums[i1] - lums[i0]) / log2(grayEs[i1] / grayEs[i0])
+                if sl > maxHiSlope { maxHiSlope = sl }
+            }
+            let slopeRatio = maxHiSlope / max(preSlope, 0.08)
+            let ratioCeil = isRefit ? 1.80 : 1.85
+            try check(slopeRatio <= ratioCeil,
+                      "12h-9 \(st.id) highlight slope cliff detected across E in [0.72..1.35] (ratio=\(slopeRatio) <= \(ratioCeil), pre=\(preSlope), hiMax=\(maxHiSlope))")
+
+            if minChStep < worstStepAll.1 { worstStepAll = (st.id, minChStep) }
+            if slopeRatio > worstRatioAll.1 { worstRatioAll = (st.id, slopeRatio) }
+        }
+        try check(checkedCount == 70, "12h-9 expected 70 catalog stocks (67 .dlut + 3 built-in), checked \(checkedCount)")
+        print(String(
+            format: "       [70-Stock Shoulder Continuity] Worst chStep=%@ (%.5f) | Worst slopeRatio=%@ (%.3fx <=1.85x)",
+            worstStepAll.0, worstStepAll.1, worstRatioAll.0, worstRatioAll.1
+        ))
+    }
+
+    // 13. Stock-Relative Gamut-Aware Clipping Detection, GPU/CPU Histogram Parity & Canvas Clipping Overlay
+    static func runClippingDetectionAndOverlayVerify(catalog: CuratedFilmCatalog) throws {
+        let engine = try RenderEngine()
+
+        func makeRGBATex(width: Int, height: Int, fill: (Int, Int) -> SIMD3<Float>) throws -> MTLTexture {
+            let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: width, height: height, mipmapped: false)
+            desc.usage = [.shaderRead]
+            desc.storageMode = engine.device.hasUnifiedMemory ? .shared : .managed
+            let tex = try XCTUnwrapCompat(engine.device.makeTexture(descriptor: desc))
+            var px = [UInt16](repeating: 0, count: width * height * 4)
+            let one = HalfFloat.toBits(1.0)
+            for y in 0..<height {
+                for x in 0..<width {
+                    let c = fill(x, y)
+                    let i = (y * width + x) * 4
+                    px[i] = HalfFloat.toBits(c.x)
+                    px[i + 1] = HalfFloat.toBits(c.y)
+                    px[i + 2] = HalfFloat.toBits(c.z)
+                    px[i + 3] = one
+                }
+            }
+            tex.replace(region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0, withBytes: px, bytesPerRow: width * 8)
+            return tex
+        }
+
+        func readPixel(_ tex: MTLTexture, x: Int, y: Int) -> SIMD3<Float> {
+            let w = tex.width, h = tex.height
+            var px = [UInt16](repeating: 0, count: w * h * 4)
+            tex.getBytes(&px, bytesPerRow: w * 8, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+            let i = (y * w + x) * 4
+            return SIMD3<Float>(HalfFloat.toFloat(px[i]), HalfFloat.toFloat(px[i + 1]), HalfFloat.toFloat(px[i + 2]))
+        }
+
+        func srgbToLin(_ c: Float) -> Float {
+            let a = abs(c)
+            let l: Float = (a <= 0.04045) ? (a / 12.92) : pow((a + 0.055) / 1.055, 2.4)
+            return c < 0 ? -l : l
+        }
+        func linToSRGB(_ c: Float) -> Float {
+            let a = abs(c)
+            let e: Float = (a <= 0.0031308) ? (12.92 * a) : (1.055 * pow(a, 1.0 / 2.4) - 0.055)
+            return c < 0 ? -e : e
+        }
+        func toActiveGamut(_ extSRGB: SIMD3<Float>, useP3: Bool) -> SIMD3<Float> {
+            if useP3 {
+                let lr = srgbToLin(extSRGB.x), lg = srgbToLin(extSRGB.y), lb = srgbToLin(extSRGB.z)
+                let pr = max(0, min(1, 0.822462 * lr + 0.177538 * lg))
+                let pg = max(0, min(1, 0.033194 * lr + 0.966806 * lg))
+                let pb = max(0, min(1, 0.017083 * lr + 0.072397 * lg + 0.910520 * lb))
+                return SIMD3<Float>(linToSRGB(pr), linToSRGB(pg), linToSRGB(pb))
+            }
+            return simd_clamp(extSRGB, SIMD3<Float>(repeating: 0), SIMD3<Float>(repeating: 1))
+        }
+
+        // 13a. computeEffectiveClippingThresholds matches GPU blix_process endpoints (<= 0.003)
+        let darkTex16 = try makeRGBATex(width: 16, height: 16) { _, _ in SIMD3<Float>(0, 0, 0) }
+        let whiteTex16 = try makeRGBATex(width: 16, height: 16) { _, _ in SIMD3<Float>(8.0, 8.0, 8.0) }
+
+        var liftedCurve = ToneCurves()
+        liftedCurve.master = [CurvePoint(x: 0.0, y: 0.12), CurvePoint(x: 1.0, y: 0.88)]
+
+        let endpointCases: [(String, String?, Float, ToneCurves)] = [
+            ("RAW", nil, 0.0, ToneCurves()),
+            ("RAW+Fade0.5", nil, 0.5, ToneCurves()),
+            ("RAW+Curve12-88", nil, 0.0, liftedCurve),
+            ("kodakGold200", "kodakGold200", 0.0, ToneCurves()),
+            ("portra400", "portra400", 0.0, ToneCurves()),
+            ("portra400+Fade0.5", "portra400", 0.5, ToneCurves()),
+            ("kodakVision3_250D", "kodakVision3_250D", 0.0, ToneCurves()),
+            ("kodakFunSaver800", "kodakFunSaver800", 0.0, ToneCurves()),
+            ("kodachrome25", "kodachrome25", 0.0, ToneCurves()),
+            ("kodakVision3_50D", "kodakVision3_50D", 0.0, ToneCurves())
+        ]
+
+        for useP3 in [false, true] {
+            for (label, stockID, fade, curves) in endpointCases {
+                var p = EditParameters()
+                if let sid = stockID, let stock = CuratedFilmCatalog.stock(for: sid) {
+                    p.filmLUT.selectedPresetID = sid
+                    p.filmLUT.intensity = 1.0
+                    p.lensCharacter = stock.characterRecipe.lensCharacter
+                }
+                p.fade = fade
+                p.curves = curves
+                let lut = stockID.flatMap { catalog.loadLUT(for: $0) }
+
+                let gpuDark = toActiveGamut(readPixel(try engine.render(source: darkTex16, params: p, lut: lut), x: 8, y: 8), useP3: useP3)
+                let gpuWhite = toActiveGamut(readPixel(try engine.render(source: whiteTex16, params: p, lut: lut), x: 8, y: 8), useP3: useP3)
+                let thr = engine.computeEffectiveClippingThresholds(params: p, lut: lut, useWideGamutP3: useP3)
+
+                let expHi = simd_clamp(simd_min(SIMD3<Float>(repeating: 0.980), gpuWhite - SIMD3<Float>(repeating: 0.020)), SIMD3<Float>(repeating: 0.10), SIMD3<Float>(repeating: 0.980))
+                let expSh = simd_min(simd_clamp(gpuDark + SIMD3<Float>(repeating: 0.006), SIMD3<Float>(repeating: 0.005), SIMD3<Float>(repeating: 0.90)), expHi - SIMD3<Float>(repeating: 0.02))
+
+                let maxShErr = max(abs(thr.shadow.x - expSh.x), max(abs(thr.shadow.y - expSh.y), abs(thr.shadow.z - expSh.z)))
+                let maxHiErr = max(abs(thr.highlight.x - expHi.x), max(abs(thr.highlight.y - expHi.y), abs(thr.highlight.z - expHi.z)))
+                try check(maxShErr <= 0.003 && maxHiErr <= 0.003,
+                          "13a \(label) (P3=\(useP3)) threshold parity failed: shErr=\(maxShErr) hiErr=\(maxHiErr) (got sh=\(thr.shadow) hi=\(thr.highlight) vs exp sh=\(expSh) hi=\(expHi))")
+            }
+        }
+
+        // Guard against inverted/squashed ToneCurves: shThresh < hiThresh strictly
+        var flatCurveParams = EditParameters()
+        flatCurveParams.curves.master = [CurvePoint(x: 0.0, y: 0.5), CurvePoint(x: 1.0, y: 0.5)]
+        let flatThr = engine.computeEffectiveClippingThresholds(params: flatCurveParams, lut: nil, useWideGamutP3: false)
+        try check(flatThr.shadow.x < flatThr.highlight.x && flatThr.shadow.y < flatThr.highlight.y && flatThr.shadow.z < flatThr.highlight.z,
+                  "13a squashed curve keeps shadowThresholds strictly below highlightThresholds (\(flatThr))")
+
+        // Helper for synchronous renderPreviewAsync invocation
+        final class PreviewHistBox: @unchecked Sendable {
+            var result: Result<(MTLTexture, HistogramData), Error>?
+        }
+        func runPreviewHist(source: MTLTexture, params: EditParameters, lut: LUT3D?, useP3: Bool = false) throws -> HistogramData {
+            let sem = DispatchSemaphore(value: 0)
+            let box = PreviewHistBox()
+            engine.renderPreviewAsync(source: source, params: params, lut: lut, useWideGamutP3: useP3) { res in
+                box.result = res
+                sem.signal()
+            }
+            try check(sem.wait(timeout: .now() + 5.0) == .success, "renderPreviewAsync timed out in Suite 13")
+            let (_, hist) = try XCTUnwrapCompat(box.result).get()
+            return hist
+        }
+
+        // 13b. Localized 0.15% blown/crushed patch detection vs < 0.02% isolated noise immunity + lifted-stock/soft-ceiling detection
+        let pw = 320, ph = 240 // 76,800 pixels matching blix_histogram grid 1:1
+        // 0.15% patch = 12x10 = 120 px (0.156%); < 0.02% noise = 4x3 = 12 px (0.0156%)
+        let hiPatchTex = try makeRGBATex(width: pw, height: ph) { x, y in
+            (x >= 100 && x < 112 && y >= 100 && y < 110) ? SIMD3<Float>(6.5, 6.5, 6.5) : SIMD3<Float>(0.18, 0.18, 0.18)
+        }
+        let hiNoiseTex = try makeRGBATex(width: pw, height: ph) { x, y in
+            (x >= 100 && x < 104 && y >= 100 && y < 103) ? SIMD3<Float>(6.5, 6.5, 6.5) : SIMD3<Float>(0.18, 0.18, 0.18)
+        }
+        let shPatchTex = try makeRGBATex(width: pw, height: ph) { x, y in
+            (x >= 100 && x < 112 && y >= 100 && y < 110) ? SIMD3<Float>(0.0, 0.0, 0.0) : SIMD3<Float>(0.18, 0.18, 0.18)
+        }
+        let shNoiseTex = try makeRGBATex(width: pw, height: ph) { x, y in
+            (x >= 100 && x < 104 && y >= 100 && y < 103) ? SIMD3<Float>(0.0, 0.0, 0.0) : SIMD3<Float>(0.18, 0.18, 0.18)
+        }
+
+        let hiPatchGPU = try runPreviewHist(source: hiPatchTex, params: EditParameters(), lut: nil)
+        let hiPatchCPU = engine.computeHistogram(from: try engine.render(source: hiPatchTex, params: EditParameters(), lut: nil), thresholds: .standard)
+        try check(hiPatchGPU.highlightClipped && hiPatchCPU.highlightClipped
+                  && hiPatchGPU.highlightAllChannelsClipped && hiPatchGPU.highlightClippedChannels == .all
+                  && hiPatchGPU.highlightClippedFraction > 0.001 && hiPatchGPU.highlightClippedFraction < 0.003,
+                  "13b 0.15% highlight patch detected with GPU/CPU parity (gpu=\(hiPatchGPU.highlightClippedFraction), cpu=\(hiPatchCPU.highlightClippedFraction))")
+
+        let hiNoiseGPU = try runPreviewHist(source: hiNoiseTex, params: EditParameters(), lut: nil)
+        let hiNoiseCPU = engine.computeHistogram(from: try engine.render(source: hiNoiseTex, params: EditParameters(), lut: nil), thresholds: .standard)
+        try check(!hiNoiseGPU.highlightClipped && !hiNoiseCPU.highlightClipped,
+                  "13b <0.02% highlight noise must NOT trigger highlightClipped (gpu=\(hiNoiseGPU.highlightClippedFraction), cpu=\(hiNoiseCPU.highlightClippedFraction))")
+
+        let shPatchGPU = try runPreviewHist(source: shPatchTex, params: EditParameters(), lut: nil)
+        let shPatchCPU = engine.computeHistogram(from: try engine.render(source: shPatchTex, params: EditParameters(), lut: nil), thresholds: .standard)
+        try check(shPatchGPU.shadowClipped && shPatchCPU.shadowClipped && shPatchGPU.shadowClippedChannels == .all,
+                  "13b 0.15% shadow patch detected with GPU/CPU parity (gpu=\(shPatchGPU.shadowClippedFraction), cpu=\(shPatchCPU.shadowClippedFraction))")
+
+        let shNoiseGPU = try runPreviewHist(source: shNoiseTex, params: EditParameters(), lut: nil)
+        let shNoiseCPU = engine.computeHistogram(from: try engine.render(source: shNoiseTex, params: EditParameters(), lut: nil), thresholds: .standard)
+        try check(!shNoiseGPU.shadowClipped && !shNoiseCPU.shadowClipped,
+                  "13b <0.02% shadow noise must NOT trigger shadowClipped (gpu=\(shNoiseGPU.shadowClippedFraction), cpu=\(shNoiseCPU.shadowClippedFraction))")
+
+        // Lifted-black stock (Portra 400 + Fade 0.5) still detects crushed shadows; soft-ceiling stock (Vision3 250D) still detects blown highlights
+        var p400Fade = EditParameters()
+        p400Fade.filmLUT.selectedPresetID = "portra400"
+        p400Fade.filmLUT.intensity = 1.0
+        p400Fade.fade = 0.5
+        let p400LUT = try XCTUnwrapCompat(catalog.loadLUT(for: "portra400"))
+        let p400ShHist = try runPreviewHist(source: shPatchTex, params: p400Fade, lut: p400LUT)
+        try check(p400ShHist.shadowClipped && p400ShHist.shadowClippedChannels == .all,
+                  "13b Portra 400 + Fade 0.5 detects 0.15% crushed-black patch (frac=\(p400ShHist.shadowClippedFraction))")
+
+        var v250dParams = EditParameters()
+        v250dParams.filmLUT.selectedPresetID = "kodakVision3_250D"
+        v250dParams.filmLUT.intensity = 1.0
+        let v250dLUT = try XCTUnwrapCompat(catalog.loadLUT(for: "kodakVision3_250D"))
+        let v250dHiHist = try runPreviewHist(source: hiPatchTex, params: v250dParams, lut: v250dLUT)
+        try check(v250dHiHist.highlightClipped && v250dHiHist.highlightAllChannelsClipped,
+                  "13b Vision3 250D (white ceiling 0.969) detects 0.15% blown-white patch (frac=\(v250dHiHist.highlightClippedFraction))")
+
+        // 13c. Single-channel warm highlight vs midtone green grass (B=0 must NOT false-trigger shadowClipped)
+        let redClipTex = try makeRGBATex(width: pw, height: ph) { x, y in
+            (x >= 100 && x < 120 && y >= 100 && y < 120) ? SIMD3<Float>(0.995, 0.55, 0.30) : SIMD3<Float>(0.45, 0.45, 0.45)
+        }
+        let redClipHist = engine.computeHistogram(from: redClipTex, thresholds: .standard, useWideGamutP3: false)
+        try check(redClipHist.highlightClipped
+                  && redClipHist.highlightClippedChannels == [.red]
+                  && !redClipHist.highlightAllChannelsClipped,
+                  "13c single-channel R highlight sets [.red] and !highlightAllChannelsClipped (ch=\(redClipHist.highlightClippedChannels), all=\(redClipHist.highlightAllChannelsClipped))")
+
+        let grassTex = try makeRGBATex(width: pw, height: ph) { x, y in
+            (x < pw / 2) ? SIMD3<Float>(0.12, 0.35, 0.0) : SIMD3<Float>(0.45, 0.45, 0.45)
+        }
+        let grassHist = engine.computeHistogram(from: grassTex, thresholds: .standard, useWideGamutP3: false)
+        try check(!grassHist.shadowClipped && grassHist.shadowClippedChannels.isEmpty,
+                  "13c midtone green grass with B=0 must NOT trigger shadowClipped (frac=\(grassHist.shadowClippedFraction))")
+
+        // 13d. sRGB vs Display P3 gamut-aware clipping & GPU/CPU parity
+        // A saturated warm P3 color (extSRGB = 1.04, 0.45, 0.15) clips R in sRGB (R=1.00 >= 0.980)
+        // but maps inside Display P3 (P3 perceptual R ≈ 0.968 < 0.980 -> NOT clipped!).
+        let p3WarmRedTex = try makeRGBATex(width: pw, height: ph) { x, y in
+            (x >= 80 && x < 140 && y >= 80 && y < 140) ? SIMD3<Float>(1.04, 0.45, 0.15) : SIMD3<Float>(0.45, 0.45, 0.45)
+        }
+        let p3TestSRGB = engine.computeHistogram(from: p3WarmRedTex, thresholds: .standard, useWideGamutP3: false)
+        let p3TestP3   = engine.computeHistogram(from: p3WarmRedTex, thresholds: .standard, useWideGamutP3: true)
+        try check(p3TestSRGB.highlightClipped && p3TestSRGB.highlightClippedChannels == [.red] && !p3TestSRGB.isWideGamutP3,
+                  "13d sRGB mode clips extended-sRGB R=1.04 as [.red] (clipped=\(p3TestSRGB.highlightClipped))")
+        try check(!p3TestP3.highlightClipped && p3TestP3.highlightClippedChannels.isEmpty && p3TestP3.isWideGamutP3,
+                  "13d Display P3 mode keeps in-P3 R=1.04 unclipped (clipped=\(p3TestP3.highlightClipped), frac=\(p3TestP3.highlightClippedFraction))")
+
+        // Verify GPU renderPreviewAsync vs CPU computeHistogram parity in both sRGB & Display P3 modes on a vivid P3 scene
+        let vividLinearTex = try makeRGBATex(width: pw, height: ph) { x, y in
+            if x >= 80 && x < 140 && y >= 80 && y < 140 {
+                // Vivid Display P3 red-orange in linear extended sRGB (R>1, G low, B<0)
+                return SIMD3<Float>(1.35, 0.10, -0.04)
+            }
+            return SIMD3<Float>(0.18, 0.18, 0.18)
+        }
+        let gpuP3Off = try runPreviewHist(source: vividLinearTex, params: EditParameters(), lut: nil, useP3: false)
+        let gpuP3On  = try runPreviewHist(source: vividLinearTex, params: EditParameters(), lut: nil, useP3: true)
+        let vividRendered = try engine.render(source: vividLinearTex, params: EditParameters(), lut: nil)
+        let cpuP3Off = engine.computeHistogram(from: vividRendered, thresholds: gpuP3Off.thresholds, useWideGamutP3: false)
+        let cpuP3On  = engine.computeHistogram(from: vividRendered, thresholds: gpuP3On.thresholds, useWideGamutP3: true)
+        try check(gpuP3Off.highlightClipped == cpuP3Off.highlightClipped
+                  && gpuP3Off.highlightClippedChannels == cpuP3Off.highlightClippedChannels
+                  && gpuP3Off.shadowClipped == cpuP3Off.shadowClipped
+                  && gpuP3On.highlightClipped == cpuP3On.highlightClipped
+                  && gpuP3On.highlightClippedChannels == cpuP3On.highlightClippedChannels
+                  && gpuP3On.shadowClipped == cpuP3On.shadowClipped,
+                  "13d GPU/CPU histogram parity holds in both sRGB and Display P3 modes")
+
+        // 13e. display_fragment canvas clipping overlay (`flags.zw`) verification
+        func renderDisplayOverlay(
+            input: SIMD3<Float>,
+            isWideGamutP3: Bool,
+            showShadow: Bool,
+            showHighlight: Bool,
+            thresholds: ClippingThresholds = .standard,
+            viewTransform: SIMD4<Float> = SIMD4<Float>(1, 1, 0, 0),
+            sampleAt: (Int, Int) = (32, 32)
+        ) throws -> SIMD3<Float> {
+            let dw = 64, dh = 64
+            let srcT = try makeRGBATex(width: dw, height: dh) { _, _ in input }
+            let rtDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: dw, height: dh, mipmapped: false)
+            rtDesc.usage = [.renderTarget, .shaderRead]
+            rtDesc.storageMode = engine.device.hasUnifiedMemory ? .shared : .managed
+            let rtTex = try XCTUnwrapCompat(engine.device.makeTexture(descriptor: rtDesc))
+
+            let rpd = MTLRenderPassDescriptor()
+            rpd.colorAttachments[0].texture = rtTex
+            rpd.colorAttachments[0].loadAction = .clear
+            rpd.colorAttachments[0].storeAction = .store
+            rpd.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+
+            let cmdBuf = try XCTUnwrapCompat(engine.commandQueue.makeCommandBuffer())
+            let enc = try XCTUnwrapCompat(cmdBuf.makeRenderCommandEncoder(descriptor: rpd))
+            var dispU = DisplayUniforms(viewTransform: viewTransform)
+            var fragU = DisplayFragmentUniforms(
+                flags: SIMD4<Float>(0, isWideGamutP3 ? 1.0 : 0.0, showShadow ? 1.0 : 0.0, showHighlight ? 1.0 : 0.0),
+                viewTransform: viewTransform,
+                loupe0: .zero,
+                loupe1: SIMD4<Float>(0, Float(dw), Float(dh), 0),
+                shadowThresholds: SIMD4<Float>(thresholds.shadow, 0),
+                highlightThresholds: SIMD4<Float>(thresholds.highlight, 0)
+            )
+            enc.setRenderPipelineState(engine.wideGamutDisplayPipeline)
+            enc.setVertexBytes(&dispU, length: MemoryLayout<DisplayUniforms>.stride, index: 0)
+            enc.setFragmentTexture(srcT, index: 0)
+            enc.setFragmentBytes(&fragU, length: MemoryLayout<DisplayFragmentUniforms>.stride, index: 0)
+            enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            enc.endEncoding()
+            if rtTex.storageMode == .managed, let blit = cmdBuf.makeBlitCommandEncoder() {
+                blit.synchronize(resource: rtTex)
+                blit.endEncoding()
+            }
+            cmdBuf.commit()
+            cmdBuf.waitUntilCompleted()
+            return readPixel(rtTex, x: sampleAt.0, y: sampleAt.1)
+        }
+
+        // Overlay OFF stays exact
+        let midBase = try renderDisplayOverlay(input: SIMD3<Float>(0.50, 0.40, 0.30), isWideGamutP3: false, showShadow: false, showHighlight: false)
+        let midOn   = try renderDisplayOverlay(input: SIMD3<Float>(0.50, 0.40, 0.30), isWideGamutP3: false, showShadow: true, showHighlight: true)
+        try check(abs(midBase.x - midOn.x) < 1e-4 && abs(midBase.y - midOn.y) < 1e-4 && abs(midBase.z - midOn.z) < 1e-4,
+                  "13e midtone pixel untouched when clipping overlays are ON (\(midBase) vs \(midOn))")
+
+        // Shadow crush -> cool cobalt blue; midtone grass (B=0) -> untouched
+        let shOverlay = try renderDisplayOverlay(input: SIMD3<Float>(0.002, 0.002, 0.002), isWideGamutP3: false, showShadow: true, showHighlight: false)
+        try check(shOverlay.z > 0.78 && shOverlay.x < 0.22 && shOverlay.y > 0.35 && shOverlay.y < 0.50,
+                  "13e shadow overlay paints cool cobalt blue on crushed black (got \(shOverlay))")
+        let grassOverlay = try renderDisplayOverlay(input: SIMD3<Float>(0.12, 0.35, 0.0), isWideGamutP3: false, showShadow: true, showHighlight: false)
+        try check(abs(grassOverlay.y - 0.35) < 0.01 && grassOverlay.z < 0.01,
+                  "13e shadow overlay leaves midtone green grass (B=0) untouched (got \(grassOverlay))")
+
+        // Canvas border outside [0,1]^2 never painted blue even with high shadow threshold
+        let borderOverlay = try renderDisplayOverlay(
+            input: SIMD3<Float>(0.0, 0.0, 0.0),
+            isWideGamutP3: false,
+            showShadow: true,
+            showHighlight: false,
+            thresholds: ClippingThresholds(shadow: SIMD3<Float>(0.25, 0.25, 0.25), highlight: SIMD3<Float>(0.98, 0.98, 0.98)),
+            viewTransform: SIMD4<Float>(0.5, 0.5, 0, 0),
+            sampleAt: (2, 2)
+        )
+        try check(borderOverlay.z < 0.08, "13e canvas background outside photo UV is never painted by shadow overlay (got \(borderOverlay))")
+
+        // 3-channel highlight -> crimson; 1-channel highlight -> vermilion
+        let hiAllOverlay = try renderDisplayOverlay(input: SIMD3<Float>(0.995, 0.995, 0.995), isWideGamutP3: false, showShadow: false, showHighlight: true)
+        try check(hiAllOverlay.x > 0.90 && hiAllOverlay.y < 0.34 && hiAllOverlay.z < 0.34,
+                  "13e 3-channel highlight overlay paints vivid crimson (got \(hiAllOverlay))")
+        let hiOneOverlay = try renderDisplayOverlay(input: SIMD3<Float>(0.995, 0.50, 0.30), isWideGamutP3: false, showShadow: false, showHighlight: true)
+        try check(hiOneOverlay.x > 0.90 && hiOneOverlay.y > 0.45 && hiOneOverlay.y < 0.58 && hiOneOverlay.z < 0.22,
+                  "13e 1-channel highlight overlay paints warm vermilion (got \(hiOneOverlay))")
+
+        // P3-valid warm red (1.04, 0.45, 0.15): paints vermilion in sRGB mode, untouched in Display P3 mode!
+        let p3RedSRGBOverlay = try renderDisplayOverlay(input: SIMD3<Float>(1.04, 0.45, 0.15), isWideGamutP3: false, showShadow: false, showHighlight: true)
+        let p3RedP3Overlay   = try renderDisplayOverlay(input: SIMD3<Float>(1.04, 0.45, 0.15), isWideGamutP3: true, showShadow: false, showHighlight: true)
+        let p3RedP3Clean     = try renderDisplayOverlay(input: SIMD3<Float>(1.04, 0.45, 0.15), isWideGamutP3: true, showShadow: false, showHighlight: false)
+        try check(p3RedSRGBOverlay.x > 0.90 && p3RedSRGBOverlay.y > 0.45 && p3RedSRGBOverlay.z < 0.22,
+                  "13e P3-valid R=1.04 triggers vermilion highlight overlay in sRGB mode (got \(p3RedSRGBOverlay))")
+        try check(abs(p3RedP3Overlay.x - p3RedP3Clean.x) < 1e-4 && abs(p3RedP3Overlay.y - p3RedP3Clean.y) < 1e-4 && abs(p3RedP3Overlay.z - p3RedP3Clean.z) < 1e-4,
+                  "13e P3-valid R=1.04 stays un-painted in Display P3 mode (got \(p3RedP3Overlay) vs clean \(p3RedP3Clean))")
+
+        print("[PASS] 13. Stock-Relative Gamut-Aware Clipping Detection, 320x240 GPU/CPU Histogram Parity & Canvas Clipping Overlay")
+    }
+
+    // 14. Scene-Linear Edge-Preserving Guided-Filter Highlight Roll-Off (Highlights < 0)
+    static func runGuidedHighlightRolloffVerify(catalog: CuratedFilmCatalog) throws {
+        let engine = try RenderEngine()
+
+        func makeSceneTex(width: Int, height: Int, fill: (Int, Int) -> SIMD3<Float>) throws -> MTLTexture {
+            let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: width, height: height, mipmapped: false)
+            desc.usage = [.shaderRead]
+            desc.storageMode = engine.device.hasUnifiedMemory ? .shared : .managed
+            let tex = try XCTUnwrapCompat(engine.device.makeTexture(descriptor: desc))
+            var px = [UInt16](repeating: 0, count: width * height * 4)
+            let one = HalfFloat.toBits(1.0)
+            for y in 0..<height {
+                for x in 0..<width {
+                    let c = fill(x, y)
+                    let i = (y * width + x) * 4
+                    px[i] = HalfFloat.toBits(c.x)
+                    px[i + 1] = HalfFloat.toBits(c.y)
+                    px[i + 2] = HalfFloat.toBits(c.z)
+                    px[i + 3] = one
+                }
+            }
+            tex.replace(region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0, withBytes: px, bytesPerRow: width * 8)
+            return tex
+        }
+
+        func readLuma(_ tex: MTLTexture, x: Int, y: Int) -> Float {
+            var p = [UInt16](repeating: 0, count: 4)
+            tex.getBytes(&p, bytesPerRow: tex.width * 8, from: MTLRegionMake2D(x, y, 1, 1), mipmapLevel: 0)
+            let r = HalfFloat.toFloat(p[0]), g = HalfFloat.toFloat(p[1]), b = HalfFloat.toFloat(p[2])
+            return 0.2126 * r + 0.7152 * g + 0.0722 * b
+        }
+
+        // Build synthetic HDR scene with:
+        // - Left half: dark edge (0.12) + shadow patch (0.06) + midtone patch (0.18)
+        // - Right half: HDR bright patch with fine alternating 4px ridge (2.4) / groove (1.4) texture
+        //               directly adjacent to the dark 0.12 edge at x = width / 2
+        func synthHDRPixel(fx: Float, fy: Float, stripePeriod: Int, x: Int) -> SIMD3<Float> {
+            if fx >= 0.50 {
+                let isRidge = ((x / stripePeriod) % 2) == 0
+                let v: Float = isRidge ? 2.4 : 1.4
+                return SIMD3<Float>(v, v, v)
+            } else if fy < 0.33 {
+                return SIMD3<Float>(0.06, 0.06, 0.06) // shadow reference
+            } else if fy > 0.67 {
+                return SIMD3<Float>(0.18, 0.18, 0.18) // 18% midtone reference
+            } else {
+                return SIMD3<Float>(0.12, 0.12, 0.12) // dark edge adjacent to HDR patch
+            }
+        }
+
+        let w512 = 512, h341 = 341
+        let tex512 = try makeSceneTex(width: w512, height: h341) { x, y in
+            synthHDRPixel(fx: Float(x) / Float(w512), fy: Float(y) / Float(h341), stripePeriod: 2, x: x)
+        }
+
+        // 14a. Highlights == 0.0 skips guided filter cleanly & Highlights > 0 brightens highlights
+        let base512 = try engine.render(source: tex512, params: EditParameters(), lut: nil)
+        var hiNegP = EditParameters()
+        hiNegP.highlights = -0.6
+        let rec512 = try engine.render(source: tex512, params: hiNegP, lut: nil)
+
+        var hiPosP = EditParameters()
+        hiPosP.highlights = 0.5
+        let boost512 = try engine.render(source: tex512, params: hiPosP, lut: nil)
+
+        // Sample ridge & groove deep inside the bright HDR patch (y = h341/2, x near 384)
+        let cy = h341 / 2
+        let ridgeX = 384 // (384 / 2) % 2 == 0 -> 2.4
+        let grooveX = 386 // (386 / 2) % 2 == 1 -> 1.4
+        let baseRidge = readLuma(base512, x: ridgeX, y: cy)
+        let baseGroove = readLuma(base512, x: grooveX, y: cy)
+        let recRidge = readLuma(rec512, x: ridgeX, y: cy)
+        let recGroove = readLuma(rec512, x: grooveX, y: cy)
+        let boostGroove = readLuma(boost512, x: grooveX, y: cy)
+
+        // Theoretical point-wise Highlights = -0.6 baseline on identical 2.4 / 1.4 pixels (rendered via uniform solid textures!)
+        let pwRidgeIn: Float = 0.18 + (2.4 - 0.18) / pow(1.0 + (1.80 * 0.6) * (2.4 - 0.18), 0.82)
+        let pwGrooveIn: Float = 0.18 + (1.4 - 0.18) / pow(1.0 + (1.80 * 0.6) * (1.4 - 0.18), 0.82)
+        let pwRefTex = try makeSceneTex(width: 32, height: 16) { x, _ in
+            let v = (x < 16) ? pwRidgeIn : pwGrooveIn
+            return SIMD3<Float>(v, v, v)
+        }
+        let pwRefOut = try engine.render(source: pwRefTex, params: EditParameters(), lut: nil)
+        let pwContrast = readLuma(pwRefOut, x: 8, y: 8) - readLuma(pwRefOut, x: 24, y: 8)
+        let guidedContrast = recRidge - recGroove
+
+        try check(recRidge < 0.96 && recGroove < 0.90 && recRidge < baseRidge - 0.03,
+                  "14a Highlights=-0.6 recovers HDR peak below clipping (baseRidge=\(baseRidge) -> recRidge=\(recRidge), recGroove=\(recGroove))")
+        try check(guidedContrast >= pwContrast * 1.40,
+                  "14a guided-filter Highlights=-0.6 preserves >= 1.4x more local ridge/groove contrast than point-wise compression (guided=\(guidedContrast) vs pointwise=\(pwContrast), ratio=\(guidedContrast / max(pwContrast, 1e-5))x)")
+        try check(boostGroove > baseGroove + 0.01,
+                  "14a Highlights=+0.5 brightens highlights monotonically (base=\(baseGroove) -> boost=\(boostGroove))")
+
+        // 14b. Zero halo on adjacent dark edge & zero shift on shadow (0.06) / midtone (0.18) patches
+        let darkEdgeBase = readLuma(base512, x: w512 / 2 - 3, y: cy)
+        let darkEdgeRec  = readLuma(rec512, x: w512 / 2 - 3, y: cy)
+        let darkFarRec   = readLuma(rec512, x: 64, y: cy)
+        let shadowBase   = readLuma(base512, x: 64, y: 40)
+        let shadowRec    = readLuma(rec512, x: 64, y: 40)
+        let midBase      = readLuma(base512, x: 64, y: h341 - 40)
+        let midRec       = readLuma(rec512, x: 64, y: h341 - 40)
+
+        try check(abs(darkEdgeRec - darkEdgeBase) < 0.003 && abs(darkEdgeRec - darkFarRec) < 0.003,
+                  "14b guided-filter Highlights=-0.6 produces <0.003 halo on adjacent dark edge (edge=\(darkEdgeRec) vs base=\(darkEdgeBase), far=\(darkFarRec))")
+        try check(abs(shadowRec - shadowBase) < 0.002 && abs(midRec - midBase) < 0.002,
+                  "14b guided-filter Highlights=-0.6 keeps shadows & 0.18 midtones untouched (<0.002: sh \(shadowBase)->\(shadowRec), mid \(midBase)->\(midRec))")
+
+        // 14c. Multi-resolution parity: 512x341 vs 2048x1366 renders match in highlight roll-off
+        let w2048 = 2048, h1366 = 1366
+        let tex2048 = try makeSceneTex(width: w2048, height: h1366) { x, y in
+            synthHDRPixel(fx: Float(x) / Float(w2048), fy: Float(y) / Float(h1366), stripePeriod: 8, x: x)
+        }
+        let rec2048 = try engine.render(source: tex2048, params: hiNegP, lut: nil)
+        let cy2048 = h1366 / 2
+        let ridge2048 = readLuma(rec2048, x: 1536 + 4, y: cy2048) // (1540/8)=192 even -> 2.4
+        let groove2048 = readLuma(rec2048, x: 1544 + 4, y: cy2048) // (1548/8)=193 odd -> 1.4
+        try check(abs(ridge2048 - recRidge) < 0.015 && abs(groove2048 - recGroove) < 0.015,
+                  "14c multi-resolution parity 512px vs 2048px (512: \(recRidge)/\(recGroove) vs 2048: \(ridge2048)/\(groove2048))")
+
+        // 14d. Crop + 90-degree rotation alignment & renderPreviewAsync parity
+        var rotCropP = hiNegP
+        rotCropP.geometry.rotationSteps90 = 1
+        rotCropP.geometry.cropX = 0.1
+        rotCropP.geometry.cropY = 0.1
+        rotCropP.geometry.cropWidth = 0.8
+        rotCropP.geometry.cropHeight = 0.8
+        let rotOut = try engine.render(source: tex512, params: rotCropP, lut: nil)
+        // After 90 deg CW rotation, source right half (x >= 0.5) maps to bottom half (y_rot >= 0.5),
+        // and source left half (x < 0.5) maps to top half (y_rot < 0.5).
+        let rotDarkL = readLuma(rotOut, x: rotOut.width / 2, y: rotOut.height / 5)
+        let rotBrightL = readLuma(rotOut, x: rotOut.width / 2, y: (rotOut.height * 4) / 5)
+        try check(rotDarkL < 0.45 && rotBrightL > 0.72 && rotBrightL < 0.96,
+                  "14d crop + 90-deg rotation keeps guided-filter highlight map aligned (dark=\(rotDarkL), bright=\(rotBrightL))")
+
+        // Also confirm renderPreviewAsync executes guided-filter Highlights cleanly with zero error
+        final class HiPreviewBox: @unchecked Sendable {
+            var result: Result<(MTLTexture, HistogramData), Error>?
+        }
+        let sem = DispatchSemaphore(value: 0)
+        let hiBox = HiPreviewBox()
+        engine.renderPreviewAsync(source: tex512, params: hiNegP, lut: catalog.loadLUT(for: "portra400")) { res in
+            hiBox.result = res
+            sem.signal()
+        }
+        try check(sem.wait(timeout: .now() + 5.0) == .success, "14d renderPreviewAsync timed out with Highlights=-0.6")
+        let (prevTex, _) = try XCTUnwrapCompat(hiBox.result).get()
+        try check(prevTex.width == w512 && prevTex.height == h341, "14d renderPreviewAsync guided Highlights dimensions match")
+
+        print(String(
+            format: "[PASS] 14. Scene-Linear Guided-Filter Highlight Roll-Off (contrast=%.3f vs pointwise=%.3f [%.2fx], halo=%.5f, 512/2048 delta=%.4f)",
+            guidedContrast, pwContrast, guidedContrast / max(pwContrast, 1e-5), abs(darkEdgeRec - darkEdgeBase),
+            max(abs(ridge2048 - recRidge), abs(groove2048 - recGroove))
+        ))
     }
 }

@@ -8,6 +8,8 @@ set -euo pipefail
 
 CNB_LATEST_DMG="https://cnb.cool/kaynw/blix/-/releases/latest/download/Blix-macos-universal.dmg"
 GH_LATEST_DMG="https://github.com/knwgo/blix/releases/latest/download/Blix-macos-universal.dmg"
+CNB_V008_ZIP="https://cnb.cool/kaynw/blix/-/releases/download/v0.0.8/blix-v0.0.8-macos-universal.zip"
+GH_V008_ZIP="https://github.com/knwgo/blix/releases/download/v0.0.8/blix-v0.0.8-macos-universal.zip"
 CNB_V007_ZIP="https://cnb.cool/kaynw/blix/-/releases/download/v0.0.7/blix-v0.0.7-macos-universal.zip"
 GH_V007_ZIP="https://github.com/knwgo/blix/releases/download/v0.0.7/blix-v0.0.7-macos-universal.zip"
 CNB_V006_ZIP="https://cnb.cool/kaynw/blix/-/releases/download/v0.0.6/blix-v0.0.6-macos-universal.zip"
@@ -117,7 +119,7 @@ try_download() {
   return 1
 }
 
-# 4. Download latest Universal DMG (CNB -> GitHub), with v0.0.7 / v0.0.6 Universal ZIP fallback
+# 4. Download latest Universal DMG (CNB -> GitHub), with v0.0.8 / v0.0.7 / v0.0.6 Universal ZIP fallback
 #    (and legacy v0.0.5 arm64-only ZIP fallback strictly gated to Apple Silicon Macs)
 if try_download "国内高速源 (CNB .dmg)" "${CNB_LATEST_DMG}" "${DMG_FILE}"; then
   PKG_TYPE="dmg"
@@ -125,6 +127,12 @@ if try_download "国内高速源 (CNB .dmg)" "${CNB_LATEST_DMG}" "${DMG_FILE}"; 
 elif try_download "海外源 (GitHub .dmg)" "${GH_LATEST_DMG}" "${DMG_FILE}"; then
   PKG_TYPE="dmg"
   PKG_PATH="${DMG_FILE}"
+elif try_download "国内高速源 (CNB v0.0.8 .zip)" "${CNB_V008_ZIP}" "${ZIP_FILE}"; then
+  PKG_TYPE="zip"
+  PKG_PATH="${ZIP_FILE}"
+elif try_download "海外源 (GitHub v0.0.8 .zip)" "${GH_V008_ZIP}" "${ZIP_FILE}"; then
+  PKG_TYPE="zip"
+  PKG_PATH="${ZIP_FILE}"
 elif try_download "国内高速源 (CNB v0.0.7 .zip)" "${CNB_V007_ZIP}" "${ZIP_FILE}"; then
   PKG_TYPE="zip"
   PKG_PATH="${ZIP_FILE}"

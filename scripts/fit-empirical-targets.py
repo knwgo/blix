@@ -27,6 +27,7 @@ Architecture (Arch C):
 Outputs `scripts/empirical-spectral-params.json` consumed deterministically by `scripts/bake-spectral-dluts.swift`.
 """
 
+import argparse
 import concurrent.futures
 import json
 import os
@@ -40,6 +41,7 @@ from scipy.optimize import least_squares
 HALD_ROOT = os.environ.get("BLIX_HALDCLUT_DIR", os.path.expanduser("~/Pictures/HaldCLUT"))
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT_JSON = os.path.join(REPO_ROOT, "scripts/empirical-spectral-params.json")
+EMPIRICAL_DLUT_REF = os.environ.get("BLIX_EMPIRICAL_DLUT_REF", "v0.0.6")
 
 BSPLINE_M = 10
 REF_GRID_1D = [0.05, 0.30, 0.55, 0.80]
@@ -472,7 +474,7 @@ def load_hald_cube(rel_path, is_bw):
 
 def load_head_dlut_cube(stock_id):
     raw = subprocess.check_output(
-        ["git", "show", f"HEAD:Sources/BlixCore/Resources/FilmLUTs/{stock_id}.dlut"],
+        ["git", "show", f"{EMPIRICAL_DLUT_REF}:Sources/BlixCore/Resources/FilmLUTs/{stock_id}.dlut"],
         cwd=REPO_ROOT
     )
     magic, sz, flg = struct.unpack("<4sHH", raw[:8])
@@ -667,12 +669,35 @@ TRAIN_WEIGHTS[IDX_SEM0 + 0] = 25.0 # MidGray18
 TRAIN_WEIGHTS[IDX_SEM0 + 4] = 25.0 # DarkBlue scene
 TRAIN_WEIGHTS[IDX_SEM0 + 5] = 25.0 # DarkBlue p3In
 
-# Stage 1 compact subset for fast nonlinear least_squares (8^3 + grays + sun_hi + semantic)
+# Stage 1 compact subset for fast nonlinear least_squares (8^3 + grays + sun_hi + semantic + high-exposure seam anchors)
 g8 = np.linspace(0.04, 0.90, 8)
 B8, G8, R8 = np.meshgrid(g8, g8, g8, indexing="ij")
-S1_LIN = np.vstack([srgb_to_lin(np.column_stack([R8.ravel(), G8.ravel(), B8.ravel()])), srgb_to_lin(TRAIN_GRAYS_SRGB), SUN_HI_LIN, SEMANTIC_LIN])
+S1_HI_NEUTRAL = np.column_stack([[0.65, 0.72, 0.80, 0.88, 0.96, 1.05, 1.18, 1.35, 1.60]] * 3)
+S1_HI_TINT = np.array([
+    [0.85, 0.80, 0.72],
+    [1.05, 0.96, 0.85],
+    [1.18, 1.08, 0.95],
+    [0.76, 0.82, 0.88],
+    [0.92, 1.00, 1.08],
+    [1.05, 1.12, 1.22],
+], dtype=np.float64)
+S1_LIN = np.vstack([
+    srgb_to_lin(np.column_stack([R8.ravel(), G8.ravel(), B8.ravel()])),
+    srgb_to_lin(TRAIN_GRAYS_SRGB),
+    SUN_HI_LIN,
+    SEMANTIC_LIN,
+    S1_HI_NEUTRAL,
+    S1_HI_TINT,
+])
 S1_P3 = np.clip(S1_LIN @ M_SRGB_TO_P3.T, 0.0, 8.0)
-S1_W = np.concatenate([np.ones(512), np.full(len(TRAIN_GRAYS_SRGB), 4.5), np.full(len(SUN_HI_LIN), 4.0), np.full(len(SEMANTIC_LIN), 3.5)])
+S1_W = np.concatenate([
+    np.ones(512),
+    np.full(len(TRAIN_GRAYS_SRGB), 4.5),
+    np.full(len(SUN_HI_LIN), 4.0),
+    np.full(len(SEMANTIC_LIN), 3.5),
+    np.array([18.0, 18.0, 20.0, 22.0, 22.0, 22.0, 20.0, 14.0, 10.0]),
+    np.full(len(S1_HI_TINT), 10.0),
+])
 S1_W[512 + len(TRAIN_GRAYS_SRGB) + len(SUN_HI_LIN) + 0] = 80.0
 
 # 4^3 = 64 Reference Grid embedded in JSON for offline Swift baker precondition check
@@ -689,9 +714,16 @@ C_GRID_48 = decode_shaper(np.arange(48, dtype=np.float64) / 47.0)
 CB48, CG48, CR48 = np.meshgrid(C_GRID_48, C_GRID_48, C_GRID_48, indexing="ij")
 LUT48_P3_PTS = np.column_stack([CR48.ravel(), CG48.ravel(), CB48.ravel()])
 
+_IB_BSP, _IG_BSP, _IR_BSP = np.meshgrid(np.arange(BSPLINE_M), np.arange(BSPLINE_M), np.arange(BSPLINE_M), indexing="ij")
+BSPLINE_SHELL_MAX = np.maximum(_IB_BSP, np.maximum(_IG_BSP, _IR_BSP)).ravel()
+BSPLINE_RIDGE_DIAG = np.full(BSPLINE_M ** 3, 1e-4, dtype=np.float64)
+BSPLINE_RIDGE_DIAG[BSPLINE_SHELL_MAX == 8] = 0.08
+BSPLINE_RIDGE_DIAG[BSPLINE_SHELL_MAX >= 9] = 0.60
+BSPLINE_RIDGE_MAT = np.diag(BSPLINE_RIDGE_DIAG)
+
 A_BSP_TRAIN = bspline_3d_design_matrix(TRAIN_P3, BSPLINE_M)
 ATW_BSP = A_BSP_TRAIN.T * TRAIN_WEIGHTS[None, :]
-CHOL_SYS_MAT = ATW_BSP @ A_BSP_TRAIN + 0.0025 * BSPLINE_LAP_GRAM + 1e-4 * np.eye(BSPLINE_M ** 3)
+CHOL_SYS_MAT = ATW_BSP @ A_BSP_TRAIN + 0.0025 * BSPLINE_LAP_GRAM + BSPLINE_RIDGE_MAT
 SYS_INV_ATW = np.linalg.solve(CHOL_SYS_MAT, ATW_BSP) # Pre-inverted (1000 x N_train): solves any stock in 0.1 ms!
 
 
@@ -752,6 +784,14 @@ def calibrate_eff_bias_ev(sid, cube, proc_code, is_bw, head_bias_ev):
 # 7. PER-STOCK WORKER: STAGE 1 + STAGE 2 + QUANTIZED 48^3 SELF-VERIFICATION
 # ==============================================================================
 GRAY64_P3 = np.column_stack([np.linspace(0.0, 8.0, 64)] * 3)
+GRAY_FINE_E = np.geomspace(0.05, 8.0, 200)
+GRAY_FINE_P3 = np.column_stack([GRAY_FINE_E] * 3)
+GRAY_SLOPE_E = np.geomspace(0.18, 8.0, 200)
+GRAY_SLOPE_P3 = np.column_stack([GRAY_SLOPE_E] * 3)
+GRAY_SLOPE_DLOG2 = np.diff(np.log2(GRAY_SLOPE_E))
+GRAY_SLOPE_MIDE = 0.5 * (GRAY_SLOPE_E[:-1] + GRAY_SLOPE_E[1:])
+GRAY_SLOPE_BASE_MASK = (GRAY_SLOPE_MIDE >= 0.45) & (GRAY_SLOPE_MIDE <= 0.72)
+GRAY_SLOPE_HI_MASK = (GRAY_SLOPE_MIDE >= 0.72) & (GRAY_SLOPE_MIDE <= 1.35)
 SUN64_P3 = np.outer(np.linspace(0.0, 8.0, 64), [1.0, 0.62, 0.18])
 SUN64_SCENE_P3 = np.clip(SUN64_P3 @ M_SRGB_TO_P3.T, 0.0, 8.0)
 SUN8AA_SCENE_P3 = np.clip(np.outer(0.70 + 0.05 * np.arange(31), [1.0, 0.62, 0.18]) @ M_SRGB_TO_P3.T, 0.0, 8.0)
@@ -759,26 +799,73 @@ MONO_RAYS = [GRAY64_P3, SUN64_P3, SUN64_SCENE_P3, SUN8AA_SCENE_P3]
 MONO_A_RAYS = [bspline_3d_design_matrix(r, BSPLINE_M) for r in MONO_RAYS]
 
 
-def solve_monotonic_bspline_bw(ATW_AT, ATW_r, p_bw):
-    """Active-set quadratic projection onto strict 4-ray monotonicity (solves in ~0.04s, preserves full midtone accuracy!)."""
-    base_H = ATW_AT + 0.0025 * BSPLINE_LAP_GRAM + 1e-4 * np.eye(BSPLINE_M ** 3)
+def _precompute_tet_ray(p3_pts):
+    """Precomputes 48^3 tetrahedral vertex indices, weights, and exact interpolated 10^3 B-spline basis for a ray."""
+    N = 48
+    u = encode_shaper(np.atleast_2d(p3_pts)) * (N - 1.0)
+    i0 = np.minimum(np.floor(u).astype(np.int32), N - 1)
+    i1 = np.minimum(i0 + 1, N - 1)
+    f = u - i0
+    fx, fy, fz = f[:, 0], f[:, 1], f[:, 2]
+    r0, g0, b0 = i0[:, 0], i0[:, 1], i0[:, 2]
+    r1, g1, b1 = i1[:, 0], i1[:, 1], i1[:, 2]
+    def idx(b, g, r):
+        return (b * N + g) * N + r
+    M = len(u)
+    verts = np.zeros((M, 4), dtype=np.int32)
+    wts = np.zeros((M, 4), dtype=np.float64)
+    for m in range(M):
+        x, y, z = fx[m], fy[m], fz[m]
+        i000 = idx(b0[m], g0[m], r0[m]); i111 = idx(b1[m], g1[m], r1[m])
+        if x >= y:
+            if y >= z:
+                vs = [i000, idx(b0[m], g0[m], r1[m]), idx(b0[m], g1[m], r1[m]), i111]
+                ws = [1.0 - x, x - y, y - z, z]
+            elif x >= z:
+                vs = [i000, idx(b0[m], g0[m], r1[m]), idx(b1[m], g0[m], r1[m]), i111]
+                ws = [1.0 - x, x - z, z - y, y]
+            else:
+                vs = [i000, idx(b1[m], g0[m], r0[m]), idx(b1[m], g0[m], r1[m]), i111]
+                ws = [1.0 - z, z - x, x - y, y]
+        else:
+            if z >= y:
+                vs = [i000, idx(b1[m], g0[m], r0[m]), idx(b1[m], g1[m], r0[m]), i111]
+                ws = [1.0 - z, z - y, y - x, x]
+            elif z >= x:
+                vs = [i000, idx(b0[m], g1[m], r0[m]), idx(b1[m], g1[m], r0[m]), i111]
+                ws = [1.0 - y, y - z, z - x, x]
+            else:
+                vs = [i000, idx(b0[m], g1[m], r0[m]), idx(b0[m], g1[m], r1[m]), i111]
+                ws = [1.0 - y, y - x, x - z, z]
+        verts[m] = vs; wts[m] = ws
+    uniq_v, inv = np.unique(verts, return_inverse=True)
+    A_uniq = bspline_3d_design_matrix(LUT48_P3_PTS[uniq_v], BSPLINE_M)
+    A_tet = np.einsum("mj,mjk->mk", wts, A_uniq[inv.reshape(M, 4)])
+    return verts, wts, A_tet
+
+MONO_TET_RAYS = [_precompute_tet_ray(r) for r in (MONO_RAYS + [GRAY_FINE_P3])]
+
+
+def solve_monotonic_bspline_bw(ATW_AT, ATW_r, p_bw, margin=0.00045):
+    """Active-set quadratic projection onto strict 48^3 tetrahedral monotonicity across all rays."""
+    base_H = ATW_AT + 0.0025 * BSPLINE_LAP_GRAM + BSPLINE_RIDGE_MAT
     C = np.linalg.solve(base_H, ATW_r)
-    y_phys_rays = [eval_phys_bw_mono_srgb(r, p_bw) for r in MONO_RAYS]
+    phys48 = eval_phys_bw_mono_srgb(LUT48_P3_PTS, p_bw)
+    tet_yp_A = [(np.sum(wts * phys48[verts], axis=1), A_tet) for verts, wts, A_tet in MONO_TET_RAYS]
     H_pen = np.zeros_like(base_H)
     g_pen = np.zeros_like(ATW_r)
-    margin = 0.00045
-    for _ in range(20):
+    for _ in range(25):
         viol_D = []
         viol_b = []
-        for yp, Ar in zip(y_phys_rays, MONO_A_RAYS):
+        for yp, Ar in tet_yp_A:
             y_cur = yp + Ar @ C
             diffs = np.diff(y_cur)
-            bad = np.where(diffs < margin)[0]
+            dA = Ar[1:] - Ar[:-1]
+            active = np.max(np.abs(dA), axis=1) > 1e-5
+            bad = np.where((diffs < margin) & active)[0]
             if len(bad) > 0:
-                D_sub = Ar[bad + 1] - Ar[bad]
-                b_sub = (margin + 0.00015) - (yp[bad + 1] - yp[bad])
-                viol_D.append(D_sub)
-                viol_b.append(b_sub)
+                viol_D.append(dA[bad])
+                viol_b.append((margin + 0.00015) - (yp[bad + 1] - yp[bad]))
         if not viol_D:
             break
         D_all = np.vstack(viol_D)
@@ -803,10 +890,24 @@ def check_quantized_lut_gates(sid, proc_code, is_bw, cube48):
     if w_luma[0] <= 0.945 or p3_wluma <= 0.945:
         return False, f"W65 ({w_luma[0]:.4f}, {p3_wluma:.4f})"
 
-    # 3. 64-pt Gray & Sunset & 8aa Monotonicity (on quantized UInt16 tetrahedral LUT!)
-    _, _, g_liny, g_luma = eval_baked_lut_p3in(cube48, GRAY64_P3)
+    # 3. 64-pt Gray & Sunset & 8aa Monotonicity + Per-Channel Monotonicity & Highlight Slope Continuity!
+    _, g64_ext, g_liny, g_luma = eval_baked_lut_p3in(cube48, GRAY64_P3)
     if np.min(np.diff(g_liny)) < 0.0 or np.min(np.diff(g_luma)) < 0.0:
         return False, f"gray_mono ({np.min(np.diff(g_liny)):.2e}, {np.min(np.diff(g_luma)):.2e})"
+    if np.min(np.diff(g64_ext, axis=0)) < -0.001:
+        return False, f"gray64_ch_mono ({np.min(np.diff(g64_ext, axis=0)):.4f})"
+    _, gf_ext, _, _ = eval_baked_lut_p3in(cube48, GRAY_FINE_P3)
+    min_fine_step = float(np.min(np.diff(gf_ext, axis=0)))
+    max_cum_drop = max(float(np.max(np.maximum.accumulate(gf_ext[:, c]) - gf_ext[:, c])) for c in range(3))
+    if min_fine_step < -0.001 or max_cum_drop > 0.001:
+        return False, f"gray_ch_mono (step={min_fine_step:.4f}, cumDrop={max_cum_drop:.4f})"
+    _, _, _, gs_luma = eval_baked_lut_p3in(cube48, GRAY_SLOPE_P3)
+    gs_dl = np.diff(gs_luma) / GRAY_SLOPE_DLOG2
+    base_slope = float(np.mean(gs_dl[GRAY_SLOPE_BASE_MASK]))
+    hi_max_slope = float(np.max(gs_dl[GRAY_SLOPE_HI_MASK]))
+    slope_ratio = hi_max_slope / max(base_slope, 1e-4)
+    if slope_ratio > 1.78:
+        return False, f"hi_slope_cliff (ratio={slope_ratio:.2f}x, max={hi_max_slope:.3f}/EV)"
     for r_lbl, ray in [("sunP3", SUN64_P3), ("sunSc", SUN64_SCENE_P3), ("sun8aa", SUN8AA_SCENE_P3)]:
         _, _, _, rl = eval_baked_lut_p3in(cube48, ray)
         if np.min(np.diff(rl)) < 0.0:
@@ -891,8 +992,6 @@ def solve_single_empirical_stock(entry):
                 250.0 * max(0.962 - hi[3], 0.0),
                 120.0 * max(0.001 - (hi[4] - hi[3]), 0.0), # keep strict positive slope up to 8.0!
             ]
-            if sid == "rolleiIR400":
-                pen.append(600.0 * max(0.9985 - hi[5], 0.0))
             if sid == "ilfordHP5":
                 pen.append(400.0 * max(hi[1] - 0.945, 0.0))
                 pen.append(400.0 * max(0.025 - (hi[2] - hi[1]), 0.0))
@@ -901,12 +1000,10 @@ def solve_single_empirical_stock(entry):
         sol = least_squares(bw_res, x0, bounds=(lb, ub), max_nfev=300, xtol=1e-7, ftol=1e-7)
         p_bw = [round(float(v), 5) for v in sol.x]
 
-        if sid == "rolleiIR400":
-            tgt_tr_y = np.minimum(tgt_tr_y, 0.9910)
         res_tr = tgt_tr_y - eval_phys_bw_mono_srgb(TRAIN_P3, p_bw)
         C_raw = SYS_INV_ATW @ res_tr # shape (1000,)
-        IB, IG, IR = np.meshgrid(np.arange(BSPLINE_M), np.arange(BSPLINE_M), np.arange(BSPLINE_M), indexing="ij")
-        hi_shell = (np.maximum(IB, np.maximum(IG, IR)).ravel() >= 8)
+        hi_shell = (BSPLINE_SHELL_MAX >= 8)
+        shell9 = (BSPLINE_SHELL_MAX >= 9)
 
         ATW_AT = ATW_BSP @ A_BSP_TRAIN
         ATW_r = ATW_BSP @ res_tr
@@ -916,6 +1013,9 @@ def solve_single_empirical_stock(entry):
         best_eta = 0.0
         found = False
         candidates = [(C_raw, 1.0), (C_proj, 1.0)]
+        for m_extra in [0.003, 0.005, 0.008, 0.012]:
+            candidates.append((solve_monotonic_bspline_bw(ATW_AT, ATW_r, p_bw, margin=m_extra), 0.998))
+        candidates += [(np.where(shell9, eh * C_proj, C_proj), round(0.995 + 0.005 * eh, 4)) for eh in [0.50, 0.0]]
         candidates += [(np.where(hi_shell, eh * C_proj, C_proj), round(0.99 + 0.01 * eh, 3)) for eh in [0.75, 0.50, 0.25, 0.0]]
         for lam_extra in [0.02, 0.10, 0.50]:
             c_sm = solve_monotonic_bspline_bw(ATW_AT + lam_extra * BSPLINE_LAP_GRAM, ATW_r, p_bw)
@@ -978,16 +1078,6 @@ def solve_single_empirical_stock(entry):
             x0[0:3] = [-4.0, -6.5, -5.5]; x0[6:12] = [0.14, 0.02, 0.18, 0.01, 0.10, 0.18]
             x0[12:15] = [0.60, 0.61, 0.60]; x0[21:24] = [3.05, 3.08, 3.05]
             x0[30:33] = [4.0, 4.1, 4.0]; x0[36:39] = [-7.0, -4.5, -9.5]; x0[39:42] = [3.25, 3.25, 3.10]
-        elif sid == "fuji160c":
-            # Fuji Pro 160C ("C" = High-Contrast Commercial): crisp punchy HDR contrast & vivid P3 dyes
-            x0[0:3] = [7.0, 5.5, 4.5]; x0[6:12] = [0.52, 0.08, 0.54, 0.02, 0.24, 0.42]
-            x0[12:15] = [0.80, 0.80, 0.79]; x0[21:24] = [4.25, 4.25, 4.22]
-            x0[30:33] = [10.2, 10.2, 10.2]; x0[36:39] = [9.5, -10.5, -12.5]; x0[39:42] = [2.12, 2.12, 2.08]
-        elif sid == "kodakVision3_50D":
-            # Kodak Vision3 50D on Vision Premier 2393 high-contrast show-print stock
-            x0[0:3] = [8.5, 5.0, 4.5]; x0[6:12] = [0.52, 0.08, 0.52, 0.03, 0.26, 0.45]
-            x0[12:15] = [0.82, 0.81, 0.80]; x0[21:24] = [4.28, 4.25, 4.28]
-            x0[30:33] = [10.0, 10.0, 10.0]; x0[36:39] = [10.0, -10.5, -12.0]; x0[39:42] = [2.12, 2.12, 2.08]
         elif sid == "kodakVision3_250D":
             # Kodak Vision3 250D on standard 2383 wide-latitude cinema print stock
             x0[0:3] = [-6.5, -5.0, -5.5]; x0[6:12] = [0.10, 0.01, 0.14, 0.01, 0.08, 0.16]
@@ -1105,19 +1195,18 @@ def solve_single_empirical_stock(entry):
             pen.append(350.0 * max(0.82 - chk_ext[9, 1], 0.0))
             pen.append(350.0 * max(0.88 - chk_ext[10, 2], 0.0))
         elif sid in ("fuji160c", "kodakVision3_50D"):
-            # Authentic high-contrast commercial (160C) / Vision Premier 2393 (50D) crisp HDR shoulder & deep P3 emerald
-            pen.append(250.0 * max(0.985 - chk_lum[6], 0.0))
-            pen.append(200.0 * max(chk_ext[2, 0] - (-0.28), 0.0))
+            # Keep natural v0.0.6 empirical highlight shoulder (no forced 0.985 cliff!), preserving crisp P3 emerald saturation
+            pen.append(120.0 * max(chk_ext[2, 0] - (-0.22), 0.0))
         elif sid in ("pro400h", "kodakVision3_250D"):
             # Authentic wide-latitude portrait (400H) / 2383 cinema (250D) soft HDR highlight roll-off
             pen.append(250.0 * max(chk_lum[6] - 0.895, 0.0))
             pen.append(150.0 * max((-0.15) - chk_ext[2, 0], 0.0))
 
-        reg_w = 0.08 if sid in ("pro400h", "fuji160c", "kodakVision3_50D", "kodakVision3_250D") else 0.015
+        reg_w = 0.08 if sid in ("pro400h", "kodakVision3_250D") else 0.015
         reg = reg_w * ((x - x0) / x_span)
         return np.concatenate([diff.ravel(), np.array(pen), reg])
 
-    sol = least_squares(color_res, x0, bounds=(lb, ub), max_nfev=320, xtol=1e-7, ftol=1e-7)
+    sol = least_squares(color_res, x0, bounds=(lb, ub), max_nfev=360, xtol=1e-7, ftol=1e-7)
     sp_fit = unpack_color(sol.x)
     sp_fit["negSpan"] = [round(float(v), 4) for v in sp_fit["negSpan"]]
     sp_fit["blueLongSigma"] = round(float(sp_fit["blueLongSigma"]), 3)
@@ -1126,14 +1215,26 @@ def solve_single_empirical_stock(entry):
 
     res_tr = tgt_tr_p3_srgb - eval_phys_color_p3_srgb(TRAIN_P3, sp_fit)
     C_raw = SYS_INV_ATW @ res_tr # shape (1000, 3)
-    IB, IG, IR = np.meshgrid(np.arange(BSPLINE_M), np.arange(BSPLINE_M), np.arange(BSPLINE_M), indexing="ij")
-    hi_shell = (np.maximum(IB, np.maximum(IG, IR)).ravel() >= 8)
+    hi_shell = (BSPLINE_SHELL_MAX >= 8)
+    shell9 = (BSPLINE_SHELL_MAX >= 9)
+    shell78 = (BSPLINE_SHELL_MAX >= 7)
 
     best_cp = np.zeros_like(C_raw)
     best_eta = 0.0
     reason = ""
     found = False
-    candidates_c = [(np.where(hi_shell[:, None], eh * C_raw, C_raw), round(0.99 + 0.01 * eh, 3) if eh < 1.0 else 1.0) for eh in [1.0, 0.75, 0.50, 0.25, 0.0]]
+    candidates_c = [(C_raw, 1.0)]
+    candidates_c += [(np.where(shell9[:, None], e9 * C_raw, C_raw), round(0.995 + 0.005 * e9, 4)) for e9 in [0.50, 0.0]]
+    candidates_c += [(np.where(hi_shell[:, None], eh * C_raw, C_raw), round(0.99 + 0.01 * eh, 3)) for eh in [0.75, 0.50, 0.25, 0.0]]
+    candidates_c += [(np.where(shell78[:, None], np.where(hi_shell[:, None], 0.0, e7 * C_raw), C_raw), round(0.98 + 0.01 * e7, 3)) for e7 in [0.75, 0.50, 0.25, 0.0]]
+    # Stronger shell-localized ridge refits (keeps E<=0.61 midtones nearly untouched while damping E>0.72)
+    for r8, r9 in [(0.5, 4.0), (2.0, 16.0), (8.0, 64.0)]:
+        rd = np.full(BSPLINE_M ** 3, 1e-4, dtype=np.float64)
+        rd[BSPLINE_SHELL_MAX == 8] = r8
+        rd[BSPLINE_SHELL_MAX >= 9] = r9
+        c_rd = np.linalg.solve(ATW_BSP @ A_BSP_TRAIN + 0.0025 * BSPLINE_LAP_GRAM + np.diag(rd), ATW_BSP @ res_tr)
+        candidates_c.append((c_rd, 0.985))
+        candidates_c.append((np.where(hi_shell[:, None], 0.0, c_rd), 0.982))
     candidates_c += [(np.minimum(C_raw, cp_max), 0.98) for cp_max in [0.12, 0.08, 0.05, 0.03, 0.015]]
     candidates_c += [(et * C_raw, et) for et in [0.92, 0.85, 0.78, 0.70, 0.60, 0.45, 0.30, 0.0]]
     for c_mod, tag_eta in candidates_c:
@@ -1190,19 +1291,37 @@ def run_unit_tests():
 
 
 def main():
+    parser = argparse.ArgumentParser(description="Arch C Hybrid Empirical Spectral Target Solver")
+    parser.add_argument("--only", type=str, default="", help="Comma-separated stock IDs to refit (default: all 66)")
+    parser.add_argument("--merge", action="store_true", help="Merge --only refitted entries into existing JSON, keeping all other stocks bit-for-bit untouched")
+    args = parser.parse_args()
+
     run_unit_tests()
     t_all = time.time()
     empirical_entries = [e for e in STOCK_MANIFEST if e[5] != "frozen"]
     assert len(empirical_entries) == 66
 
     results_by_id = {"kodakFunSaver800": FROZEN_FUNSAVER_SPEC}
-    stats = []
+    if args.only:
+        only_set = {s.strip() for s in args.only.split(",") if s.strip()}
+        valid_ids = {e[0] for e in empirical_entries}
+        unknown = only_set - valid_ids
+        assert not unknown, f"Unknown stock IDs in --only: {sorted(unknown)}"
+        if args.merge:
+            with open(OUT_JSON) as f:
+                existing = json.load(f)
+            for rec in existing["stocks"]:
+                results_by_id[rec["id"]] = rec
+        target_entries = [e for e in empirical_entries if e[0] in only_set]
+    else:
+        target_entries = empirical_entries
 
-    max_workers = min(8, os.cpu_count() or 4)
-    print(f"Solving 66 empirical film stocks in parallel across {max_workers} workers (Arch C: 44-D Physical + 10^3 C^2 B-Spline)...")
+    stats = []
+    max_workers = min(8, os.cpu_count() or 4, max(1, len(target_entries)))
+    print(f"Solving {len(target_entries)} empirical film stocks in parallel across {max_workers} workers (Arch C: 44-D Physical + 10^3 C^2 B-Spline)...")
 
     with concurrent.futures.ProcessPoolExecutor(max_workers=max_workers) as pool:
-        fut_map = {pool.submit(solve_single_empirical_stock, e): e[0] for e in empirical_entries}
+        fut_map = {pool.submit(solve_single_empirical_stock, e): e[0] for e in target_entries}
         done_cnt = 0
         for fut in concurrent.futures.as_completed(fut_map):
             sid = fut_map[fut]
@@ -1210,16 +1329,15 @@ def main():
             done_cnt += 1
             results_by_id[sid] = rec
             stats.append((sid, val_l1, val_psnr, eta, rec["isMonochrome"]))
-            print(f"  [{done_cnt:2d}/66] {sid:<22} | Val1331 L1={val_l1:.5f} ({val_l1*255:4.2f}/255) | PSNR={val_psnr:5.2f}dB | η={eta:.2f} | {dt:.2f}s")
+            print(f"  [{done_cnt:2d}/{len(target_entries)}] {sid:<22} | Val1331 L1={val_l1:.5f} ({val_l1*255:4.2f}/255) | PSNR={val_psnr:5.2f}dB | η={eta:.3f} | {dt:.2f}s")
 
-    ordered_stocks = [results_by_id[e[0]] for e in STOCK_MANIFEST]
     l1_vals = [s[1] for s in stats]
     psnr_vals = [s[2] for s in stats]
     worst = max(stats, key=lambda s: s[1])
 
     print("-" * 100)
     print(
-        f"66 EMPIRICAL STOCKS FIT SUMMARY ({time.time() - t_all:.1f}s total):\n"
+        f"{len(target_entries)} EMPIRICAL STOCKS FIT SUMMARY ({time.time() - t_all:.1f}s total):\n"
         f"  Median Val1331 Mean L1 : {np.median(l1_vals):.5f} ({np.median(l1_vals)*255:.2f}/255)\n"
         f"  Mean   Val1331 Mean L1 : {np.mean(l1_vals):.5f} ({np.mean(l1_vals)*255:.2f}/255)\n"
         f"  Worst  Val1331 Mean L1 : {worst[1]:.5f} ({worst[1]*255:.2f}/255) on {worst[0]} (<= 0.016 PASS!)\n"
@@ -1227,16 +1345,18 @@ def main():
     )
     assert worst[1] <= 0.016, f"Worst Mean L1 {worst[1]} on {worst[0]} exceeded 0.016!"
 
-    payload = {
-        "version": 1,
-        "bsplineM": BSPLINE_M,
-        "refGridSRGB": REF_GRID_1D,
-        "stocks": ordered_stocks
-    }
-    with open(OUT_JSON, "w") as f:
-        json.dump(payload, f, separators=(",", ":"))
-    sz_mb = os.path.getsize(OUT_JSON) / (1024 * 1024)
-    print(f"Wrote {OUT_JSON} ({sz_mb:.2f} MB, 67 deterministic stock entries).")
+    if (not args.only) or args.merge:
+        ordered_stocks = [results_by_id[e[0]] for e in STOCK_MANIFEST]
+        payload = {
+            "version": 1,
+            "bsplineM": BSPLINE_M,
+            "refGridSRGB": REF_GRID_1D,
+            "stocks": ordered_stocks
+        }
+        with open(OUT_JSON, "w") as f:
+            json.dump(payload, f, separators=(",", ":"))
+        sz_mb = os.path.getsize(OUT_JSON) / (1024 * 1024)
+        print(f"Wrote {OUT_JSON} ({sz_mb:.2f} MB, 67 deterministic stock entries).")
 
 
 if __name__ == "__main__":
