@@ -21,7 +21,7 @@ public enum ShaderSource {
         float4 optics1;     // sharpness, hasLeak (0/1), leakMargin, leakSeed
         float4 film0;       // processCode (0=none, 1=colorNeg, 2=bwNeg, 3=slide, 4=instant, 5=cinemaNeg/ECN-2), grainSeed, storeHDRAlpha (0/1), stockExposureEV
         float4 film1;       // filmK, filmScale, lutFlags (bit 0 = Display P3 HDR .dlut), hdrLutWhite (8.0)
-        float4 optics2;     // lensCharacter (0..1), scannerTone (0..1), 0, 0
+        float4 optics2;     // lensCharacter (0..1), scannerTone (0..1), grainRowStart, grainRowEnd (0 = full height)
     };
 
     struct DisplayUniforms {
@@ -405,63 +405,62 @@ public enum ShaderSource {
         return (n1 * 0.88f + n2 * w2) * rsqrt(0.7744f + w2 * w2) * 1.12f;
     }
 
-    // Grain coordinates in crystal-cell units, anchored to the final (cropped / straightened) print frame:
-    // for a digital photo the crop IS the photograph, so grain keeps the same size relative to the finished
-    // frame regardless of crop or straighten zoom, and the field is identical across preview proxy / full-res /
-    // every export resolution. `footprintCells` returns the frame area (in cells) integrated by one output
-    // pixel (the scan aperture).
-    inline float2 grainFilmCoord(
+    // Stationary per-band film-plane coordinates in crystal-cell units, anchored symmetrically to the final
+    // (cropped / straightened) print frame center. Each discrete scale band `bandIndex` has a fixed pitch
+    // `2200 / 2^(bandIndex / bandsPerOctave)` and an independent deterministic spatial salt derived from
+    // `(grainSeed, bandIndex)`, so dragging Grain Size morphs spectrally in place with zero zoom/sliding
+    // while remaining bit-exact across preview proxy, full-res, and every export resolution.
+    inline float2 grainBandCoord(
         uint2 gid,
         uint outW,
         uint outH,
+        int bandIndex,
+        float bandsPerOctave,
         constant ProcessUniforms& u,
         thread float& footprintCells
     ) {
-        float cellsPerLong = 2200.0f / max(u.grain0.y, 0.25f);
+        float bandSize = exp2(float(bandIndex) / bandsPerOctave);
+        float cellsPerLong = 2200.0f / max(bandSize, 0.25f);
         float outLong = float(max(max(outW, outH), 1u));
         footprintCells = cellsPerLong / outLong;
-        float2 seedOffset = float2(0.0f);
-        if (u.film0.y > 0.5f) {
-            uint gs = uint(round(u.film0.y));
-            float ox = float(pcg32(gs ^ 0x9E3779B9u) & 0x00FFFFFFu) * (4096.0f / 16777216.0f);
-            float oy = float(pcg32(gs ^ 0x85EBCA6Bu) & 0x00FFFFFFu) * (4096.0f / 16777216.0f);
-            seedOffset = float2(ox, oy);
-        }
-        return (float2(gid) + 0.5f) * footprintCells + seedOffset;
+
+        float2 centeredPx = (float2(gid) + 0.5f) - 0.5f * float2(float(outW), float(outH));
+
+        uint gs = (u.film0.y > 0.5f) ? uint(round(u.film0.y)) : 0u;
+        uint bSalt = uint(bandIndex + 32) * 0x9E3779B1u;
+        uint hx = pcg32(gs ^ bSalt ^ 0x9E3779B9u);
+        uint hy = pcg32(gs ^ (bSalt * 0x85EBCA77u) ^ 0x85EBCA6Bu);
+        float2 bandOffset = float2(
+            256.0f + float(hx & 0x00FFFFFFu) * (4096.0f / 16777216.0f),
+            256.0f + float(hy & 0x00FFFFFFu) * (4096.0f / 16777216.0f)
+        );
+        return centeredPx * footprintCells + bandOffset;
     }
 
-    // Silver-halide / dye-cloud grain modelled as print-density granularity (Kodak E-58, Kane & Cookingham 1998):
-    //  1. The density field lives on the film plane; each output pixel area-integrates it over its footprint,
-    //     so RMS granularity obeys Selwyn's law (sigma * sqrt(A) ~ const) and a 2048px render matches a
-    //     full-res render downsampled to 2048px instead of showing aliased per-pixel white noise.
-    //  2. Density noise is applied multiplicatively in linear light (T = 10^-D), so blacks stay clean and
-    //     the visual tone response follows print density, peaking in the lighter middle tones
-    //     (Kodak: "graininess reproduced in the print is most apparent in the lighter middle tones").
-    //  3. Color-negative dye layers: channel-independent printing-density noise with sigma_B ~ 2 sigma_R ~ 2 sigma_G,
-    //     normalised to constant visual RMS granularity sigma_v = sqrt(.2368 sR^2 + .6579 sG^2 + .1053 sB^2).
-    inline float3 applySilverHalideGrain(
-        float3 srgb,
+    // Evaluates zero-mean per-channel (R, G, B) optical-density noise for one stationary scale band,
+    // with exact per-band Selwyn scan-aperture integration and Kane & Cookingham dye-layer NPS normalization.
+    inline float3 evalGrainBandLayerNoise(
         uint2 gid,
         uint outW,
         uint outH,
+        int bandIndex,
+        float bandsPerOctave,
+        float grainRoughness,
+        float grainChroma,
+        bool hasChroma,
+        bool multiLayer,
         constant ProcessUniforms& u
     ) {
-        float grainIntensity = u.grain0.x;
-        if (grainIntensity <= 1e-4f) return srgb;
-
-        float grainRoughness = u.grain0.z;
-        float grainChroma = clamp(u.grain0.w, 0.0f, 1.0f);
-        bool hasChroma = grainChroma > 0.001f;
-        bool multiLayer = u.grainPhysics.x > 0.5f;
-
         float footprint;
-        float2 filmCoord = grainFilmCoord(gid, outW, outH, u, footprint);
+        float2 filmCoord = grainBandCoord(gid, outW, outH, bandIndex, bandsPerOctave, u, footprint);
 
         // Scan-aperture integration of the achromatic (visually dominant, Bartleson) grain: stratified 2x2 taps
-        // across the pixel footprint whenever a pixel spans a noticeable part of a crystal cell. The tap spread
-        // eases in from 0 (= point sample) over footprint 0.24..0.40 cells so granularity stays continuous.
-        int taps = (footprint < 0.24f) ? 1 : 2;
-        float tapSpread = footprint * smoothstep(0.24f, 0.40f, footprint);
+        // across the pixel footprint whenever a pixel spans a noticeable part of a crystal cell. Below 0.36 cells
+        // (e.g. 45MP 8256px prints at normal grain sizes), crystals are already ~3-4x oversampled above Nyquist,
+        // so single-tap sampling avoids 4x redundant ALU while ramping smoothly over 0.36..0.58 cells with exact
+        // C1 continuity into the Selwyn analytical tail (which equals 1.0 identically for all footprint <= 0.767).
+        int taps = (footprint < 0.36f) ? 1 : 2;
+        float tapSpread = footprint * smoothstep(0.36f, 0.58f, footprint);
         float4 acc = float4(0.0f);
         for (int sy = 0; sy < taps; sy++) {
             for (int sx = 0; sx < taps; sx++) {
@@ -528,6 +527,51 @@ public enum ShaderSource {
                     -0.70f * cWarmCool - 0.35f * cGreenMag
                 ) * (grainChroma * 0.55f);
             }
+        }
+        return layerNoise;
+    }
+
+    // Silver-halide / dye-cloud grain modelled as print-density granularity (Kodak E-58, Kane & Cookingham 1998):
+    //  1. Stationary Equal-Power Multi-Band Spectral Morphing (half-octave bands, ratio sqrt(2) ~ 1.414x):
+    //     crossfades two fixed stationary scale bands in zero-mean optical-density space with cos/sin
+    //     equal-power weights (w0^2 + w1^2 == 1), eliminating Photoshop-style spatial zoom/slide on size drag.
+    //  2. Each band runs exact Selwyn scan-aperture integration (sigma * sqrt(A) ~ const) so 512..8256px
+    //     renders maintain consistent granularity and zero aliasing.
+    //  3. Density noise is applied multiplicatively in linear light (T = 10^-D), peaking in lighter midtones.
+    inline float3 applySilverHalideGrain(
+        float3 srgb,
+        uint2 gid,
+        uint outW,
+        uint outH,
+        constant ProcessUniforms& u
+    ) {
+        float grainIntensity = u.grain0.x;
+        if (grainIntensity <= 1e-4f) return srgb;
+
+        float grainRoughness = u.grain0.z;
+        float grainChroma = clamp(u.grain0.w, 0.0f, 1.0f);
+        bool hasChroma = grainChroma > 0.001f;
+        bool multiLayer = u.grainPhysics.x > 0.5f;
+
+        const float bandsPerOctave = 2.0f;
+        float grainSize = clamp(u.grain0.y, 0.25f, 4.0f);
+        float uBand = log2(grainSize) * bandsPerOctave;
+        int k0 = int(floor(uBand));
+        int k1 = k0 + 1;
+        float t = clamp(uBand - float(k0), 0.0f, 1.0f);
+        float angle = t * 1.57079633f; // pi / 2
+        float w0 = cos(angle);
+        float w1 = sin(angle);
+
+        float3 layerNoise = float3(0.0f);
+        for (int bi = 0; bi < 2; bi++) {
+            float wBand = (bi == 0) ? w0 : w1;
+            if (wBand < 1e-4f) continue;
+            int bandIdx = (bi == 0) ? k0 : k1;
+            layerNoise += wBand * evalGrainBandLayerNoise(
+                gid, outW, outH, bandIdx, bandsPerOctave,
+                grainRoughness, grainChroma, hasChroma, multiLayer, u
+            );
         }
 
         // Print density of the local tone (reflection density relative to paper white)
@@ -787,8 +831,11 @@ public enum ShaderSource {
         float shadows = u.basic0.w;
 
         if (abs(shadows) > 1e-4f) {
-            float pShadowLuma = linearToSRGBChannel(clamp(luma, 0.0f, 1.0f));
-            float shMask = pow(clamp(1.0f - pShadowLuma / 0.55f, 0.0f, 1.0f), 1.8f);
+            // Use peak-aware luminance (== luma on neutral gray) so vivid saturated red/blue subjects
+            // are never misclassified as deep shadows and blown past 1.0 under shadow lift.
+            float pShadowLuma = linearToSRGBChannel(clamp(peakLuma, 0.0f, 1.0f));
+            float uSh = clamp(1.0f - pShadowLuma / 0.55f, 0.0f, 1.0f);
+            float shMask = (uSh > 1e-6f) ? pow(uSh, 1.8f) : 0.0f;
             if (shadows > 1e-4f) {
                 // Smooth perceptual shadow lift with gentle black-point toe anchor (zero 5px edge halo)
                 float toeAnchor = mix(0.78f, 1.0f, smoothstep(0.0f, 0.045f, pShadowLuma));
@@ -1150,11 +1197,14 @@ public enum ShaderSource {
     ) {
         uint outW = uint(u.dimensions.z);
         uint outH = uint(u.dimensions.w);
-        if (gid.x >= outW || gid.y >= outH) return;
+        uint yStart = uint(max(0.0f, round(u.optics2.z)));
+        uint yEnd = (u.optics2.w > 0.5f) ? min(outH, uint(round(u.optics2.w))) : outH;
+        uint2 px = uint2(gid.x, gid.y + yStart);
+        if (px.x >= outW || px.y >= yEnd) return;
 
-        float3 srgb = baseTex.read(gid).rgb;
-        srgb = applySilverHalideGrain(srgb, gid, outW, outH, u);
-        dstTex.write(float4(srgb, 1.0f), gid);
+        float3 srgb = baseTex.read(px).rgb;
+        srgb = applySilverHalideGrain(srgb, px, outW, outH, u);
+        dstTex.write(float4(srgb, 1.0f), px);
     }
 
     // MARK: - Film Halation Compute Kernels
@@ -1332,18 +1382,23 @@ public enum ShaderSource {
 
         float sumI = 0.0f;
         float sumII = 0.0f;
+        float sumP = 0.0f;
+        float sumPP = 0.0f;
         for (int sy = 0; sy < gridN; sy++) {
             float v = uvBase.y + ((float(sy) + 0.5f) / float(gridN)) * cellSize.y;
             for (int sx = 0; sx < gridN; sx++) {
                 float uCoord = uvBase.x + ((float(sx) + 0.5f) / float(gridN)) * cellSize.x;
                 float3 rgb = clamp(srcTex.sample(s, float2(uCoord, v)).rgb, 0.0f, 1.0f);
                 float luma = dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
+                float peak = max(rgb.r, max(rgb.g, rgb.b));
                 sumI += luma;
                 sumII += luma * luma;
+                sumP += peak;
+                sumPP += peak * peak;
             }
         }
         float invCount = 1.0f / float(gridN * gridN);
-        dstTex.write(float4(sumI * invCount, sumII * invCount, 0.0f, 1.0f), gid);
+        dstTex.write(float4(sumI * invCount, sumII * invCount, sumP * invCount, sumPP * invCount), gid);
     }
 
     kernel void clarity_ab(
@@ -1356,7 +1411,7 @@ public enum ShaderSource {
         uint h = uint(params.z);
         if (gid.x >= w || gid.y >= h) return;
 
-        float2 st = statsTex.read(gid).rg;
+        float4 st = statsTex.read(gid);
         float meanI = st.x;
         float meanII = st.y;
         float varI = max(0.0f, meanII - meanI * meanI);
@@ -1366,7 +1421,16 @@ public enum ShaderSource {
         float v2 = varI * varI;
         float a = v2 / (v2 + eps * eps);
         float b = meanI - a * meanI;
-        abTex.write(float4(a, b, 0.0f, 1.0f), gid);
+
+        // Independent peak-channel 2nd-order guided-filter coefficients in .zw (used by scannerTone;
+        // ignored by .rg16Float highlightGuided textures; identical to .rg on neutral gray)
+        float meanP = st.z;
+        float meanPP = st.w;
+        float varP = max(0.0f, meanPP - meanP * meanP);
+        float vp2 = varP * varP;
+        float aP = vp2 / (vp2 + eps * eps);
+        float bP = meanP - aP * meanP;
+        abTex.write(float4(a, b, aP, bP), gid);
     }
 
     kernel void clarity_composite(
@@ -1391,7 +1455,7 @@ public enum ShaderSource {
         const float3 lumaW = float3(0.2126f, 0.7152f, 0.0722f);
         float I = dot(baseRGB, lumaW);
 
-        float2 ab = abTex.sample(s, uv).rg;
+        float4 ab = abTex.sample(s, uv);
         float envBaseLuma = clamp(ab.x * I + ab.y, 0.0f, 1.0f);
         float midMask = smoothstep(0.02f, 0.14f, I) * (1.0f - smoothstep(0.86f, 0.99f, I));
         float clarity = params.x;
@@ -1437,9 +1501,11 @@ public enum ShaderSource {
 
         float3 finalSRGB = outRGB + gamutDelta;
 
-        // Frontier / Noritsu Lab Scanner Low-Frequency Shadow Latitude Support (zero halo!):
-        // Driven purely by the 2nd-order guided-filter envelope envBaseLuma so local pixel-to-pixel
-        // contrast & chroma ratios remain 100% crisp and unwashed while dark backlit zones open up airily.
+        // Frontier / Noritsu Lab Scanner Low-Frequency Shadow Latitude Support (zero halo, strictly monotonic):
+        // Driven by the dedicated peak-channel 2nd-order guided-filter envelope `envPeak` (ab.zw) with a
+        // perceptual shadow falloff and Mobius headroom anchor so bright saturated reds/blues (low Rec.709 luma,
+        // high peak channel) are never misclassified as deep shadows and highlights never clip past 1.0,
+        // while neutral dark shadows keep crisp, airy Frontier/Noritsu shadow lift.
         if (scannerTone > 1e-4f) {
             float outAspect = float(w) / max(float(h), 1.0f);
             float2 aspectScale = (outAspect >= 1.0f)
@@ -1449,12 +1515,16 @@ public enum ShaderSource {
             float maxR2 = dot(aspectScale, aspectScale);
             float rNorm2 = clamp(dot(vp, vp) / max(maxR2, 1e-5f), 0.0f, 1.0f);
             float centerMask = 1.0f - 0.72f * rNorm2;
-            float blackAnchor = smoothstep(0.018f, 0.12f, I);
-            float envLin = clamp(srgbToLinearChannel(envBaseLuma), 0.0f, 1.0f);
-            float shadowZone = pow(clamp(1.0f - envLin / 0.28f, 0.0f, 1.0f), 1.35f) * blackAnchor * centerMask;
-            float scanGain = exp2(scannerTone * (3.42f * shadowZone));
-            float3 linScan = srgbToLinear(finalSRGB) * scanGain;
-            finalSRGB = linearToSRGB(linScan);
+            float peakCh = max(baseRGB.r, max(baseRGB.g, baseRGB.b));
+            float blackAnchor = smoothstep(0.018f, 0.12f, peakCh);
+            float envPeak = clamp(ab.z * peakCh + ab.w, 0.0f, 1.0f);
+            float uShadow = clamp(1.0f - envPeak / 0.62f, 0.0f, 1.0f);
+            float shadowZone = (uShadow > 1e-6f ? pow(uShadow, 1.40f) : 0.0f) * blackAnchor * centerMask;
+            float scanGain = exp2(scannerTone * (4.40f * shadowZone));
+            float3 linIn = srgbToLinear(finalSRGB);
+            float linPeak = clamp(max(linIn.r, max(linIn.g, linIn.b)), 0.0f, 1.0f);
+            float effGain = scanGain / (1.0f + (scanGain - 1.0f) * linPeak);
+            finalSRGB = linearToSRGB(linIn * effGain);
         }
 
         dstTex.write(float4(clamp(finalSRGB, -0.5f, 1.25f), rawBase4.a), gid);

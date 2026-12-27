@@ -15,6 +15,55 @@ enum FilmShelfFilter: String, CaseIterable {
     case all, favorites, color, bw
 }
 
+/// Canonical 5-tier ISO grain texture presets for the Darkroom UI.
+/// Maps cleanly onto all 8 non-none `GrainProfile` cases while keeping `BlixCore` rawValues untouched.
+enum GrainISOTier: Int, CaseIterable, Identifiable, Equatable {
+    case iso100
+    case iso200
+    case iso400
+    case iso800
+    case iso1600
+
+    var id: Int { rawValue }
+
+    init?(profile: GrainProfile) {
+        switch profile {
+        case .none:
+            return nil
+        case .fine100, .monoFine100:
+            self = .iso100
+        case .warm200:
+            self = .iso200
+        case .medium400, .silverMono:
+            self = .iso400
+        case .coarse800:
+            self = .iso800
+        case .night1600, .monoPush1600:
+            self = .iso1600
+        }
+    }
+
+    func resolvedProfile(isBWStock: Bool) -> GrainProfile {
+        switch self {
+        case .iso100: return isBWStock ? .monoFine100 : .fine100
+        case .iso200: return .warm200
+        case .iso400: return isBWStock ? .silverMono : .medium400
+        case .iso800: return .coarse800
+        case .iso1600: return isBWStock ? .monoPush1600 : .night1600
+        }
+    }
+
+    var l10nKey: L10n.Key {
+        switch self {
+        case .iso100: return .grainFine100
+        case .iso200: return .grainWarm200
+        case .iso400: return .grainClassic400
+        case .iso800: return .grainCoarse800
+        case .iso1600: return .grainNight1600
+        }
+    }
+}
+
 enum LoupeMagnification: Int, CaseIterable, Identifiable {
     case x2 = 2
     case x4 = 4
@@ -272,8 +321,7 @@ final class EditorViewModel: ObservableObject {
     @Published var filter = LibraryFilter() {
         didSet {
             let items = filteredItems
-            let needsReselect = filter.flagFilter != oldValue.flagFilter
-                || selectedItemURL == nil
+            let needsReselect = selectedItemURL == nil
                 || !items.contains(where: { $0.url == selectedItemURL })
             if needsReselect {
                 let firstURL = items.first?.url
@@ -368,15 +416,26 @@ final class EditorViewModel: ObservableObject {
     private var loadingIndicatorTask: Task<Void, Never>?
     private var prefetchProxyTask: Task<Void, Never>?
     private var fullResDecodeTask: Task<Void, Never>?
-    private var fullResRenderTask: Task<Void, Never>?
+    private var fullResRenderDebounceTask: Task<Void, Never>?
     private var saveDebounceTask: Task<Void, Never>?
     private var activeLoadToken: UInt64 = 0
     private var isDecodingProxy = false
     private var hasDirtyEdits = false
     private var isSuppressingPersist = false
+    private var previewRetryTask: Task<Void, Never>?
+    private var previewRetryCount: Int = 0
     private var isPreviewRendering = false
     private var hasPendingPreviewRender = false
     private var previewGeneration: Int = 0
+    private var editRevision: UInt64 = 0
+    private var previewOutputRevision: UInt64 = 0
+    private var fullResOutputRevision: UInt64 = 0
+    private var fullResDecodeToken: UInt64 = 0
+    private var isFullResDecodingActive = false
+    private var isFullResGPUWorkInFlight = false
+    private var fullResRenderPhotoGeneration: Int = -1
+    private var hasPendingFullResRender = false
+    private var fullResRenderImmediatePending = false
 
     var filteredItems: [FilmFrame] {
         libraryItems.filter { filter.matches($0) }
@@ -620,8 +679,7 @@ final class EditorViewModel: ObservableObject {
 
         proxyDecodeTask?.cancel()
         prefetchProxyTask?.cancel()
-        fullResDecodeTask?.cancel()
-        fullResRenderTask?.cancel()
+        cancelPendingFullResWork(clearTextures: false)
         proxyCache.clear()
 
         self.libraryItems = newItems
@@ -658,8 +716,7 @@ final class EditorViewModel: ObservableObject {
         flushPendingSaveIfNeeded()
         proxyDecodeTask?.cancel()
         prefetchProxyTask?.cancel()
-        fullResDecodeTask?.cancel()
-        fullResRenderTask?.cancel()
+        cancelPendingFullResWork(clearTextures: false)
         proxyCache.clear()
         activeRollID = id
         rollStore.setActiveRoll(id)
@@ -739,11 +796,13 @@ final class EditorViewModel: ObservableObject {
             currentActiveURL = nil
             metadata = nil
             previewGeneration &+= 1
+            editRevision &+= 1
+            previewOutputRevision = 0
             hasPendingPreviewRender = false
+            resetPreviewRetryState()
             proxyTexture = nil
             outputTexture = nil
-            fullResTexture = nil
-            fullResOutputTexture = nil
+            cancelPendingFullResWork(clearTextures: true)
             workspaceMode = .contactSheet
         }
     }
@@ -775,6 +834,32 @@ final class EditorViewModel: ObservableObject {
         setFlag(.unflagged, for: url)
     }
 
+    /// Picks the nearest surviving photo BEFORE `oldIndex` (`oldIndex - 1` down to `0`);
+    /// falls forward only when index `0` or all preceding photos were removed, or returns `nil` if empty.
+    private static func nearestPreviousSurvivingURL(
+        previousURLs: [URL],
+        oldIndex: Int,
+        survivingURLs: [URL]
+    ) -> URL? {
+        guard !survivingURLs.isEmpty else { return nil }
+        let survivingSet = Set(survivingURLs)
+        if oldIndex > 0 {
+            for i in stride(from: min(oldIndex - 1, previousURLs.count - 1), through: 0, by: -1) {
+                if survivingSet.contains(previousURLs[i]) {
+                    return previousURLs[i]
+                }
+            }
+        }
+        if oldIndex + 1 < previousURLs.count {
+            for i in (oldIndex + 1)..<previousURLs.count {
+                if survivingSet.contains(previousURLs[i]) {
+                    return previousURLs[i]
+                }
+            }
+        }
+        return survivingURLs.first
+    }
+
     @discardableResult
     func trashRejectedOriginals() -> (trashedCount: Int, freedBytes: Int64, failedCount: Int) {
         let targets = rejectedItems
@@ -795,6 +880,12 @@ final class EditorViewModel: ObservableObject {
 
         if !trashedURLs.isEmpty {
             let trashedSet = Set(trashedURLs)
+            let prevFilteredURLs = filteredItems.map(\.url)
+            let prevLibraryURLs = libraryItems.map(\.url)
+            let prevSelectedURL = selectedItemURL
+            let prevSelectedFilteredIdx = prevSelectedURL.flatMap { prevFilteredURLs.firstIndex(of: $0) }
+            let prevSelectedLibraryIdx = prevSelectedURL.flatMap { prevLibraryURLs.firstIndex(of: $0) }
+
             catalogStore.removeRecords(for: trashedURLs)
             proxyCache.remove(urls: trashedURLs)
             libraryItems.removeAll { trashedSet.contains($0.url) }
@@ -806,27 +897,7 @@ final class EditorViewModel: ObservableObject {
                 captureTimestamps.removeValue(forKey: u)
                 loadedLightTableEXIFURLs.remove(u)
             }
-            if let sel = selectedItemURL, trashedSet.contains(sel) {
-                selectedItemURL = libraryItems.first?.url
-                loupeImage = nil
-                loupeImageURL = nil
-                clearLightTableFullRes()
-                if isLoupeMode, let firstURL = selectedItemURL {
-                    loadLoupePreview(for: firstURL)
-                }
-            }
-            if let active = currentActiveURL, trashedSet.contains(active) {
-                currentActiveURL = nil
-                metadata = nil
-                previewGeneration &+= 1
-                hasPendingPreviewRender = false
-                proxyTexture = nil
-                outputTexture = nil
-                fullResTexture = nil
-                fullResOutputTexture = nil
-                workspaceMode = .contactSheet
-            }
-            // Re-number remaining frames sequentially
+            // Re-number remaining frames sequentially before updating selection / previews
             for i in libraryItems.indices {
                 let old = libraryItems[i]
                 libraryItems[i] = FilmFrame(
@@ -838,6 +909,60 @@ final class EditorViewModel: ObservableObject {
                     isPrinted: old.isPrinted,
                     metadata: old.metadata
                 )
+            }
+
+            if let sel = prevSelectedURL, trashedSet.contains(sel) {
+                let survivingFilteredURLs = filteredItems.map(\.url)
+                let survivingLibraryURLs = libraryItems.map(\.url)
+                let nextURL: URL?
+                if !survivingFilteredURLs.isEmpty {
+                    if let oldIdx = prevSelectedFilteredIdx {
+                        nextURL = Self.nearestPreviousSurvivingURL(
+                            previousURLs: prevFilteredURLs,
+                            oldIndex: oldIdx,
+                            survivingURLs: survivingFilteredURLs
+                        )
+                    } else if let oldIdx = prevSelectedLibraryIdx {
+                        nextURL = Self.nearestPreviousSurvivingURL(
+                            previousURLs: prevLibraryURLs,
+                            oldIndex: oldIdx,
+                            survivingURLs: survivingFilteredURLs
+                        )
+                    } else {
+                        nextURL = survivingFilteredURLs.first
+                    }
+                } else if let oldIdx = prevSelectedLibraryIdx {
+                    nextURL = Self.nearestPreviousSurvivingURL(
+                        previousURLs: prevLibraryURLs,
+                        oldIndex: oldIdx,
+                        survivingURLs: survivingLibraryURLs
+                    )
+                } else {
+                    nextURL = survivingLibraryURLs.first
+                }
+
+                selectedItemURL = nextURL
+                loupeImage = nil
+                loupeImageURL = nil
+                developedLoupeImage = nil
+                developedLoupeImageURL = nil
+                clearLightTableFullRes()
+                if isLoupeMode, let nextURL {
+                    loadLoupePreview(for: nextURL)
+                }
+            }
+            if let active = currentActiveURL, trashedSet.contains(active) {
+                currentActiveURL = nil
+                metadata = nil
+                previewGeneration &+= 1
+                editRevision &+= 1
+                previewOutputRevision = 0
+                hasPendingPreviewRender = false
+                resetPreviewRetryState()
+                proxyTexture = nil
+                outputTexture = nil
+                cancelPendingFullResWork(clearTextures: true)
+                workspaceMode = .contactSheet
             }
             updateStats(for: activeRollID, items: libraryItems)
         }
@@ -904,7 +1029,7 @@ final class EditorViewModel: ObservableObject {
                             maxLongEdge: 512,
                             device: engine.device,
                             ciContext: engine.backgroundCIContext,
-                            commandQueue: engine.backgroundCommandQueue
+                            commandQueue: engine.ciBackgroundCommandQueue
                         )
                     }
                     if Task.isCancelled { return }
@@ -944,7 +1069,8 @@ final class EditorViewModel: ObservableObject {
             targetMaxLongEdge: 360,
             storageMode: .private,
             grainPhysics: grainPhysics,
-            grainSeed: grainSeed
+            grainSeed: grainSeed,
+            useBackgroundQueue: true
         ),
         let srgbSpace = CGColorSpace(name: CGColorSpace.sRGB),
         let extSRGB = CGColorSpace(name: CGColorSpace.extendedSRGB),
@@ -980,7 +1106,7 @@ final class EditorViewModel: ObservableObject {
 
         let task = Task.detached(priority: .utility) {
             if !immediate {
-                try? await Task.sleep(nanoseconds: 120_000_000)
+                try? await Task.sleep(nanoseconds: 380_000_000)
                 if Task.isCancelled { return }
             }
             guard let cgImage = Self.renderThumbnailCGImage(
@@ -1182,7 +1308,7 @@ final class EditorViewModel: ObservableObject {
                             maxLongEdge: nil,
                             device: engine.device,
                             ciContext: engine.backgroundCIContext,
-                            commandQueue: engine.backgroundCommandQueue
+                            commandQueue: engine.ciBackgroundCommandQueue
                         )
                     }
                     if Task.isCancelled { return }
@@ -1194,7 +1320,8 @@ final class EditorViewModel: ObservableObject {
                         targetMaxLongEdge: nil,
                         storageMode: .private,
                         grainPhysics: grainPhysics,
-                        grainSeed: RenderEngine.grainSeed(for: url)
+                        grainSeed: RenderEngine.grainSeed(for: url),
+                        useBackgroundQueue: true
                     )
                     if Task.isCancelled { return }
 
@@ -1676,7 +1803,7 @@ final class EditorViewModel: ObservableObject {
                         maxLongEdge: 2048,
                         device: engine.device,
                         ciContext: engine.backgroundCIContext,
-                        commandQueue: engine.backgroundCommandQueue
+                        commandQueue: engine.ciBackgroundCommandQueue
                     )
                     cache.insert(url: url, metadata: meta, texture: decoded)
                     sourceTex = decoded
@@ -1688,8 +1815,10 @@ final class EditorViewModel: ObservableObject {
                     params: edits,
                     lut: lut,
                     targetMaxLongEdge: 2048,
+                    storageMode: .private,
                     grainPhysics: grainPhysics,
-                    grainSeed: RenderEngine.grainSeed(for: url)
+                    grainSeed: RenderEngine.grainSeed(for: url),
+                    useBackgroundQueue: true
                 )
                 if Task.isCancelled { return }
 
@@ -1834,6 +1963,9 @@ final class EditorViewModel: ObservableObject {
         let prevDarkroomIdx = removingFromDarkroom
             ? darkroomItems.firstIndex(where: { $0.url == target })
             : nil
+        let trackLightTableFilterRemoval = (workspaceMode == .contactSheet && !isFocusCullingMode && !isCompareMode && target == selectedItemURL)
+        let prevFilteredURLs = trackLightTableFilterRemoval ? filteredItems.map(\.url) : []
+        let prevFilteredIdx = trackLightTableFilterRemoval ? prevFilteredURLs.firstIndex(of: target) : nil
 
         catalogStore.update(url: target, flag: flag)
         catalogStore.save()
@@ -1856,19 +1988,42 @@ final class EditorViewModel: ObservableObject {
                 proxyDecodeTask?.cancel()
                 loadingIndicatorTask?.cancel()
                 prefetchProxyTask?.cancel()
-                fullResDecodeTask?.cancel()
-                fullResRenderTask?.cancel()
                 currentActiveURL = nil
                 metadata = nil
+                previewGeneration &+= 1
+                editRevision &+= 1
+                previewOutputRevision = 0
+                hasPendingPreviewRender = false
+                resetPreviewRetryState()
                 proxyTexture = nil
                 outputTexture = nil
-                fullResTexture = nil
-                fullResOutputTexture = nil
+                cancelPendingFullResWork(clearTextures: true)
                 histogram = nil
                 isLoading = false
-                isFullResReady = false
-                isUpgradingFullRes = false
                 workspaceMode = .contactSheet
+            }
+        } else if trackLightTableFilterRemoval {
+            let survivingFilteredURLs = filteredItems.map(\.url)
+            if !survivingFilteredURLs.contains(target) {
+                let nextURL = prevFilteredIdx.flatMap {
+                    Self.nearestPreviousSurvivingURL(
+                        previousURLs: prevFilteredURLs,
+                        oldIndex: $0,
+                        survivingURLs: survivingFilteredURLs
+                    )
+                } ?? survivingFilteredURLs.first
+                selectedItemURL = nextURL
+                if isLoupeMode {
+                    if let nextURL {
+                        loadLoupePreview(for: nextURL)
+                    } else {
+                        loupeImage = nil
+                        loupeImageURL = nil
+                        clearLightTableFullRes()
+                        developedLoupeImage = nil
+                        developedLoupeImageURL = nil
+                    }
+                }
             }
         }
     }
@@ -1908,6 +2063,7 @@ final class EditorViewModel: ObservableObject {
         } else {
             selectedItemURL = target
             workspaceMode = .darkroom
+            ensureFullResUpToDateIfNeeded()
         }
     }
 
@@ -1929,6 +2085,8 @@ final class EditorViewModel: ObservableObject {
         workspaceMode = .darkroom
         if !wasAlreadyActive {
             loadRAWIntoDarkroom(url: url)
+        } else {
+            ensureFullResUpToDateIfNeeded()
         }
     }
 
@@ -1948,8 +2106,7 @@ final class EditorViewModel: ObservableObject {
         proxyDecodeTask?.cancel()
         loadingIndicatorTask?.cancel()
         prefetchProxyTask?.cancel()
-        fullResDecodeTask?.cancel()
-        fullResRenderTask?.cancel()
+        cancelPendingFullResWork(clearTextures: false)
 
         activeLoadToken &+= 1
         let loadToken = activeLoadToken
@@ -1967,9 +2124,7 @@ final class EditorViewModel: ObservableObject {
 
         let isRapidScrub = isDecodingProxy
         isDecodingProxy = true
-        fullResTexture = nil
-        isFullResReady = false
-        isUpgradingFullRes = false
+        cancelPendingFullResWork(clearTextures: true)
 
         // Only surface the blocking modal spinner if cold RAW decode exceeds 140ms (eliminates black flash strobing)
         loadingIndicatorTask = Task { [weak self] in
@@ -2001,7 +2156,8 @@ final class EditorViewModel: ObservableObject {
                     url: url,
                     maxLongEdge: 2048,
                     device: engine.device,
-                    ciContext: engine.ciContext
+                    ciContext: engine.ciContext,
+                    commandQueue: engine.commandQueue
                 )
                 cache.insert(url: url, metadata: meta, texture: tex)
                 if Task.isCancelled { return }
@@ -2041,11 +2197,11 @@ final class EditorViewModel: ObservableObject {
             captureISOs[url] = iso
         }
         previewGeneration &+= 1
+        editRevision &+= 1
+        previewOutputRevision = 0
         hasPendingPreviewRender = false
-        fullResTexture = nil
-        fullResOutputTexture = nil
-        isFullResReady = false
-        isUpgradingFullRes = false
+        resetPreviewRetryState()
+        cancelPendingFullResWork(clearTextures: true)
         proxyTexture = tex
         if params != savedEdits {
             params = savedEdits
@@ -2114,7 +2270,7 @@ final class EditorViewModel: ObservableObject {
                         maxLongEdge: 2048,
                         device: engine.device,
                         ciContext: engine.backgroundCIContext,
-                        commandQueue: engine.backgroundCommandQueue
+                        commandQueue: engine.ciBackgroundCommandQueue
                     )
                     cache.insert(url: targetURL, metadata: meta, texture: tex)
                 } catch {
@@ -2124,20 +2280,75 @@ final class EditorViewModel: ObservableObject {
         }
     }
 
+    private func syncUpgradingFullResIndicator() {
+        let activeRenderForCurrentPhoto = !isCropping && (
+            (isFullResGPUWorkInFlight && fullResRenderPhotoGeneration == previewGeneration)
+            || (hasPendingFullResRender && fullResRenderImmediatePending)
+        )
+        let shouldShowSpinner = isFullResDecodingActive || activeRenderForCurrentPhoto
+        if isUpgradingFullRes != shouldShowSpinner {
+            isUpgradingFullRes = shouldShowSpinner
+        }
+    }
+
+    private func cancelPendingFullResWork(clearTextures: Bool) {
+        fullResDecodeToken &+= 1
+        fullResDecodeTask?.cancel()
+        fullResDecodeTask = nil
+        isFullResDecodingActive = false
+        fullResRenderDebounceTask?.cancel()
+        fullResRenderDebounceTask = nil
+        hasPendingFullResRender = false
+        fullResRenderImmediatePending = false
+        if clearTextures {
+            fullResTexture = nil
+            fullResOutputTexture = nil
+            fullResOutputRevision = 0
+            isFullResReady = false
+        }
+        syncUpgradingFullResIndicator()
+    }
+
+    private func ensureFullResUpToDateIfNeeded() {
+        guard let url = currentActiveURL, proxyTexture != nil else { return }
+        if fullResTexture == nil {
+            if fullResDecodeTask == nil {
+                startFullResDecode(for: url)
+            }
+        } else if !isCropping,
+                  fullResOutputRevision < editRevision,
+                  fullResRenderDebounceTask == nil,
+                  !isFullResGPUWorkInFlight {
+            scheduleFullResRender(immediate: true)
+        }
+    }
+
     private func startFullResDecode(for url: URL) {
         guard let engine = renderEngine else { return }
+        fullResDecodeToken &+= 1
+        let decodeToken = fullResDecodeToken
+        let generation = previewGeneration
         fullResDecodeTask?.cancel()
+        isFullResDecodingActive = false
+        syncUpgradingFullResIndicator()
 
         // Wait until the user settles on the frame before starting an uninterruptible 45MP+ RAW demosaic,
         // so `← / →` browsing never gets queued behind full-sensor CIRAWFilter & 14-level mipmap work.
         let settleNs: UInt64 = (isOpticalLoupeActive || zoomScale > 1.05) ? 160_000_000 : 420_000_000
-        fullResDecodeTask = Task.detached(priority: .utility) { [rawLoader] in
+        fullResDecodeTask = Task.detached(priority: .utility) { [rawLoader, weak self] in
             try? await Task.sleep(nanoseconds: settleNs)
             if Task.isCancelled { return }
 
-            let stillCurrent = await MainActor.run { () -> Bool in
-                guard self.currentActiveURL == url, !Task.isCancelled else { return false }
-                self.isUpgradingFullRes = true
+            let stillCurrent = await MainActor.run { [weak self] () -> Bool in
+                guard let self,
+                      self.fullResDecodeToken == decodeToken,
+                      self.previewGeneration == generation,
+                      self.currentActiveURL == url,
+                      !Task.isCancelled else {
+                    return false
+                }
+                self.isFullResDecodingActive = true
+                self.syncUpgradingFullResIndicator()
                 return true
             }
             guard stillCurrent else { return }
@@ -2148,55 +2359,142 @@ final class EditorViewModel: ObservableObject {
                     maxLongEdge: nil,
                     device: engine.device,
                     ciContext: engine.backgroundCIContext,
-                    commandQueue: engine.backgroundCommandQueue
+                    commandQueue: engine.ciBackgroundCommandQueue
                 )
-                if Task.isCancelled { return }
-                await MainActor.run {
-                    guard self.currentActiveURL == url else { return }
+                if Task.isCancelled {
+                    await MainActor.run { [weak self] in
+                        guard let self, self.fullResDecodeToken == decodeToken else { return }
+                        self.isFullResDecodingActive = false
+                        self.fullResDecodeTask = nil
+                        self.syncUpgradingFullResIndicator()
+                    }
+                    return
+                }
+                await MainActor.run { [weak self] in
+                    guard let self,
+                          self.fullResDecodeToken == decodeToken,
+                          self.previewGeneration == generation,
+                          self.currentActiveURL == url else {
+                        return
+                    }
+                    self.isFullResDecodingActive = false
+                    self.fullResDecodeTask = nil
                     self.fullResTexture = fullTex
                     self.isFullResReady = true
-                    self.scheduleFullResRender(immediate: true)
+                    if !self.isCropping {
+                        self.scheduleFullResRender(immediate: true)
+                    } else {
+                        self.syncUpgradingFullResIndicator()
+                    }
                 }
             } catch {
-                await MainActor.run {
-                    if self.currentActiveURL == url {
-                        self.isUpgradingFullRes = false
-                    }
+                await MainActor.run { [weak self] in
+                    guard let self, self.fullResDecodeToken == decodeToken else { return }
+                    self.isFullResDecodingActive = false
+                    self.fullResDecodeTask = nil
+                    self.syncUpgradingFullResIndicator()
                 }
             }
         }
     }
 
-    private func scheduleFullResRender(immediate: Bool) {
-        fullResRenderTask?.cancel()
-        guard let engine = renderEngine,
-              let fullTex = fullResTexture,
-              let url = currentActiveURL else {
+    private func scheduleFullResRender(immediate: Bool, retryCount: Int = 0) {
+        fullResRenderDebounceTask?.cancel()
+        fullResRenderDebounceTask = nil
+
+        guard renderEngine != nil,
+              fullResTexture != nil,
+              currentActiveURL != nil,
+              !isCropping else {
+            hasPendingFullResRender = false
+            fullResRenderImmediatePending = false
+            syncUpgradingFullResIndicator()
             return
         }
 
+        if immediate && !isPreviewRendering {
+            executeFullResRenderNow(retryCount: retryCount)
+            return
+        }
+
+        // Clear any immediate-pending flag so active dragging waits for this new debounce window.
+        hasPendingFullResRender = false
+        fullResRenderImmediatePending = false
+
+        let generation = previewGeneration
+        let scheduledRevision = editRevision
+        let delayNs: UInt64 = immediate
+            ? 120_000_000
+            : (retryCount > 0 ? 500_000_000 : 450_000_000)
+        fullResRenderDebounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: delayNs)
+            guard let self, !Task.isCancelled else { return }
+            // Never launch a 45MP background compute pass while an interactive preview render is in flight.
+            while self.isPreviewRendering {
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                guard !Task.isCancelled else { return }
+                guard self.previewGeneration == generation,
+                      self.editRevision == scheduledRevision,
+                      !self.isCropping,
+                      self.fullResTexture != nil else {
+                    self.fullResRenderDebounceTask = nil
+                    self.syncUpgradingFullResIndicator()
+                    return
+                }
+            }
+            self.fullResRenderDebounceTask = nil
+            guard self.previewGeneration == generation,
+                  self.editRevision == scheduledRevision,
+                  !self.isCropping,
+                  self.fullResTexture != nil else {
+                self.syncUpgradingFullResIndicator()
+                return
+            }
+            self.executeFullResRenderNow(retryCount: retryCount)
+        }
+    }
+
+    private func executeFullResRenderNow(retryCount: Int = 0) {
+        guard let engine = renderEngine,
+              let fullTex = fullResTexture,
+              let url = currentActiveURL,
+              !isCropping else {
+            hasPendingFullResRender = false
+            fullResRenderImmediatePending = false
+            syncUpgradingFullResIndicator()
+            return
+        }
+
+        if fullResOutputTexture != nil && fullResOutputRevision == editRevision {
+            hasPendingFullResRender = false
+            fullResRenderImmediatePending = false
+            syncUpgradingFullResIndicator()
+            return
+        }
+
+        // Serialize 45MP GPU renders so rapid edit pauses never pile up multiple ~1.2GB allocations.
+        if isFullResGPUWorkInFlight {
+            hasPendingFullResRender = true
+            fullResRenderImmediatePending = true
+            return
+        }
+
+        let generation = previewGeneration
+        let targetRevision = editRevision
         let snapshotParams = params
         let snapshotBefore = showBefore
         let renderParams = snapshotBefore ? EditParameters(geometry: snapshotParams.geometry) : snapshotParams
         let snapshotLUT: LUT3D? = snapshotBefore ? nil : activeLUT
         let snapshotPhysics = settings.grainPhysics
-        if immediate && !isUpgradingFullRes {
-            isUpgradingFullRes = true
-        }
 
-        fullResRenderTask = Task.detached(priority: .userInitiated) {
-            if !immediate {
-                try? await Task.sleep(nanoseconds: 260_000_000)
-                if Task.isCancelled { return }
-                await MainActor.run {
-                    guard self.currentActiveURL == url, !Task.isCancelled else { return }
-                    if !self.isUpgradingFullRes {
-                        self.isUpgradingFullRes = true
-                    }
-                }
-            }
-            if Task.isCancelled { return }
+        isFullResGPUWorkInFlight = true
+        fullResRenderPhotoGeneration = generation
+        hasPendingFullResRender = false
+        fullResRenderImmediatePending = false
+        syncUpgradingFullResIndicator()
 
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let renderedResult: Result<MTLTexture, Error>
             do {
                 let rendered = try engine.render(
                     source: fullTex,
@@ -2206,25 +2504,63 @@ final class EditorViewModel: ObservableObject {
                     storageMode: .private,
                     grainPhysics: snapshotPhysics,
                     generateMipmaps: true,
-                    grainSeed: RenderEngine.grainSeed(for: url)
+                    grainSeed: RenderEngine.grainSeed(for: url),
+                    useBackgroundQueue: true
                 )
-                if Task.isCancelled { return }
-                await MainActor.run {
-                    guard self.currentActiveURL == url,
-                          self.params == snapshotParams,
-                          self.showBefore == snapshotBefore else {
-                        return
-                    }
-                    self.fullResOutputTexture = rendered
-                    self.isUpgradingFullRes = false
-                    self.renderVersion &+= 1
-                }
+                renderedResult = .success(rendered)
             } catch {
-                await MainActor.run {
-                    if self.currentActiveURL == url {
-                        self.isUpgradingFullRes = false
+                renderedResult = .failure(error)
+            }
+
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.isFullResGPUWorkInFlight = false
+
+                let isCurrentPhoto = (self.previewGeneration == generation && self.currentActiveURL == url)
+                var didFailCurrentRevision = false
+
+                if isCurrentPhoto && !self.isCropping {
+                    switch renderedResult {
+                    case .success(let rendered):
+                        if self.editRevision == targetRevision {
+                            self.fullResOutputTexture = rendered
+                            self.fullResOutputRevision = targetRevision
+                            self.renderVersion &+= 1
+                        }
+                    case .failure:
+                        if self.editRevision == targetRevision {
+                            didFailCurrentRevision = true
+                        }
                     }
                 }
+
+                let needsFullRes = !self.isCropping
+                    && self.fullResTexture != nil
+                    && self.fullResOutputRevision < self.editRevision
+
+                if needsFullRes {
+                    if self.hasPendingFullResRender {
+                        self.hasPendingFullResRender = false
+                        let runNow = self.fullResRenderImmediatePending
+                        self.fullResRenderImmediatePending = false
+                        if runNow {
+                            self.scheduleFullResRender(immediate: true, retryCount: 0)
+                        } else if self.fullResRenderDebounceTask == nil {
+                            self.scheduleFullResRender(immediate: false, retryCount: 0)
+                        }
+                    } else if didFailCurrentRevision {
+                        if retryCount < 1 && self.fullResRenderDebounceTask == nil {
+                            self.scheduleFullResRender(immediate: false, retryCount: retryCount + 1)
+                        }
+                    } else if self.fullResRenderDebounceTask == nil {
+                        self.scheduleFullResRender(immediate: false, retryCount: 0)
+                    }
+                } else {
+                    self.hasPendingFullResRender = false
+                    self.fullResRenderImmediatePending = false
+                }
+
+                self.syncUpgradingFullResIndicator()
             }
         }
     }
@@ -2271,12 +2607,27 @@ final class EditorViewModel: ObservableObject {
         }
     }
 
+    private func resetPreviewRetryState() {
+        previewRetryTask?.cancel()
+        previewRetryTask = nil
+        previewRetryCount = 0
+    }
+
     func reprocess() {
         guard renderEngine != nil, proxyTexture != nil else { return }
 
-        fullResRenderTask?.cancel()
+        editRevision &+= 1
+        previewRetryTask?.cancel()
+        previewRetryTask = nil
+
         if !isCropping && fullResTexture != nil {
             scheduleFullResRender(immediate: false)
+        } else {
+            fullResRenderDebounceTask?.cancel()
+            fullResRenderDebounceTask = nil
+            hasPendingFullResRender = false
+            fullResRenderImmediatePending = false
+            syncUpgradingFullResIndicator()
         }
 
         if isPreviewRendering {
@@ -2288,6 +2639,9 @@ final class EditorViewModel: ObservableObject {
 
     private func startPreviewRender() {
         guard let engine = renderEngine, let source = proxyTexture else { return }
+        previewRetryTask?.cancel()
+        previewRetryTask = nil
+
         var effectiveParams = showBefore ? EditParameters(geometry: params.geometry) : params
         if isCropping {
             effectiveParams.geometry.cropX = 0
@@ -2299,6 +2653,7 @@ final class EditorViewModel: ObservableObject {
         isPreviewRendering = true
         hasPendingPreviewRender = false
         let generation = previewGeneration
+        let targetRevision = editRevision
         let lut: LUT3D? = showBefore ? nil : activeLUT
         let physics = settings.grainPhysics
 
@@ -2319,12 +2674,62 @@ final class EditorViewModel: ObservableObject {
                 if self.previewGeneration == generation {
                     switch result {
                     case .success(let (outTex, hist)):
-                        self.outputTexture = outTex
-                        self.fullResOutputTexture = nil
-                        self.histogram = hist
-                        self.renderVersion &+= 1
+                        self.resetPreviewRetryState()
+                        if targetRevision >= self.previewOutputRevision {
+                            self.outputTexture = outTex
+                            self.previewOutputRevision = targetRevision
+                            self.histogram = hist
+                            // Never clobber a full-res render that has already caught up to this revision!
+                            if self.fullResOutputRevision < targetRevision {
+                                self.fullResOutputTexture = nil
+                                self.fullResOutputRevision = 0
+                            }
+                            self.renderVersion &+= 1
+                        }
                     case .failure(let error):
-                        self.errorMessage = error.localizedDescription
+                        let isRetryableGPUFailure: Bool
+                        if let renderErr = error as? RenderEngineError {
+                            if renderErr.isTransientGPUError {
+                                isRetryableGPUFailure = true
+                            } else if case .commandBufferFailed = renderErr {
+                                isRetryableGPUFailure = true
+                            } else {
+                                isRetryableGPUFailure = false
+                            }
+                        } else {
+                            isRetryableGPUFailure = false
+                        }
+
+                        let retryDelaysNs: [UInt64] = [150_000_000, 350_000_000]
+                        if isRetryableGPUFailure && self.previewRetryCount < retryDelaysNs.count && self.proxyTexture != nil {
+                            let delayNs = retryDelaysNs[self.previewRetryCount]
+                            self.previewRetryCount += 1
+                            self.hasPendingPreviewRender = false
+                            let retryGen = self.previewGeneration
+                            let retryRev = self.editRevision
+                            self.previewRetryTask?.cancel()
+                            self.previewRetryTask = Task { @MainActor [weak self] in
+                                try? await Task.sleep(nanoseconds: delayNs)
+                                guard let self, !Task.isCancelled else { return }
+                                self.previewRetryTask = nil
+                                guard self.previewGeneration == retryGen,
+                                      self.editRevision == retryRev,
+                                      self.proxyTexture != nil else {
+                                    return
+                                }
+                                if self.isPreviewRendering {
+                                    self.hasPendingPreviewRender = true
+                                } else {
+                                    self.startPreviewRender()
+                                }
+                            }
+                            return
+                        } else {
+                            self.resetPreviewRetryState()
+                            self.hasPendingPreviewRender = false
+                            self.errorMessage = error.localizedDescription
+                            return
+                        }
                     }
                 }
                 if self.hasPendingPreviewRender && self.proxyTexture != nil {
@@ -2773,12 +3178,62 @@ final class EditorViewModel: ObservableObject {
         }
     }
 
-    func selectGrainProfile(_ profile: GrainProfile) {
+    var isActiveStockBW: Bool {
+        CuratedFilmCatalog.stock(for: params.filmLUT.selectedPresetID)?.category == .blackAndWhite
+    }
+
+    /// Reference defaults for the currently active grain profile, respecting stock-tailored recipes
+    /// and zeroing chroma on B&W stocks so slider reset and `Custom` detection stay consistent.
+    var activeGrainDefaults: FilmGrainSettings {
+        let currentProfile = params.grain.profile
+        guard currentProfile != .none else { return .none }
         let recipeGrain = activeStockRecipe.grain
-        if profile != .none && profile == recipeGrain.profile {
+        if currentProfile == recipeGrain.profile {
+            return recipeGrain
+        }
+        var defaults = currentProfile.defaultSettings
+        if isActiveStockBW {
+            defaults.chromaAmount = 0.0
+        }
+        return defaults
+    }
+
+    /// True when fine-tune texture controls (`size`, `roughness`, or color `chromaAmount`) deviate from
+    /// `activeGrainDefaults` (> 0.005). Adjusting `intensity` alone never marks a preset as Custom.
+    var isGrainTextureCustomized: Bool {
+        let grain = params.grain
+        guard grain.profile != .none else { return false }
+        let defaults = activeGrainDefaults
+        if abs(grain.size - defaults.size) > 0.005 { return true }
+        if abs(grain.roughness - defaults.roughness) > 0.005 { return true }
+        if !isActiveStockBW && !grain.profile.isMonochrome && abs(grain.chromaAmount - defaults.chromaAmount) > 0.005 {
+            return true
+        }
+        return false
+    }
+
+    func selectGrainTier(_ tier: GrainISOTier?) {
+        guard let tier else {
+            selectGrainProfile(.none)
+            return
+        }
+        selectGrainProfile(tier.resolvedProfile(isBWStock: isActiveStockBW))
+    }
+
+    func selectGrainProfile(_ profile: GrainProfile) {
+        if profile == .none {
+            params.grain = .none
+            return
+        }
+        let recipeGrain = activeStockRecipe.grain
+        if profile == recipeGrain.profile {
             params.grain = recipeGrain
         } else {
-            params.grain = profile.defaultSettings
+            var next = profile.defaultSettings
+            if isActiveStockBW {
+                next.chromaAmount = 0.0
+            }
+            params.grain = next
         }
     }
 

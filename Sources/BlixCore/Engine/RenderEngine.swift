@@ -1,6 +1,7 @@
 import Foundation
 import CoreImage
 import Metal
+import OSLog
 import simd
 
 public enum RenderEngineError: LocalizedError {
@@ -9,6 +10,18 @@ public enum RenderEngineError: LocalizedError {
     case pipelineCreationFailed(String)
     case textureAllocationFailed
     case commandBufferFailed
+    case transientGPUError(String)
+
+    /// True when the failure stems from a recoverable GPU execution/reset event (e.g. watchdog hang,
+    /// InnocentVictim abort during GPU recovery, transient timeout, or temporary OOM) that is safe to retry.
+    public var isTransientGPUError: Bool {
+        switch self {
+        case .transientGPUError:
+            return true
+        default:
+            return false
+        }
+    }
 
     public var errorDescription: String? {
         switch self {
@@ -20,7 +33,7 @@ public enum RenderEngineError: LocalizedError {
             return "Failed to create Metal pipeline: \(msg)"
         case .textureAllocationFailed:
             return "Failed to allocate Metal texture."
-        case .commandBufferFailed:
+        case .commandBufferFailed, .transientGPUError:
             return "Metal command buffer execution failed."
         }
     }
@@ -185,12 +198,20 @@ public struct HistogramData: Sendable {
 }
 
 public final class RenderEngine: @unchecked Sendable {
+    private static let gpuLogger = Logger(subsystem: "com.blix.engine", category: "Metal")
+
     public let device: MTLDevice
     public let commandQueue: MTLCommandQueue
+    /// Dedicated queue for raw Metal background compute renders (45MP HQ upgrade, thumbnails, Light Table),
+    /// isolated from `.priorityRequestLow` CoreImage work to prevent AGX multi-priority queue contention.
     public let backgroundCommandQueue: MTLCommandQueue
+    /// Dedicated queue backing `backgroundCIContext` (`.priorityRequestLow: true`) for background RAW
+    /// demosaicing and `CIContext.createCGImage` readbacks.
+    public let ciBackgroundCommandQueue: MTLCommandQueue
     public let ciContext: CIContext
-    /// Dedicated low-priority CIContext on a separate Metal command queue for background full-res RAW
-    /// demosaicing, neighbor proxy prefetching, and Light-Table thumbnails so interactive 2048px switching never stalls.
+    /// Dedicated low-priority CIContext on `ciBackgroundCommandQueue` for background full-res RAW
+    /// demosaicing, neighbor proxy prefetching, and Light-Table thumbnails so interactive 2048px switching
+    /// and 45MP Metal compute never contend on the same queue.
     public let backgroundCIContext: CIContext
     public let computePipeline: MTLComputePipelineState
     public let halationExtractPipeline: MTLComputePipelineState
@@ -252,7 +273,9 @@ public final class RenderEngine: @unchecked Sendable {
         ])
         let bgQueue = device.makeCommandQueue() ?? queue
         self.backgroundCommandQueue = bgQueue
-        self.backgroundCIContext = CIContext(mtlCommandQueue: bgQueue, options: [
+        let ciBgQueue = device.makeCommandQueue() ?? bgQueue
+        self.ciBackgroundCommandQueue = ciBgQueue
+        self.backgroundCIContext = CIContext(mtlCommandQueue: ciBgQueue, options: [
             .workingColorSpace: linearSpace,
             .workingFormat: CIFormat.RGBAh,
             .cacheIntermediates: false,
@@ -500,7 +523,8 @@ public final class RenderEngine: @unchecked Sendable {
         blindRecipe: BlindDevelopRecipe? = nil,
         grainPhysics: GrainPhysicsOptions = GrainPhysicsOptions(),
         generateMipmaps: Bool = false,
-        grainSeed: UInt32 = 0
+        grainSeed: UInt32 = 0,
+        useBackgroundQueue: Bool = false
     ) throws -> MTLTexture {
         let dims = Self.computeOutputDimensions(
             sourceWidth: source.width,
@@ -525,14 +549,39 @@ public final class RenderEngine: @unchecked Sendable {
             throw RenderEngineError.textureAllocationFailed
         }
 
-        guard let cmdBuffer = commandQueue.makeCommandBuffer(),
-              let encoder = cmdBuffer.makeComputeCommandEncoder() else {
+        let queue = useBackgroundQueue ? backgroundCommandQueue : commandQueue
+        let splitStages = max(dims.width, dims.height) > 2048
+        guard let initialCmdBuffer = queue.makeCommandBuffer(),
+              let initialEncoder = initialCmdBuffer.makeComputeCommandEncoder() else {
+            Self.gpuLogger.error("render(\(dims.width)x\(dims.height)): failed to create Metal command buffer or compute encoder")
             throw RenderEngineError.commandBufferFailed
         }
 
+        var committedBuffers: [MTLCommandBuffer] = []
+        var currentCmdBuffer = initialCmdBuffer
+        var currentEncoder: MTLComputeCommandEncoder? = initialEncoder
+        defer {
+            currentEncoder?.endEncoding()
+        }
+
+        let nextStageEncoder: (() throws -> MTLComputeCommandEncoder)? = splitStages ? {
+            currentEncoder?.endEncoding()
+            currentEncoder = nil
+            currentCmdBuffer.commit()
+            committedBuffers.append(currentCmdBuffer)
+            guard let nextCB = queue.makeCommandBuffer(),
+                  let nextEnc = nextCB.makeComputeCommandEncoder() else {
+                Self.gpuLogger.error("render(\(dims.width)x\(dims.height)): failed to allocate stage Metal command buffer")
+                throw RenderEngineError.commandBufferFailed
+            }
+            currentCmdBuffer = nextCB
+            currentEncoder = nextEnc
+            return nextEnc
+        } : nil
+
         var workTextures: [MTLTexture] = []
         try encodePipeline(
-            encoder: encoder,
+            initialEncoder: initialEncoder,
             source: source,
             dstTexture: dstTexture,
             dims: dims,
@@ -541,6 +590,8 @@ public final class RenderEngine: @unchecked Sendable {
             blindRecipe: blindRecipe,
             grainPhysics: grainPhysics,
             grainSeed: grainSeed,
+            splitStages: splitStages,
+            nextStageEncoder: nextStageEncoder,
             workTexProvider: { index in
                 let workDesc = MTLTextureDescriptor.texture2DDescriptor(
                     pixelFormat: .rgba16Float,
@@ -588,25 +639,49 @@ public final class RenderEngine: @unchecked Sendable {
             }
         )
 
-        encoder.endEncoding()
+        currentEncoder?.endEncoding()
+        currentEncoder = nil
 
         let needsMipmaps = dstTexture.mipmapLevelCount > 1
         let needsManagedSync = (dstTexture.storageMode == .managed)
-        if needsMipmaps || needsManagedSync, let blit = cmdBuffer.makeBlitCommandEncoder() {
-            if needsMipmaps {
-                blit.generateMipmaps(for: dstTexture)
+        if needsMipmaps || needsManagedSync {
+            let blitCmdBuffer: MTLCommandBuffer
+            if splitStages {
+                currentCmdBuffer.commit()
+                committedBuffers.append(currentCmdBuffer)
+                guard let nextCB = queue.makeCommandBuffer() else {
+                    Self.gpuLogger.error("render(\(dims.width)x\(dims.height)): failed to allocate final blit Metal command buffer")
+                    throw RenderEngineError.commandBufferFailed
+                }
+                blitCmdBuffer = nextCB
+            } else {
+                blitCmdBuffer = currentCmdBuffer
             }
-            if needsManagedSync {
-                blit.synchronize(resource: dstTexture)
+            if let blit = blitCmdBuffer.makeBlitCommandEncoder() {
+                if needsMipmaps {
+                    blit.generateMipmaps(for: dstTexture)
+                }
+                if needsManagedSync {
+                    blit.synchronize(resource: dstTexture)
+                }
+                blit.endEncoding()
             }
-            blit.endEncoding()
+            blitCmdBuffer.commit()
+            committedBuffers.append(blitCmdBuffer)
+        } else {
+            currentCmdBuffer.commit()
+            committedBuffers.append(currentCmdBuffer)
         }
 
-        cmdBuffer.commit()
-        cmdBuffer.waitUntilCompleted()
-
-        if cmdBuffer.status != .completed {
-            throw RenderEngineError.commandBufferFailed
+        for (stageIdx, cb) in committedBuffers.enumerated() {
+            cb.waitUntilCompleted()
+            if cb.status != .completed {
+                throw Self.classifyCommandBufferError(
+                    cb.error,
+                    status: cb.status,
+                    context: "render(stage \(stageIdx + 1)/\(committedBuffers.count), \(dims.width)x\(dims.height), bg=\(useBackgroundQueue))"
+                )
+            }
         }
 
         return dstTexture
@@ -648,6 +723,7 @@ public final class RenderEngine: @unchecked Sendable {
             )
 
             previewLock.lock()
+            var claimedSharedPool = false
             let usesSharedPool: Bool
             let dstTexture: MTLTexture
             let work0: MTLTexture
@@ -662,6 +738,7 @@ public final class RenderEngine: @unchecked Sendable {
                 if !isPreviewPoolInFlight {
                     usesSharedPool = true
                     isPreviewPoolInFlight = true
+                    claimedSharedPool = true
                     dstTexture = try nextPreviewOutputTexture(width: dims.width, height: dims.height)
                     work0 = try ensureScratchTexture(&previewWorkTex0, width: dims.width, height: dims.height)
                     work1 = try ensureScratchTexture(&previewWorkTex1, width: dims.width, height: dims.height)
@@ -709,6 +786,9 @@ public final class RenderEngine: @unchecked Sendable {
                 }
                 previewLock.unlock()
             } catch {
+                if claimedSharedPool {
+                    isPreviewPoolInFlight = false
+                }
                 previewLock.unlock()
                 throw error
             }
@@ -723,6 +803,7 @@ public final class RenderEngine: @unchecked Sendable {
             guard let cmdBuffer = commandQueue.makeCommandBuffer(),
                   let encoder = cmdBuffer.makeComputeCommandEncoder() else {
                 releasePoolIfNeeded()
+                Self.gpuLogger.error("renderPreviewAsync(\(dims.width)x\(dims.height)): failed to create Metal command buffer or compute encoder")
                 throw RenderEngineError.commandBufferFailed
             }
 
@@ -732,7 +813,7 @@ public final class RenderEngine: @unchecked Sendable {
 
             do {
                 try encodePipeline(
-                    encoder: encoder,
+                    initialEncoder: encoder,
                     source: source,
                     dstTexture: dstTexture,
                     dims: dims,
@@ -774,10 +855,16 @@ public final class RenderEngine: @unchecked Sendable {
             let sampledTotal = Int(gridW * gridH)
             let capturedThresholds = thresholds
             let capturedWideGamutP3 = useWideGamutP3
+            let previewDims = dims
             cmdBuffer.addCompletedHandler { buf in
                 releasePoolIfNeeded()
                 if buf.status != .completed {
-                    completion(.failure(RenderEngineError.commandBufferFailed))
+                    let err = Self.classifyCommandBufferError(
+                        buf.error,
+                        status: buf.status,
+                        context: "renderPreviewAsync(\(previewDims.width)x\(previewDims.height))"
+                    )
+                    completion(.failure(err))
                     return
                 }
                 let hist = Self.parseHistogramBuffer(
@@ -794,6 +881,57 @@ public final class RenderEngine: @unchecked Sendable {
         } catch {
             completion(.failure(error))
         }
+    }
+
+    /// Logs exact Metal command buffer diagnostics (`domain`, `code`, `localizedDescription`, underlying error)
+    /// and classifies recoverable GPU execution/reset faults (`InnocentVictim`, `Hang`/timeout, transient OOM,
+    /// `notPermitted`, `deviceRemoved`) as `.transientGPUError` so interactive preview can retry transparently.
+    static func classifyCommandBufferError(
+        _ error: Error?,
+        status: MTLCommandBufferStatus,
+        context: String
+    ) -> RenderEngineError {
+        guard let nsErr = error as NSError? else {
+            gpuLogger.error("\(context, privacy: .public) failed with status=\(status.rawValue, privacy: .public) error=nil")
+            return .commandBufferFailed
+        }
+
+        let underlying = nsErr.userInfo[NSUnderlyingErrorKey] as? NSError
+        let detail: String
+        if let u = underlying {
+            detail = "\(nsErr.domain)(\(nsErr.code)): \(nsErr.localizedDescription) [underlying \(u.domain)(\(u.code)): \(u.localizedDescription)]"
+        } else {
+            detail = "\(nsErr.domain)(\(nsErr.code)): \(nsErr.localizedDescription)"
+        }
+        gpuLogger.error("\(context, privacy: .public) failed with status=\(status.rawValue, privacy: .public) \(detail, privacy: .public)")
+
+        var isTransient = false
+        if nsErr.domain == MTLCommandBufferError.errorDomain,
+           nsErr.code >= 0,
+           let mtlCode = MTLCommandBufferError.Code(rawValue: UInt(nsErr.code)) {
+            switch mtlCode {
+            case .timeout, .internal, .notPermitted, .outOfMemory, .deviceRemoved:
+                isTransient = true
+            default:
+                break
+            }
+        }
+        if !isTransient {
+            let desc = detail.lowercased()
+            if desc.contains("innocentvictim")
+                || desc.contains("victim of gpu")
+                || desc.contains("gpu hang")
+                || desc.contains("00000005")
+                || desc.contains("00000003")
+                || desc.contains("recovery") {
+                isTransient = true
+            }
+        }
+        if let u = underlying, !isTransient, (u.code == 3 || u.code == 5) {
+            isTransient = true
+        }
+
+        return isTransient ? .transientGPUError(detail) : .commandBufferFailed
     }
 
     static func dispatchSizes(
@@ -1026,7 +1164,7 @@ public final class RenderEngine: @unchecked Sendable {
     }
 
     private func encodePipeline(
-        encoder: MTLComputeCommandEncoder,
+        initialEncoder: MTLComputeCommandEncoder,
         source: MTLTexture,
         dstTexture: MTLTexture,
         dims: (width: Int, height: Int),
@@ -1035,10 +1173,13 @@ public final class RenderEngine: @unchecked Sendable {
         blindRecipe: BlindDevelopRecipe?,
         grainPhysics: GrainPhysicsOptions,
         grainSeed: UInt32,
+        splitStages: Bool = false,
+        nextStageEncoder: (() throws -> MTLComputeCommandEncoder)? = nil,
         workTexProvider: (Int) throws -> MTLTexture,
         glowTexProvider: (Int, Int, Int) throws -> MTLTexture,
         highlightTexProvider: (Int, Int, Int) throws -> MTLTexture
     ) throws {
+        var encoder = initialEncoder
         let curveTex = try getOrBuildCurveTexture(curves: params.curves)
         let lutTex: MTLTexture
         if let lut = lut {
@@ -1077,7 +1218,7 @@ public final class RenderEngine: @unchecked Sendable {
             || (params.mist > 0.001)
             || halationActive
         let grainActive = (params.grain.profile != .none) && (params.grain.intensity > 0.0001)
-        let inlineGrainFlag: Float = (grainActive && !hasOpticalPostPasses) ? 1.0 : 0.0
+        let inlineGrainFlag: Float = (grainActive && !hasOpticalPostPasses && !splitStages) ? 1.0 : 0.0
         let grainSeedFloat: Float = grainSeed == 0 ? 0.0 : Float(grainSeed % 16_777_215) + 1.0
 
         let shoulderBlend: Float = (lut != nil) ? max(0.0, min(1.0, effectiveLUTIntensity)) : 0.0
@@ -1335,7 +1476,7 @@ public final class RenderEngine: @unchecked Sendable {
         if clarityOrScannerActive { activePasses.append(.clarity) }
         if params.mist > 0.001 { activePasses.append(.mist) }
         if params.halation.intensity > 0.001 { activePasses.append(.halation) }
-        if grainActive && hasOpticalPostPasses { activePasses.append(.grain) }
+        if grainActive && (hasOpticalPostPasses || splitStages) { activePasses.append(.grain) }
         if let r = blindRecipe,
            (r.unevenStrength > 0.001 || r.dustCount > 0 || r.fiberCount > 0 || r.scratchCount > 0 || r.remjetStrength > 0.001) {
             activePasses.append(.blind)
@@ -1360,12 +1501,21 @@ public final class RenderEngine: @unchecked Sendable {
 
         encoder.dispatchThreadgroups(processDispatch.groups, threadsPerThreadgroup: processDispatch.threadsPerGroup)
 
+        // Stage A -> Stage B boundary for >2048px renders so each stage commits in its own command buffer
+        if splitStages, !activePasses.isEmpty, let makeNext = nextStageEncoder {
+            encoder = try makeNext()
+        }
+
         let glowDims = Self.computeGlowDimensions(dims: dims)
 
         var currentInput = processTarget
         for (idx, pass) in activePasses.enumerated() {
             let isLast = (idx == activePasses.count - 1)
             let target: MTLTexture = isLast ? dstTexture : try workTexProvider((idx + 1) % 2)
+
+            if splitStages, idx > 0, (pass == .grain || pass == .blind), let makeNext = nextStageEncoder {
+                encoder = try makeNext()
+            }
 
             switch pass {
             case .desharpen:
@@ -1496,12 +1646,39 @@ public final class RenderEngine: @unchecked Sendable {
                 encoder.dispatchThreadgroups(haloCompDispatch.groups, threadsPerThreadgroup: haloCompDispatch.threadsPerGroup)
 
             case .grain:
-                let grainDispatch = Self.dispatchSizes(for: filmGrainPipeline, width: dims.width, height: dims.height)
-                encoder.setComputePipelineState(filmGrainPipeline)
-                encoder.setTexture(currentInput, index: 0)
-                encoder.setTexture(target, index: 1)
-                encoder.setBytes(&uniforms, length: MemoryLayout<ProcessUniforms>.stride, index: 0)
-                encoder.dispatchThreadgroups(grainDispatch.groups, threadsPerThreadgroup: grainDispatch.threadsPerGroup)
+                let pixelCount = dims.width * dims.height
+                if splitStages, pixelCount > 16_000_000, let makeNext = nextStageEncoder {
+                    let stripCount = 4
+                    let rawRows = (dims.height + stripCount - 1) / stripCount
+                    let rowsPerStrip = max(32, ((rawRows + 31) / 32) * 32)
+                    var yStart = 0
+                    var stripIndex = 0
+                    while yStart < dims.height {
+                        let yEnd = min(dims.height, yStart + rowsPerStrip)
+                        let stripH = yEnd - yStart
+                        if stripIndex > 0 {
+                            encoder = try makeNext()
+                        }
+                        var stripUniforms = uniforms
+                        stripUniforms.optics2.z = Float(yStart)
+                        stripUniforms.optics2.w = Float(yEnd)
+                        let stripDispatch = Self.dispatchSizes(for: filmGrainPipeline, width: dims.width, height: stripH)
+                        encoder.setComputePipelineState(filmGrainPipeline)
+                        encoder.setTexture(currentInput, index: 0)
+                        encoder.setTexture(target, index: 1)
+                        encoder.setBytes(&stripUniforms, length: MemoryLayout<ProcessUniforms>.stride, index: 0)
+                        encoder.dispatchThreadgroups(stripDispatch.groups, threadsPerThreadgroup: stripDispatch.threadsPerGroup)
+                        yStart = yEnd
+                        stripIndex += 1
+                    }
+                } else {
+                    let grainDispatch = Self.dispatchSizes(for: filmGrainPipeline, width: dims.width, height: dims.height)
+                    encoder.setComputePipelineState(filmGrainPipeline)
+                    encoder.setTexture(currentInput, index: 0)
+                    encoder.setTexture(target, index: 1)
+                    encoder.setBytes(&uniforms, length: MemoryLayout<ProcessUniforms>.stride, index: 0)
+                    encoder.dispatchThreadgroups(grainDispatch.groups, threadsPerThreadgroup: grainDispatch.threadsPerGroup)
+                }
 
             case .blind:
                 if let recipe = blindRecipe {

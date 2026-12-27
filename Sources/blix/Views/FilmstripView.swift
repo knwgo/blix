@@ -27,12 +27,22 @@ struct FilmstripView: View {
                     .padding(.vertical, 4)
                     .animation(.easeInOut(duration: 0.2), value: displayedItems.map(\.url))
                 }
+                .onAppear {
+                    scrollToSelected(using: proxy, animated: false)
+                }
+                .task(id: viewModel.activeRollID) {
+                    await Task.yield()
+                    guard !Task.isCancelled else { return }
+                    scrollToSelected(using: proxy, animated: false)
+                    try? await Task.sleep(nanoseconds: 30_000_000)
+                    guard !Task.isCancelled else { return }
+                    scrollToSelected(using: proxy, animated: false)
+                }
                 .onChange(of: viewModel.selectedItemURL) { _, newURL in
-                    if let url = newURL {
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            proxy.scrollTo(url, anchor: .center)
-                        }
-                    }
+                    scrollTo(url: newURL, using: proxy, animated: true)
+                }
+                .onChange(of: displayedItems.map(\.url)) { _, _ in
+                    scrollToSelected(using: proxy, animated: false)
                 }
             }
 
@@ -42,6 +52,21 @@ struct FilmstripView: View {
         }
         .frame(height: 108)
         .background(BlixTheme.panelBg)
+    }
+
+    private func scrollToSelected(using proxy: ScrollViewProxy, animated: Bool) {
+        scrollTo(url: viewModel.selectedItemURL, using: proxy, animated: animated)
+    }
+
+    private func scrollTo(url: URL?, using proxy: ScrollViewProxy, animated: Bool) {
+        guard let url, displayedItems.contains(where: { $0.url == url }) else { return }
+        if animated {
+            withAnimation(.easeInOut(duration: 0.2)) {
+                proxy.scrollTo(url, anchor: .center)
+            }
+        } else {
+            proxy.scrollTo(url, anchor: .center)
+        }
     }
 
     private func frameSize(for thumb: NSImage?, item: FilmFrame) -> CGSize {

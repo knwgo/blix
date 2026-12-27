@@ -750,18 +750,53 @@ struct ContactSheetView: View {
     // MARK: - Contact Sheet Grid
 
     private var contactSheetGrid: some View {
-        ScrollView {
-            LazyVGrid(
-                columns: [GridItem(.adaptive(minimum: viewModel.gridColumnSize, maximum: viewModel.gridColumnSize + 60), spacing: 16)],
-                spacing: 16
-            ) {
-                ForEach(viewModel.filteredItems) { item in
-                    contactSheetCard(item)
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVGrid(
+                    columns: [GridItem(.adaptive(minimum: viewModel.gridColumnSize, maximum: viewModel.gridColumnSize + 60), spacing: 16)],
+                    spacing: 16
+                ) {
+                    ForEach(viewModel.filteredItems) { item in
+                        contactSheetCard(item)
+                            .id(item.url)
+                    }
                 }
+                .padding(18)
             }
-            .padding(18)
+            .background(BlixTheme.obsidianBg)
+            .onAppear {
+                scrollGridToSelected(using: proxy, animated: false)
+            }
+            .task(id: viewModel.activeRollID) {
+                await Task.yield()
+                guard !Task.isCancelled else { return }
+                scrollGridToSelected(using: proxy, animated: false)
+                try? await Task.sleep(nanoseconds: 30_000_000)
+                guard !Task.isCancelled else { return }
+                scrollGridToSelected(using: proxy, animated: false)
+            }
+            .onChange(of: viewModel.selectedItemURL) { _, newURL in
+                scrollGridTo(url: newURL, using: proxy, animated: true)
+            }
+            .onChange(of: viewModel.filteredItems.map(\.url)) { _, _ in
+                scrollGridToSelected(using: proxy, animated: false)
+            }
         }
-        .background(BlixTheme.obsidianBg)
+    }
+
+    private func scrollGridToSelected(using proxy: ScrollViewProxy, animated: Bool) {
+        scrollGridTo(url: viewModel.selectedItemURL, using: proxy, animated: animated)
+    }
+
+    private func scrollGridTo(url: URL?, using proxy: ScrollViewProxy, animated: Bool) {
+        guard let url, viewModel.filteredItems.contains(where: { $0.url == url }) else { return }
+        if animated {
+            withAnimation(.easeInOut(duration: 0.2)) {
+                proxy.scrollTo(url, anchor: .center)
+            }
+        } else {
+            proxy.scrollTo(url, anchor: .center)
+        }
     }
 
     private func contactSheetFilmStripRow(_ rowItems: [FilmFrame], cols: Int) -> some View {

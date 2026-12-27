@@ -639,7 +639,7 @@ struct MainView: View {
             if viewModel.isUpgradingFullRes {
                 ProgressView()
                     .controlSize(.mini)
-            } else if viewModel.isFullResReady && (viewModel.fullResOutputTexture != nil || viewModel.showBefore) {
+            } else if viewModel.isFullResReady && viewModel.fullResOutputTexture != nil && !viewModel.isCropping {
                 Text("HQ")
                     .font(.system(size: 8, weight: .bold, design: .monospaced))
                     .foregroundStyle(BlixTheme.pickEmerald)

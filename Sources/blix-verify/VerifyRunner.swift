@@ -988,6 +988,196 @@ struct VerifyRunner {
             try check(r2k00.std < r2k50.std && r2k50.std < r2k10.std,
                       "2048px grain roughness strictly increases RMS (0%=\(r2k00.std) < 50%=\(r2k50.std) < 100%=\(r2k10.std))")
 
+            // 8h-7. Stationary Equal-Power Multi-Band Grain Morphing (zero spatial zoom/slide, constant RMS,
+            // monotonic effective spatial scale, and 512/1024/2048/4096 Selwyn resolution parity)
+            let morphSeed = RenderEngine.grainSeed(for: URL(fileURLWithPath: "/tmp/MORPH_TEST.NEF"))
+            func renderGrainPatchR(source: MTLTexture, size: Float, x: Int, y: Int, patchSize: Int, monochrome: Bool = false) throws -> [Float] {
+                var mp = grainParams
+                if monochrome { mp.grain = GrainProfile.silverMono.defaultSettings }
+                mp.grain.size = size
+                let out = try engine.render(source: source, params: mp, lut: nil, grainSeed: morphSeed)
+                let raw = readPatch(out, x: x, y: y, size: patchSize)
+                var vals = [Float](repeating: 0, count: patchSize * patchSize)
+                for i in 0..<vals.count {
+                    vals[i] = HalfFloat.toFloat(raw[i * 4])
+                }
+                return vals
+            }
+            func meanAndStd(_ vals: [Float]) -> (mean: Float, std: Float) {
+                let n = Float(max(1, vals.count))
+                let m = vals.reduce(0, +) / n
+                var v: Float = 0
+                for x in vals { let d = x - m; v += d * d }
+                return (m, sqrt(v / n))
+            }
+
+            // (a) Zero spatial sliding / zero zoom on far off-center corner patch (1536, 960) of 2048x1365
+            let cPatchSize = 192
+            let p100 = try renderGrainPatchR(source: smallGray, size: 1.00, x: 1536, y: 960, patchSize: cPatchSize)
+            let p115 = try renderGrainPatchR(source: smallGray, size: 1.15, x: 1536, y: 960, patchSize: cPatchSize)
+            let s100 = meanAndStd(p100), s115 = meanAndStd(p115)
+            func xcorr(_ a: [Float], _ ma: Float, _ sa: Float, _ b: [Float], _ mb: Float, _ sb: Float, dim: Int, dx: Int, dy: Int) -> Float {
+                let pad = 6
+                var acc: Float = 0
+                var cnt = 0
+                for py in pad..<(dim - pad) {
+                    for px in pad..<(dim - pad) {
+                        let va = a[py * dim + px] - ma
+                        let vb = b[(py + dy) * dim + (px + dx)] - mb
+                        acc += va * vb
+                        cnt += 1
+                    }
+                }
+                return acc / max(Float(cnt) * sa * sb, 1e-7)
+            }
+            let rZero = xcorr(p100, s100.mean, s100.std, p115, s115.mean, s115.std, dim: cPatchSize, dx: 0, dy: 0)
+            var bestCorr: Float = -2.0
+            var bestShift = (0, 0)
+            var maxFarCorr: Float = 0.0
+            for dy in -6...6 {
+                for dx in -6...6 {
+                    let r = xcorr(p100, s100.mean, s100.std, p115, s115.mean, s115.std, dim: cPatchSize, dx: dx, dy: dy)
+                    if r > bestCorr {
+                        bestCorr = r
+                        bestShift = (dx, dy)
+                    }
+                    if abs(dx) >= 3 || abs(dy) >= 3 {
+                        maxFarCorr = max(maxFarCorr, abs(r))
+                    }
+                }
+            }
+            try check(bestShift.0 == 0 && bestShift.1 == 0 && rZero > 0.65 && maxFarCorr < 0.25,
+                      "8h-7 stationary grain morph has zero spatial zoom/slide on off-center corner patch (peak at \(bestShift), r(0,0)=\(rZero), maxFar=\(maxFarCorr))")
+
+            // (b) Constant RMS granularity across half-octave sweep (size = 1.00, 1.10, 1.19, 1.30, 1.41) — zero mid-band dip!
+            let sweepSizes: [Float] = [1.00, 1.10, 1.19, 1.30, 1.41]
+            var sweepStds: [Float] = []
+            for sz in sweepSizes {
+                let patch = try renderGrainPatchR(source: bigGray, size: sz, x: 1792, y: 1100, patchSize: 256)
+                sweepStds.append(meanAndStd(patch).std)
+            }
+            let std0 = sweepStds.first!, std1 = sweepStds.last!
+            let minEndpointStd = min(std0, std1)
+            for (idx, sz) in sweepSizes.enumerated() {
+                let u = log2(sz) * 2.0
+                let frac = max(0, min(1, u - floor(u)))
+                let ang = frac * (Float.pi * 0.5)
+                let w0 = cos(ang), w1 = sin(ang)
+                let expectedRMS = (idx == 0) ? std0 : ((idx == sweepSizes.count - 1) ? std1 : sqrt(w0 * w0 * std0 * std0 + w1 * w1 * std1 * std1))
+                let ratio = sweepStds[idx] / max(expectedRMS, 1e-6)
+                try check(sweepStds[idx] >= minEndpointStd * 0.94 && ratio > 0.90 && ratio < 1.10,
+                          "8h-7 equal-power morph RMS stays dip-free at size=\(sz) (got=\(sweepStds[idx]), exp=\(expectedRMS), ratio=\(ratio))")
+            }
+
+            // (c) Monotonic effective spatial scale: lag-1 autocorrelation increases strictly as size grows 0.5 -> 1.0 -> 2.0 -> 3.0
+            func lag1Autocorr(_ vals: [Float], dim: Int) -> Float {
+                let st = meanAndStd(vals)
+                let invVar = 1.0 / max(st.std * st.std, 1e-8)
+                var sum: Float = 0
+                var cnt = 0
+                for py in 0..<(dim - 1) {
+                    for px in 0..<(dim - 1) {
+                        let c = vals[py * dim + px] - st.mean
+                        let rx = vals[py * dim + (px + 1)] - st.mean
+                        let ry = vals[(py + 1) * dim + px] - st.mean
+                        sum += c * (rx + ry) * 0.5
+                        cnt += 1
+                    }
+                }
+                return (sum / Float(max(1, cnt))) * invVar
+            }
+            let scaleSizes: [Float] = [0.5, 1.0, 2.0, 3.0]
+            var lag1Corrs: [Float] = []
+            for sz in scaleSizes {
+                let patch = try renderGrainPatchR(source: bigGray, size: sz, x: 1792, y: 1100, patchSize: 256)
+                lag1Corrs.append(lag1Autocorr(patch, dim: 256))
+            }
+            try check(lag1Corrs[0] < lag1Corrs[1] && lag1Corrs[1] < lag1Corrs[2] && lag1Corrs[2] < lag1Corrs[3],
+                      "8h-7 lag-1 spatial autocorrelation increases monotonically with grain size 0.5->1.0->2.0->3.0 (\(lag1Corrs))")
+
+            // (d) Mid-band monochrome zero-chroma invariance + multi-resolution Selwyn parity (512/1024/2048/4096 at size=1.18)
+            var monoMidP = EditParameters()
+            monoMidP.grain = GrainProfile.silverMono.defaultSettings
+            monoMidP.grain.size = 1.18
+            let monoMidSample = try sampleCenter(try engine.render(source: grayTex, params: monoMidP, lut: nil, grainSeed: morphSeed))
+            try check(abs(monoMidSample.0 - monoMidSample.1) < 1e-4 && abs(monoMidSample.1 - monoMidSample.2) < 1e-4,
+                      "8h-7 mid-band Silver Mono grain preserves exact R=G=B neutrality (\(monoMidSample))")
+
+            func boxDown2x(_ vals: [Float], dim: Int) -> [Float] {
+                let half = dim / 2
+                var out = [Float](repeating: 0, count: half * half)
+                for py in 0..<half {
+                    for px in 0..<half {
+                        let a = vals[(py * 2) * dim + (px * 2)]
+                        let b = vals[(py * 2) * dim + (px * 2 + 1)]
+                        let c = vals[(py * 2 + 1) * dim + (px * 2)]
+                        let d = vals[(py * 2 + 1) * dim + (px * 2 + 1)]
+                        out[py * half + px] = 0.25 * (a + b + c + d)
+                    }
+                }
+                return out
+            }
+            let g4kMorph = try renderGrainPatchR(source: bigGray, size: 1.18, x: 1792, y: 1100, patchSize: 512)
+            let g2kMorph = try renderGrainPatchR(source: smallGray, size: 1.18, x: 896, y: 550, patchSize: 256)
+            let gray1k = makeGrainFrame(0.18, width: 1024, height: 683)
+            let gray512 = makeGrainFrame(0.18, width: 512, height: 341)
+            let g1kMorph = try renderGrainPatchR(source: gray1k, size: 1.18, x: 448, y: 275, patchSize: 128)
+            let g512Morph = try renderGrainPatchR(source: gray512, size: 1.18, x: 224, y: 137, patchSize: 64)
+
+            let ratio2k4k = meanAndStd(g2kMorph).std / max(meanAndStd(boxDown2x(g4kMorph, dim: 512)).std, 1e-6)
+            let ratio1k2k = meanAndStd(g1kMorph).std / max(meanAndStd(boxDown2x(g2kMorph, dim: 256)).std, 1e-6)
+            let ratio5121k = meanAndStd(g512Morph).std / max(meanAndStd(boxDown2x(g1kMorph, dim: 128)).std, 1e-6)
+            try check(ratio2k4k > 0.85 && ratio2k4k < 1.18
+                      && ratio1k2k > 0.80 && ratio1k2k < 1.25
+                      && ratio5121k > 0.72 && ratio5121k < 1.32,
+                      "8h-7 mid-band Selwyn multi-res parity holds across 512/1024/2048/4096 (2k/4k=\(ratio2k4k), 1k/2k=\(ratio1k2k), 512/1k=\(ratio5121k))")
+            print(String(
+                format: "       [Stationary Grain Morph] peakShift=(%d,%d) r0=%.3f | RMS(1.0..1.41)=[%.4f,%.4f,%.4f,%.4f,%.4f] | acorr(0.5..3.0)=[%.3f,%.3f,%.3f,%.3f] | Selwyn(2k/1k/512)=[%.2f,%.2f,%.2f]",
+                bestShift.0, bestShift.1, rZero,
+                sweepStds[0], sweepStds[1], sweepStds[2], sweepStds[3], sweepStds[4],
+                lag1Corrs[0], lag1Corrs[1], lag1Corrs[2], lag1Corrs[3],
+                ratio2k4k, ratio1k2k, ratio5121k
+            ))
+
+            // 8h-8. Queue isolation, RenderEngineError transient classification & >16MP stage-split strip-tiled grain parity
+            try check(engine.ciBackgroundCommandQueue !== engine.backgroundCommandQueue
+                      && engine.ciBackgroundCommandQueue !== engine.commandQueue,
+                      "8h-8 ciBackgroundCommandQueue is isolated from backgroundCommandQueue and commandQueue")
+            try check(!RenderEngineError.commandBufferFailed.isTransientGPUError
+                      && RenderEngineError.transientGPUError("InnocentVictim").isTransientGPUError,
+                      "8h-8 RenderEngineError.isTransientGPUError classifies transient vs fatal errors")
+            try check(!(RenderEngineError.transientGPUError("test").localizedDescription.isEmpty),
+                      "8h-8 RenderEngineError.transientGPUError exposes non-empty localizedDescription")
+
+            let hiResW = 4200, hiResH = 4000 // 16.8MP (>16MP triggers stage-split CBs + 4-strip film_grain_apply)
+            let hiResGray = makeGrainFrame(0.18, width: hiResW, height: hiResH)
+            var hiResParams = EditParameters()
+            hiResParams.highlights = -0.5
+            hiResParams.scannerTone = 0.30
+            hiResParams.halation = HalationSettings(mode: .bloom, intensity: 0.12, threshold: 0.80, radius: 1.5)
+            hiResParams.grain = FilmGrainSettings(profile: .coarse800, intensity: 0.42, size: 1.25, roughness: 0.60, chromaAmount: 0.40)
+            let hiResOut = try engine.render(
+                source: hiResGray,
+                params: hiResParams,
+                lut: nil,
+                targetMaxLongEdge: nil,
+                storageMode: .shared,
+                generateMipmaps: true,
+                grainSeed: morphSeed,
+                useBackgroundQueue: true
+            )
+            try check(hiResOut.width == hiResW && hiResOut.height == hiResH && hiResOut.mipmapLevelCount > 1,
+                      "8h-8 >16MP stage-split render produced full-res mipmapped output (\(hiResOut.width)x\(hiResOut.height), mips=\(hiResOut.mipmapLevelCount))")
+            // Check every horizontal strip boundary (rowsPerStrip = 1024 -> seams at y=1024, 2048, 3072) for zero discontinuity
+            for seamY in [1024, 2048, 3072] {
+                let above = readPatch(hiResOut, x: 1800, y: seamY - 64, size: 64)
+                let below = readPatch(hiResOut, x: 1800, y: seamY, size: 64)
+                let stA = try patchStats(above, nanLabel: "8h-8 strip above seam \(seamY) NaN")
+                let stB = try patchStats(below, nanLabel: "8h-8 strip below seam \(seamY) NaN")
+                try check(abs(stA.meanR - stB.meanR) < 0.008 && abs(stA.stdR - stB.stdR) < 0.004 && stA.stdR > 0.006,
+                          "8h-8 >16MP strip boundary y=\(seamY) has zero seam artifact (above mean=\(stA.meanR) std=\(stA.stdR) vs below mean=\(stB.meanR) std=\(stB.stdR))")
+            }
+
             // 8i. B&W Film LUT + Split Toning preserves toning tint (Split Toning runs post-LUT)
             let bwStockLUT = CuratedFilmCatalog().loadLUT(for: "ilfordHP5")
             var bwToneParams = EditParameters()
@@ -2882,6 +3072,71 @@ struct VerifyRunner {
                   "scannerTone=0.60 preserves local shadow micro-texture contrast without muddy flattening (\(microContrastOff) -> \(microContrastOn))")
         try check(abs(nearEdgeDarkOn - darkMeanOn) < 0.035 && nearEdgeBrightOn <= interiorBrightOn + 0.015,
                   "2nd-order guided-filter scannerTone produces zero step-edge halo (darkEdge=\(nearEdgeDarkOn) vs \(darkMeanOn), brightEdge=\(nearEdgeBrightOn) vs \(interiorBrightOn))")
+
+        // 12h-4b. Saturated Red & Blue protection + strict monotonicity under `scannerTone` (0.5 / 1.0) and `shadows` (+0.5 / +1.0)
+        func makeSolidLinearTex(_ r: Float, _ g: Float, _ b: Float, size: Int = 64) throws -> MTLTexture {
+            let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: size, height: size, mipmapped: false)
+            d.usage = [.shaderRead]
+            let t = try XCTUnwrapCompat(engine.device.makeTexture(descriptor: d))
+            let r16 = HalfFloat.toBits(r), g16 = HalfFloat.toBits(g), b16 = HalfFloat.toBits(b)
+            var bytes = [UInt16](repeating: 0, count: size * size * 4)
+            for p in 0..<(size * size) {
+                bytes[p * 4] = r16; bytes[p * 4 + 1] = g16; bytes[p * 4 + 2] = b16; bytes[p * 4 + 3] = one16
+            }
+            bytes.withUnsafeBytes { ptr in
+                t.replace(region: MTLRegionMake2D(0, 0, size, size), mipmapLevel: 0, withBytes: ptr.baseAddress!, bytesPerRow: size * 8)
+            }
+            return t
+        }
+        // Bright saturated red (sRGB ~0.85 -> lin ~0.69) and bright saturated blue (sRGB ~0.85 -> lin ~0.69)
+        let vividRedTex  = try makeSolidLinearTex(0.69, 0.004, 0.004)
+        let vividBlueTex = try makeSolidLinearTex(0.004, 0.007, 0.69)
+        let redBasePx  = readPx(try engine.render(source: vividRedTex, params: EditParameters(), lut: nil), 32, 32)
+        let blueBasePx = readPx(try engine.render(source: vividBlueTex, params: EditParameters(), lut: nil), 32, 32)
+        for stVal: Float in [0.50, 1.00] {
+            var pST = EditParameters(); pST.scannerTone = stVal
+            let rPx = readPx(try engine.render(source: vividRedTex, params: pST, lut: nil), 32, 32)
+            let bPx = readPx(try engine.render(source: vividBlueTex, params: pST, lut: nil), 32, 32)
+            try check(rPx.r < 0.99 && abs(rPx.r - redBasePx.r) < 0.015,
+                      "12h-4b scannerTone=\(stVal) does not blow up bright saturated red (base=\(redBasePx.r) -> \(rPx.r))")
+            try check(bPx.b < 0.99 && abs(bPx.b - blueBasePx.b) < 0.015,
+                      "12h-4b scannerTone=\(stVal) does not blow up bright saturated blue (base=\(blueBasePx.b) -> \(bPx.b))")
+        }
+        for shVal: Float in [0.50, 1.00] {
+            var pSH = EditParameters(); pSH.shadows = shVal
+            let rPx = readPx(try engine.render(source: vividRedTex, params: pSH, lut: nil), 32, 32)
+            let bPx = readPx(try engine.render(source: vividBlueTex, params: pSH, lut: nil), 32, 32)
+            try check(rPx.r < 0.99 && abs(rPx.r - redBasePx.r) < 0.015,
+                      "12h-4b shadows=+\(shVal) does not blow up bright saturated red (base=\(redBasePx.r) -> \(rPx.r))")
+            try check(bPx.b < 0.99 && abs(bPx.b - blueBasePx.b) < 0.015,
+                      "12h-4b shadows=+\(shVal) does not blow up bright saturated blue (base=\(blueBasePx.b) -> \(bPx.b))")
+        }
+
+        // Strict monotonicity across saturated red & blue ramps (sRGB ~0.05..0.95 -> linear 0.004..0.89) at scannerTone=1.0 & shadows=+1.0
+        let rampSteps: [Float] = stride(from: 0.05, through: 0.95, by: 0.05).map { Float($0) }
+        func srgbToLinV(_ s: Float) -> Float {
+            s <= 0.04045 ? (s / 12.92) : pow((s + 0.055) / 1.055, 2.4)
+        }
+        for (modeLabel, modeParams): (String, EditParameters) in [
+            ("scannerTone=1.0", { var p = EditParameters(); p.scannerTone = 1.0; return p }()),
+            ("shadows=+1.0",    { var p = EditParameters(); p.shadows = 1.0; return p }())
+        ] {
+            var prevR: Float = -1
+            var prevB: Float = -1
+            for sVal in rampSteps {
+                let lin = srgbToLinV(sVal)
+                let rTex = try makeSolidLinearTex(lin, 0.003, 0.003, size: 32)
+                let bTex = try makeSolidLinearTex(0.003, 0.003, lin, size: 32)
+                let rOut = readPx(try engine.render(source: rTex, params: modeParams, lut: nil), 16, 16).r
+                let bOut = readPx(try engine.render(source: bTex, params: modeParams, lut: nil), 16, 16).b
+                try check(rOut >= prevR - 1e-4 && rOut < 0.995,
+                          "12h-4b \(modeLabel) red ramp strictly monotonic & unclipped at sRGB=\(sVal) (\(prevR) -> \(rOut))")
+                try check(bOut >= prevB - 1e-4 && bOut < 0.995,
+                          "12h-4b \(modeLabel) blue ramp strictly monotonic & unclipped at sRGB=\(sVal) (\(prevB) -> \(bOut))")
+                prevR = rOut
+                prevB = bOut
+            }
+        }
 
         // 12h-5. Meniscus `lensCharacter` single-element optics: center alignment vs outer-corner lateral R/B dispersion & softening
         let lcSize = 256

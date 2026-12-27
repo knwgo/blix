@@ -38,6 +38,8 @@ struct InspectorView: View {
 
     @State private var activeStage: DarkroomStage = .emulsion
     @State private var showAspectRatioPopover = false
+    @State private var isGrainFineTuneExpanded = false
+    @State private var isHoveringGrainFineTune = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -375,9 +377,10 @@ struct InspectorView: View {
 
     private var opticsStage: some View {
         let recipe = viewModel.activeStockRecipe
-        let grainDefaults: FilmGrainSettings = (viewModel.params.grain.profile != .none && viewModel.params.grain.profile == recipe.grain.profile)
-            ? recipe.grain
-            : viewModel.params.grain.profile.defaultSettings
+        let isBWStock = viewModel.isActiveStockBW
+        let grainDefaults = viewModel.activeGrainDefaults
+        let activeGrainTier = GrainISOTier(profile: viewModel.params.grain.profile)
+        let isGrainCustomized = viewModel.isGrainTextureCustomized
 
         return VStack(alignment: .leading, spacing: 12) {
             BlixSectionCard(title: settings.t(.lensAndGlowSection)) {
@@ -478,22 +481,19 @@ struct InspectorView: View {
 
             BlixSectionCard(title: settings.t(.silverGrain)) {
                 Menu {
-                    grainMenuButton(.none)
+                    grainOffMenuButton()
 
                     Divider()
 
-                    ForEach([GrainProfile.fine100, .warm200, .medium400, .coarse800, .night1600]) { p in
-                        grainMenuButton(p)
-                    }
-
-                    Divider()
-
-                    ForEach([GrainProfile.monoFine100, .silverMono, .monoPush1600]) { p in
-                        grainMenuButton(p)
+                    ForEach(GrainISOTier.allCases) { tier in
+                        grainTierMenuButton(
+                            tier,
+                            isSelected: !isGrainCustomized && activeGrainTier == tier
+                        )
                     }
                 } label: {
                     BlixMenuLabel(
-                        title: grainProfileLabel(viewModel.params.grain.profile),
+                        title: grainMenuLabel(tier: activeGrainTier, isCustomized: isGrainCustomized),
                         isActive: viewModel.params.grain.profile != .none
                     )
                 }
@@ -510,34 +510,84 @@ struct InspectorView: View {
                         format: "%.0f%%",
                         multiplier: 100
                     )
-                    BlixSlider(
-                        title: settings.t(.grainSize),
-                        value: $viewModel.params.grain.size,
-                        range: 0.5...3.0,
-                        defaultValue: grainDefaults.size,
-                        format: "%.2fx"
-                    )
-                    BlixSlider(
-                        title: settings.t(.grainRoughness),
-                        value: $viewModel.params.grain.roughness,
-                        range: 0...1,
-                        defaultValue: grainDefaults.roughness,
-                        format: "%.0f%%",
-                        multiplier: 100
-                    )
-                    let isBWStock = CuratedFilmCatalog.stock(for: viewModel.params.filmLUT.selectedPresetID)?.category == .blackAndWhite
-                    if !isBWStock && !viewModel.params.grain.profile.isMonochrome {
-                        BlixSlider(
-                            title: settings.t(.grainChroma),
-                            value: $viewModel.params.grain.chromaAmount,
-                            range: 0...1,
-                            defaultValue: grainDefaults.chromaAmount,
-                            format: "%.0f%%",
-                            multiplier: 100
+
+                    Button {
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            isGrainFineTuneExpanded.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 8.5, weight: .semibold))
+                                .foregroundStyle(
+                                    isHoveringGrainFineTune
+                                        ? BlixTheme.paperIvory.opacity(0.85)
+                                        : BlixTheme.warmStone.opacity(0.80)
+                                )
+                                .rotationEffect(.degrees(isGrainFineTuneExpanded ? 90 : 0))
+
+                            Text(settings.t(.grainFineTune))
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(
+                                    isGrainFineTuneExpanded || isHoveringGrainFineTune
+                                        ? BlixTheme.paperIvory.opacity(0.90)
+                                        : BlixTheme.warmStone
+                                )
+
+                            if !isGrainFineTuneExpanded && isGrainCustomized {
+                                Circle()
+                                    .fill(BlixTheme.safelightAmber)
+                                    .frame(width: 4.5, height: 4.5)
+                            }
+
+                            Spacer()
+                        }
+                        .padding(.vertical, 2)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .onHover { hovering in
+                        isHoveringGrainFineTune = hovering
+                    }
+
+                    if isGrainFineTuneExpanded {
+                        VStack(alignment: .leading, spacing: 10) {
+                            BlixSlider(
+                                title: settings.t(.grainSize),
+                                value: $viewModel.params.grain.size,
+                                range: 0.5...3.0,
+                                defaultValue: grainDefaults.size,
+                                format: "%.2fx"
+                            )
+                            BlixSlider(
+                                title: settings.t(.grainRoughness),
+                                value: $viewModel.params.grain.roughness,
+                                range: 0...1,
+                                defaultValue: grainDefaults.roughness,
+                                format: "%.0f%%",
+                                multiplier: 100
+                            )
+                            if !isBWStock && !viewModel.params.grain.profile.isMonochrome {
+                                BlixSlider(
+                                    title: settings.t(.grainChroma),
+                                    value: $viewModel.params.grain.chromaAmount,
+                                    range: 0...1,
+                                    defaultValue: grainDefaults.chromaAmount,
+                                    format: "%.0f%%",
+                                    multiplier: 100
+                                )
+                            }
+                        }
+                        .padding(10)
+                        .background(BlixTheme.recessBg.opacity(0.75), in: RoundedRectangle(cornerRadius: 8))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8)
+                                .stroke(Color.white.opacity(0.05), lineWidth: 0.75)
                         )
+                        .transition(.opacity)
                     }
                 } else {
-                    Text(grainProfileLabel(.none))
+                    Text(settings.t(.grainNone))
                         .font(.system(size: 11))
                         .foregroundStyle(BlixTheme.warmStone.opacity(0.75))
                 }
@@ -641,16 +691,37 @@ struct InspectorView: View {
     }
 
     @ViewBuilder
-    private func grainMenuButton(_ profile: GrainProfile) -> some View {
+    private func grainOffMenuButton() -> some View {
         Button {
-            viewModel.selectGrainProfile(profile)
+            viewModel.selectGrainTier(nil)
         } label: {
-            if viewModel.params.grain.profile == profile {
-                Label(grainProfileLabel(profile), systemImage: "checkmark")
+            if viewModel.params.grain.profile == .none {
+                Label(settings.t(.grainNone), systemImage: "checkmark")
             } else {
-                Text(grainProfileLabel(profile))
+                Text(settings.t(.grainNone))
             }
         }
+    }
+
+    @ViewBuilder
+    private func grainTierMenuButton(_ tier: GrainISOTier, isSelected: Bool) -> some View {
+        Button {
+            viewModel.selectGrainTier(tier)
+        } label: {
+            if isSelected {
+                Label(settings.t(tier.l10nKey), systemImage: "checkmark")
+            } else {
+                Text(settings.t(tier.l10nKey))
+            }
+        }
+    }
+
+    private func grainMenuLabel(tier: GrainISOTier?, isCustomized: Bool) -> String {
+        guard let tier else { return settings.t(.grainNone) }
+        if isCustomized {
+            return settings.t(.grainCustom)
+        }
+        return settings.t(tier.l10nKey)
     }
 
     private func stockTag(for stock: CuratedFilmStock) -> String? {
@@ -661,20 +732,6 @@ struct InspectorView: View {
         case "kodakFunSaver800": return settings.t(.stockTagDisposable)
         default:
             return stock.process == .cinemaNegative ? settings.t(.stockTagCinema) : nil
-        }
-    }
-
-    private func grainProfileLabel(_ profile: GrainProfile) -> String {
-        switch profile {
-        case .none: return settings.t(.grainNone)
-        case .fine100: return settings.t(.grainFine100)
-        case .warm200: return settings.t(.grainWarm200)
-        case .medium400: return settings.t(.grainClassic400)
-        case .coarse800: return settings.t(.grainCoarse800)
-        case .night1600: return settings.t(.grainNight1600)
-        case .monoFine100: return settings.t(.grainMono100)
-        case .silverMono: return settings.t(.grainMono400)
-        case .monoPush1600: return settings.t(.grainMono1600)
         }
     }
 

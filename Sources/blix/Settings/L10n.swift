@@ -57,7 +57,7 @@ enum L10n {
         case limitFileSizeLabel, maxFileSizeMBLabel
         case companionExportToggle, companionResolutionLabel, companionLimitSizeLabel
         case catalogSection, clearCatalogCache, cacheClearedMsg
-        case grainNone, grainFine100, grainWarm200, grainClassic400, grainCoarse800, grainNight1600, grainMono100, grainMono400, grainMono1600
+        case grainNone, grainFine100, grainWarm200, grainClassic400, grainCoarse800, grainNight1600, grainMono100, grainMono400, grainMono1600, grainFineTune, grainCustom
         case aspectOriginal, aspectFree, aspect3x2, aspect4x3, aspect1x1, aspect4x5, aspect16x9
         case menuWorkspace, menuDarkroom, toggleLoupeZoom, opticalLoupe, opticalLoupeHint, toggleClippingWarnings
         case shadowClippingTitle, shadowClippingNone, highlightClippingTitle, highlightChannelOverflowTitle, highlightClippingNone
@@ -224,6 +224,8 @@ enum L10n {
         .grainMono100: ("黑白 ISO 50–100", "B&W ISO 50–100"),
         .grainMono400: ("黑白 ISO 400", "B&W ISO 400"),
         .grainMono1600: ("黑白 ISO 1600–3200", "B&W ISO 1600–3200"),
+        .grainFineTune: ("微调", "Fine-tune"),
+        .grainCustom: ("自定义", "Custom"),
 
         .exposure: ("曝光", "Exposure"),
         .contrast: ("对比度", "Contrast"),

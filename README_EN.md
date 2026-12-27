@@ -71,7 +71,7 @@ Built for camera RAW files (`NEF`, `ARW`, `CR2/CR3`, `RAF`, `DNG`, `ORF`, `RW2`,
 ---
 
 ### Physical Silver Halide Grain
-Discrete crystal-cluster grain across 9 ISO-graded color and monochrome profiles — automatically matched to each selected film stock (and freely adjustable or toggleable) — with four independently toggleable physical simulations in Settings: multi-layer RGB color dye clouds, natural tone-density grain distribution, optical micro-softening (MTF), and shadow-lift grain boost.
+Discrete crystal-cluster grain across 5 ISO tiers (`100 / 200 / 400 / 800 / 1600`, automatically adapting to color or monochrome emulsions) — matched automatically to each selected film stock, with a primary intensity slider plus collapsible fine-tuning for size, roughness, and color grain (stationary spectral morphing with zero pattern zoom), alongside four independently toggleable physical simulations in Settings: multi-layer RGB color dye clouds, natural tone-density grain distribution, optical micro-softening (MTF), and shadow-lift grain boost.
 
 <p align="center">
   <img src="docs/screenshots/grain-showcase.jpg" width="820" alt="3× detail comparison of physical silver halide grain across Highlights, Midtones, Shadows, and Deep Shadows" /><br />
