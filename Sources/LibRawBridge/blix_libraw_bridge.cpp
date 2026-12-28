@@ -271,6 +271,21 @@ int blix_libraw_decode_linear_rec2020(
             }
         }
 
+        // Fujifilm DR200/DR400 underexposes the sensor by 1-2 EV to preserve highlight roll-off
+        // and expects the RAW developer to lift midtones back up. LibRaw does not apply this shift
+        // automatically. Guard with baseEV < 0.75f to avoid double-boosting converted DNGs.
+        if (baseEV < 0.75f) {
+            const uint16_t devDR = raw.imgdata.makernotes.fuji.DevelopmentDynamicRange;
+            const uint16_t autoDR = raw.imgdata.makernotes.fuji.AutoDynamicRange;
+            const uint16_t fujiDR = (devDR > 0) ? devDR : autoDR;
+            if (fujiDR >= 100) {
+                const double drEV = std::log2(static_cast<double>(fujiDR) / 100.0);
+                if (std::isfinite(drEV) && drEV > 0.0) {
+                    baseEV += static_cast<float>(std::min(drEV, 2.0));
+                }
+            }
+        }
+
         int errc = 0;
         libraw_processed_image_t *img = raw.dcraw_make_mem_image(&errc);
         if (!img || errc != LIBRAW_SUCCESS || img->type != LIBRAW_IMAGE_BITMAP || img->data_size == 0) {

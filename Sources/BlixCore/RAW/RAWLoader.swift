@@ -392,7 +392,16 @@ public final class RAWLoader: Sendable {
         rawFilter.luminanceNoiseReductionAmount = 0.0
         rawFilter.colorNoiseReductionAmount = 0.20
         rawFilter.extendedDynamicRangeAmount = 2.0
-        rawFilter.exposure = 0.66
+        // Fujifilm DR200/DR400 deliberately underexposes the sensor by 1-2 EV to preserve highlight
+        // roll-off and relies on the RAW developer to lift midtones back up. Apple's CIRAWFilter
+        // currently ignores Fuji's DR tags (reporting fixed baselineExposure ~+0.05 EV). Guard with
+        // baselineExposure < 0.75 so any future macOS update that incorporates DR200/400 is never double-boosted.
+        let fujiDREV = Self.readFujiDynamicRangeEV(from: url)
+        if fujiDREV > 0.01 && rawFilter.baselineExposure < 0.75 {
+            rawFilter.exposure = 0.66 + Float(fujiDREV)
+        } else {
+            rawFilter.exposure = 0.66
+        }
 
         guard var outputImage = rawFilter.outputImage else {
             throw RAWLoaderError.rawDecodeFailed(url)
@@ -521,9 +530,10 @@ public final class RAWLoader: Sendable {
 
     /// Loads the highest native-resolution display preview (up to `maxPixelSize`, default `16384px`)
     /// for Light Table HQ display and Compare Mode optical loupe inspection.
-    /// Uses full-resolution embedded previews when they cover >= 90% of native sensor resolution
-    /// (e.g. Nikon Z7 II 8256x5504 in ~120ms), and transparently falls back to full RAW decoding
-    /// when a camera embeds only a reduced preview (e.g. Sony 1616px ARW or 160px panorama DNG).
+    /// Uses high-resolution embedded previews when they cover >= 90% of native sensor resolution
+    /// (e.g. Nikon Z7 II 8256x5504 in ~120ms) OR are >= 3000px on the long edge (e.g. Fujifilm X-S10
+    /// 4416x2944 13MP JPEG), avoiding unnecessary ImageIO RAW fallbacks that cause exposure/lens jumps,
+    /// while still falling back to full RAW decoding for small previews (e.g. Sony 1616px ARW or 160px DNG).
     public func loadFullResPreview(
         from url: URL,
         maxPixelSize: Int = RenderEngine.maxTextureDimension
@@ -559,7 +569,7 @@ public final class RAWLoader: Sendable {
             if let cg = fastImg {
                 let gotLong = max(cg.width, cg.height)
                 let threshold = expectedLong > 0 ? Int(Double(expectedLong) * 0.90) : 4000
-                if gotLong >= threshold {
+                if gotLong >= threshold || gotLong >= 3000 {
                     return cg
                 }
             }
@@ -591,5 +601,281 @@ public final class RAWLoader: Sendable {
         guard let ciImg = rawFilter.outputImage else { return nil }
         let ctx = CIContext(options: [.useSoftwareRenderer: false])
         return ctx.createCGImage(ciImg, from: ciImg.extent)
+    }
+
+    // MARK: - Fujifilm RAF Dynamic Range (DR200 / DR400) EV Parsing
+
+    /// Reads Fujifilm's `DevelopmentDynamicRange` (`0x1403`, falling back to `AutoDynamicRange` `0x140B`)
+    /// from a `.RAF` file's embedded JPEG APP1 EXIF MakerNote without reading the full RAW payload.
+    /// Returns exposure compensation in EV (`DR100 -> 0.0`, `DR200 -> +1.0`, `DR400 -> +2.0`, clamped `[0, 2]`),
+    /// or `0.0` for non-RAF / non-Fuji / malformed files.
+    public static func readFujiDynamicRangeEV(from url: URL) -> Double {
+        guard url.pathExtension.lowercased() == "raf" else { return 0.0 }
+        do {
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+
+            guard let header = try handle.read(upToCount: 0x60), header.count >= 0x5C else {
+                return 0.0
+            }
+            guard let (jpegOffset, jpegLength) = parseFujiRAFJPEGSliceBounds(from: header) else {
+                return 0.0
+            }
+
+            // JPEG APP1 segments are <= 65,535 bytes by spec; 256 KB covers SOI + leading markers + full EXIF/MakerNote.
+            let maxSliceBytes: UInt64 = 262_144
+            let readCount = Int(min(jpegLength, maxSliceBytes))
+            guard readCount >= 16 else { return 0.0 }
+
+            try handle.seek(toOffset: jpegOffset)
+            guard let jpegPrefix = try handle.read(upToCount: readCount), jpegPrefix.count >= 16 else {
+                return 0.0
+            }
+            return parseFujiDynamicRangeEVFromJPEG(jpegPrefix)
+        } catch {
+            return 0.0
+        }
+    }
+
+    /// Parses Fujifilm DR200/DR400 EV compensation directly from an in-memory `.RAF` header + JPEG slice.
+    /// Strictly bounds-checked and overflow-safe on arbitrary or truncated input.
+    public static func parseFujiDynamicRangeEV(from headerData: Data) -> Double {
+        guard let (jpegOffset, jpegLength) = parseFujiRAFJPEGSliceBounds(from: headerData) else {
+            return 0.0
+        }
+        let total = UInt64(headerData.count)
+        guard jpegOffset < total else { return 0.0 }
+        let available = total - jpegOffset
+        let sliceLen = min(jpegLength, available)
+        guard sliceLen >= 16,
+              let startOffset = Int(exactly: jpegOffset),
+              let length = Int(exactly: sliceLen),
+              startOffset <= headerData.count,
+              length <= headerData.count - startOffset else {
+            return 0.0
+        }
+        let startIndex = headerData.index(headerData.startIndex, offsetBy: startOffset)
+        let endIndex = headerData.index(startIndex, offsetBy: length)
+        return parseFujiDynamicRangeEVFromJPEG(Data(headerData[startIndex..<endIndex]))
+    }
+
+    private static let fujiRAFMagic: [UInt8] = Array("FUJIFILMCCD-RAW ".utf8)
+    private static let exifHeaderBytes: [UInt8] = [0x45, 0x78, 0x69, 0x66, 0x00, 0x00] // "Exif\0\0"
+    private static let fujiMakerNoteMagic: [UInt8] = Array("FUJIFILM".utf8)
+
+    private static func parseFujiRAFJPEGSliceBounds(from data: Data) -> (offset: UInt64, length: UInt64)? {
+        data.withUnsafeBytes { raw in
+            guard raw.count >= 0x5C,
+                  matchesBytes(raw, at: 0, expected: fujiRAFMagic),
+                  let jpegOffset = readU32(raw, at: 0x54, littleEndian: false),
+                  let jpegLength = readU32(raw, at: 0x58, littleEndian: false),
+                  jpegOffset >= 0x5C,
+                  jpegLength >= 16 else {
+                return nil
+            }
+            return (UInt64(jpegOffset), UInt64(jpegLength))
+        }
+    }
+
+    private static func parseFujiDynamicRangeEVFromJPEG(_ jpegData: Data) -> Double {
+        jpegData.withUnsafeBytes { raw in
+            guard raw.count >= 16, raw[0] == 0xFF, raw[1] == 0xD8 else { return 0.0 }
+
+            var pos = 2
+            var segmentsVisited = 0
+            let maxSegments = 64
+
+            while pos < raw.count && segmentsVisited < maxSegments {
+                segmentsVisited += 1
+                guard raw[pos] == 0xFF else { break }
+
+                // Skip any 0xFF fill bytes before the marker code
+                while pos < raw.count && raw[pos] == 0xFF {
+                    pos += 1
+                }
+                guard pos < raw.count else { break }
+                let marker = raw[pos]
+                pos += 1
+
+                // Stop at EOI, SOS (image scan data), or invalid stuffed byte
+                if marker == 0xD9 || marker == 0xDA || marker == 0x00 {
+                    break
+                }
+                // Standalone markers without a length field (RST0..RST7, TEM, SOI)
+                if (0xD0...0xD7).contains(marker) || marker == 0x01 || marker == 0xD8 {
+                    continue
+                }
+
+                guard let segLenU16 = readU16(raw, at: pos, littleEndian: false) else { break }
+                let segLen = Int(segLenU16)
+                guard segLen >= 2, segLen <= raw.count - pos else { break }
+
+                if marker == 0xE1 && segLen >= 16 && matchesBytes(raw, at: pos + 2, expected: exifHeaderBytes) {
+                    let tiffStart = pos + 8
+                    let tiffLen = segLen - 8
+                    let tiffBuf = UnsafeRawBufferPointer(rebasing: raw[tiffStart..<(tiffStart + tiffLen)])
+                    if let ev = parseFujiDynamicRangeEVFromTIFF(tiffBuf) {
+                        return ev
+                    }
+                }
+
+                pos += segLen
+            }
+            return 0.0
+        }
+    }
+
+    private static func parseFujiDynamicRangeEVFromTIFF(_ tiff: UnsafeRawBufferPointer) -> Double? {
+        guard tiff.count >= 8 else { return nil }
+        let littleEndian: Bool
+        if tiff[0] == 0x49 && tiff[1] == 0x49 {
+            littleEndian = true
+        } else if tiff[0] == 0x4D && tiff[1] == 0x4D {
+            littleEndian = false
+        } else {
+            return nil
+        }
+
+        guard readU16(tiff, at: 2, littleEndian: littleEndian) == 42,
+              let ifd0OffsetU32 = readU32(tiff, at: 4, littleEndian: littleEndian),
+              let ifd0Offset = Int(exactly: ifd0OffsetU32),
+              ifd0Offset >= 8,
+              ifd0Offset < tiff.count else {
+            return nil
+        }
+
+        // IFD0 -> ExifIFDPointer (0x8769)
+        guard let exifPtr = findIFDEntry(in: tiff, ifdOffset: ifd0Offset, littleEndian: littleEndian, targetTag: 0x8769),
+              (exifPtr.type == 4 || exifPtr.type == 13),
+              exifPtr.count >= 1,
+              let exifIFDOffset = Int(exactly: exifPtr.valueOrOffset),
+              exifIFDOffset >= 8,
+              exifIFDOffset < tiff.count else {
+            return nil
+        }
+
+        // ExifIFD -> MakerNote (0x927C)
+        guard let mnEntry = findIFDEntry(in: tiff, ifdOffset: exifIFDOffset, littleEndian: littleEndian, targetTag: 0x927C),
+              mnEntry.count >= 14,
+              let mnOffset = Int(exactly: mnEntry.valueOrOffset),
+              let mnLength = Int(exactly: mnEntry.count),
+              mnOffset >= 8,
+              mnOffset <= tiff.count,
+              mnLength <= tiff.count - mnOffset else {
+            return nil
+        }
+
+        let mn = UnsafeRawBufferPointer(rebasing: tiff[mnOffset..<(mnOffset + mnLength)])
+        guard matchesBytes(mn, at: 0, expected: fujiMakerNoteMagic),
+              let fujiIFDOffsetU32 = readU32(mn, at: 8, littleEndian: true),
+              let fujiIFDOffset = Int(exactly: fujiIFDOffsetU32),
+              fujiIFDOffset >= 12,
+              mn.count >= 2,
+              fujiIFDOffset <= mn.count - 2 else {
+            return nil
+        }
+
+        // Fujifilm MakerNote IFD is always little-endian with offsets relative to "FUJIFILM"
+        guard let rawCount = readU16(mn, at: fujiIFDOffset, littleEndian: true) else { return nil }
+        let remaining = mn.count - fujiIFDOffset - 2
+        let entryCount = min(Int(rawCount), min(remaining / 12, 512))
+
+        var devDR: UInt32 = 0
+        var autoDR: UInt32 = 0
+
+        for i in 0..<entryCount {
+            let e = fujiIFDOffset + 2 + i * 12
+            guard let tag = readU16(mn, at: e, littleEndian: true),
+                  let type = readU16(mn, at: e + 2, littleEndian: true),
+                  let count = readU32(mn, at: e + 4, littleEndian: true) else {
+                break
+            }
+            if (tag == 0x1403 || tag == 0x140B), count == 1 {
+                let value: UInt32?
+                if type == 3 {
+                    value = readU16(mn, at: e + 8, littleEndian: true).map(UInt32.init)
+                } else if type == 4 {
+                    value = readU32(mn, at: e + 8, littleEndian: true)
+                } else {
+                    value = nil
+                }
+                if let value {
+                    if tag == 0x1403 {
+                        devDR = value
+                    } else {
+                        autoDR = value
+                    }
+                }
+            }
+        }
+
+        let effectiveDR = devDR > 0 ? devDR : autoDR
+        guard effectiveDR >= 100 else { return 0.0 }
+        let ev = log2(Double(effectiveDR) / 100.0)
+        guard ev.isFinite else { return 0.0 }
+        return min(max(ev, 0.0), 2.0)
+    }
+
+    private struct TIFFIFDEntry {
+        let type: UInt16
+        let count: UInt32
+        let valueOrOffset: UInt32
+    }
+
+    private static func findIFDEntry(
+        in buf: UnsafeRawBufferPointer,
+        ifdOffset: Int,
+        littleEndian: Bool,
+        targetTag: UInt16
+    ) -> TIFFIFDEntry? {
+        guard ifdOffset >= 0, buf.count >= 2, ifdOffset <= buf.count - 2,
+              let rawCount = readU16(buf, at: ifdOffset, littleEndian: littleEndian) else {
+            return nil
+        }
+        let remaining = buf.count - ifdOffset - 2
+        let entryCount = min(Int(rawCount), min(remaining / 12, 512))
+        for i in 0..<entryCount {
+            let e = ifdOffset + 2 + i * 12
+            guard let tag = readU16(buf, at: e, littleEndian: littleEndian) else { break }
+            if tag == targetTag {
+                guard let type = readU16(buf, at: e + 2, littleEndian: littleEndian),
+                      let count = readU32(buf, at: e + 4, littleEndian: littleEndian),
+                      let valOff = readU32(buf, at: e + 8, littleEndian: littleEndian) else {
+                    return nil
+                }
+                return TIFFIFDEntry(type: type, count: count, valueOrOffset: valOff)
+            }
+        }
+        return nil
+    }
+
+    private static func matchesBytes(_ buf: UnsafeRawBufferPointer, at offset: Int, expected: [UInt8]) -> Bool {
+        guard offset >= 0, expected.count <= buf.count, offset <= buf.count - expected.count else {
+            return false
+        }
+        for i in 0..<expected.count where buf[offset + i] != expected[i] {
+            return false
+        }
+        return true
+    }
+
+    private static func readU16(_ buf: UnsafeRawBufferPointer, at offset: Int, littleEndian: Bool) -> UInt16? {
+        guard offset >= 0, buf.count >= 2, offset <= buf.count - 2 else { return nil }
+        let b0 = UInt16(buf[offset])
+        let b1 = UInt16(buf[offset + 1])
+        return littleEndian ? (b0 | (b1 << 8)) : ((b0 << 8) | b1)
+    }
+
+    private static func readU32(_ buf: UnsafeRawBufferPointer, at offset: Int, littleEndian: Bool) -> UInt32? {
+        guard offset >= 0, buf.count >= 4, offset <= buf.count - 4 else { return nil }
+        let b0 = UInt32(buf[offset])
+        let b1 = UInt32(buf[offset + 1])
+        let b2 = UInt32(buf[offset + 2])
+        let b3 = UInt32(buf[offset + 3])
+        if littleEndian {
+            return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+        } else {
+            return (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+        }
     }
 }

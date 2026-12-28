@@ -163,6 +163,137 @@ struct VerifyRunner {
         }
         #endif
 
+        // 1b. Fujifilm RAF DR200/DR400 EXIF/MakerNote parser verification (synthetic + adversarial fuzzing)
+        do {
+            func appendU16(_ d: inout Data, _ v: UInt16, le: Bool) {
+                if le {
+                    d.append(UInt8(v & 0xFF)); d.append(UInt8((v >> 8) & 0xFF))
+                } else {
+                    d.append(UInt8((v >> 8) & 0xFF)); d.append(UInt8(v & 0xFF))
+                }
+            }
+            func appendU32(_ d: inout Data, _ v: UInt32, le: Bool) {
+                if le {
+                    d.append(UInt8(v & 0xFF)); d.append(UInt8((v >> 8) & 0xFF))
+                    d.append(UInt8((v >> 16) & 0xFF)); d.append(UInt8((v >> 24) & 0xFF))
+                } else {
+                    d.append(UInt8((v >> 24) & 0xFF)); d.append(UInt8((v >> 16) & 0xFF))
+                    d.append(UInt8((v >> 8) & 0xFF)); d.append(UInt8(v & 0xFF))
+                }
+            }
+            func makeSyntheticFujiRAF(
+                devDR: UInt16? = nil,
+                autoDR: UInt16? = nil,
+                tiffLittleEndian: Bool = true,
+                prependAPP0: Bool = false
+            ) -> Data {
+                // Build Fujifilm MakerNote (always little-endian, offsets relative to "FUJIFILM")
+                var mn = Data("FUJIFILM".utf8)
+                appendU32(&mn, 12, le: true) // IFD starts at byte 12
+                var tags: [(UInt16, UInt16)] = []
+                if let devDR { tags.append((0x1403, devDR)) }
+                if let autoDR { tags.append((0x140B, autoDR)) }
+                appendU16(&mn, UInt16(tags.count), le: true)
+                for (tag, val) in tags {
+                    appendU16(&mn, tag, le: true)
+                    appendU16(&mn, 3, le: true) // SHORT
+                    appendU32(&mn, 1, le: true)
+                    appendU16(&mn, val, le: true)
+                    appendU16(&mn, 0, le: true)
+                }
+                appendU32(&mn, 0, le: true) // next IFD
+
+                // Build TIFF (IFD0 @ 8 -> ExifIFD @ 26 -> MakerNote @ 44)
+                var tiff = Data(tiffLittleEndian ? [0x49, 0x49] : [0x4D, 0x4D])
+                appendU16(&tiff, 42, le: tiffLittleEndian)
+                appendU32(&tiff, 8, le: tiffLittleEndian) // IFD0 offset = 8
+                // IFD0: 1 entry (18 bytes -> ends at 26)
+                appendU16(&tiff, 1, le: tiffLittleEndian)
+                appendU16(&tiff, 0x8769, le: tiffLittleEndian) // ExifIFDPointer
+                appendU16(&tiff, 4, le: tiffLittleEndian)      // LONG
+                appendU32(&tiff, 1, le: tiffLittleEndian)
+                appendU32(&tiff, 26, le: tiffLittleEndian)
+                appendU32(&tiff, 0, le: tiffLittleEndian)
+                // ExifIFD @ 26: 1 entry (18 bytes -> ends at 44)
+                appendU16(&tiff, 1, le: tiffLittleEndian)
+                appendU16(&tiff, 0x927C, le: tiffLittleEndian) // MakerNote
+                appendU16(&tiff, 7, le: tiffLittleEndian)      // UNDEFINED
+                appendU32(&tiff, UInt32(mn.count), le: tiffLittleEndian)
+                appendU32(&tiff, 44, le: tiffLittleEndian)
+                appendU32(&tiff, 0, le: tiffLittleEndian)
+                tiff.append(mn)
+
+                // Build JPEG with SOI + optional APP0 + APP1 Exif + EOI
+                var jpeg = Data([0xFF, 0xD8])
+                if prependAPP0 {
+                    jpeg.append(contentsOf: [0xFF, 0xE0, 0x00, 0x08, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x00])
+                }
+                var app1Payload = Data([0x45, 0x78, 0x69, 0x66, 0x00, 0x00]) // "Exif\0\0"
+                app1Payload.append(tiff)
+                jpeg.append(contentsOf: [0xFF, 0xE1])
+                appendU16(&jpeg, UInt16(app1Payload.count + 2), le: false)
+                jpeg.append(app1Payload)
+                jpeg.append(contentsOf: [0xFF, 0xD9])
+
+                // Build RAF header (0x94 bytes) + embedded JPEG
+                var raf = Data("FUJIFILMCCD-RAW ".utf8)
+                raf.append(Data(count: 0x54 - raf.count))
+                appendU32(&raf, 0x94, le: false) // jpegOffset
+                appendU32(&raf, UInt32(jpeg.count), le: false) // jpegLength
+                raf.append(Data(count: 0x94 - raf.count))
+                raf.append(jpeg)
+                return raf
+            }
+
+            try checkEqual(RAWLoader.parseFujiDynamicRangeEV(from: makeSyntheticFujiRAF(devDR: 100)), 0.0, accuracy: 1e-6, "Fuji DR100 -> 0.0 EV")
+            try checkEqual(RAWLoader.parseFujiDynamicRangeEV(from: makeSyntheticFujiRAF(devDR: 200)), 1.0, accuracy: 1e-6, "Fuji DR200 (II) -> +1.0 EV")
+            try checkEqual(RAWLoader.parseFujiDynamicRangeEV(from: makeSyntheticFujiRAF(devDR: 200, tiffLittleEndian: false, prependAPP0: true)), 1.0, accuracy: 1e-6, "Fuji DR200 (MM + APP0) -> +1.0 EV")
+            try checkEqual(RAWLoader.parseFujiDynamicRangeEV(from: makeSyntheticFujiRAF(devDR: 400)), 2.0, accuracy: 1e-6, "Fuji DR400 -> +2.0 EV")
+            try checkEqual(RAWLoader.parseFujiDynamicRangeEV(from: makeSyntheticFujiRAF(devDR: 800)), 2.0, accuracy: 1e-6, "Fuji DR800 clamps to +2.0 EV")
+            try checkEqual(RAWLoader.parseFujiDynamicRangeEV(from: makeSyntheticFujiRAF(devDR: nil, autoDR: 200)), 1.0, accuracy: 1e-6, "Fuji AutoDR fallback (nil DevDR) -> +1.0 EV")
+            try checkEqual(RAWLoader.parseFujiDynamicRangeEV(from: makeSyntheticFujiRAF(devDR: 0, autoDR: 400)), 2.0, accuracy: 1e-6, "Fuji AutoDR fallback (0 DevDR) -> +2.0 EV")
+            try checkEqual(RAWLoader.parseFujiDynamicRangeEV(from: makeSyntheticFujiRAF(devDR: 100, autoDR: 200)), 0.0, accuracy: 1e-6, "Fuji explicit DR100 takes precedence over AutoDR 200")
+            try checkEqual(RAWLoader.parseFujiDynamicRangeEV(from: makeSyntheticFujiRAF(devDR: 50)), 0.0, accuracy: 1e-6, "Fuji invalid DR < 100 -> 0.0 EV")
+
+            // Non-zero Data slice startIndex safety check
+            let validDR200 = makeSyntheticFujiRAF(devDR: 200)
+            var padded = Data([0xDE, 0xAD, 0xBE, 0xEF])
+            padded.append(validDR200)
+            try checkEqual(RAWLoader.parseFujiDynamicRangeEV(from: padded[4...]), 1.0, accuracy: 1e-6, "Fuji parser handles non-zero Data slice startIndex")
+
+            // Truncation & adversarial corruption safety checks (must never trap, always return 0.0)
+            for cut in [0, 1, 15, 16, 0x54, 0x5B, 0x5C, 0x94, 0x96, 0x9C, 0xA8, 0xC0, validDR200.count - 4] {
+                if cut < validDR200.count {
+                    let ev = RAWLoader.parseFujiDynamicRangeEV(from: validDR200.prefix(cut))
+                    try check(ev >= 0.0 && ev <= 2.0, "Truncated RAF (\(cut)B) returned valid bounded EV")
+                }
+            }
+            try checkEqual(RAWLoader.parseFujiDynamicRangeEV(from: Data("NOT_A_FUJI_FILE_".utf8 + [UInt8](repeating: 0, count: 128))), 0.0, accuracy: 1e-6, "Non-Fuji bytes -> 0.0")
+            var badOffsets = Data("FUJIFILMCCD-RAW ".utf8)
+            badOffsets.append(Data(count: 0x54 - badOffsets.count))
+            appendU32(&badOffsets, 0xFFFF_FFFF, le: false)
+            appendU32(&badOffsets, 0xFFFF_FFFF, le: false)
+            try checkEqual(RAWLoader.parseFujiDynamicRangeEV(from: badOffsets), 0.0, accuracy: 1e-6, "Overflowing jpegOffset/jpegLength -> 0.0")
+
+            var badSegLen = validDR200
+            badSegLen[0x94 + 4] = 0xFF; badSegLen[0x94 + 5] = 0xFF // corrupt APP1 length > buffer
+            try checkEqual(RAWLoader.parseFujiDynamicRangeEV(from: badSegLen), 0.0, accuracy: 1e-6, "Corrupt APP1 segment length -> 0.0")
+
+            var zeroSegLen = validDR200
+            zeroSegLen[0x94 + 4] = 0x00; zeroSegLen[0x94 + 5] = 0x00 // zero APP1 length (must not loop)
+            try checkEqual(RAWLoader.parseFujiDynamicRangeEV(from: zeroSegLen), 0.0, accuracy: 1e-6, "Zero APP1 segment length -> 0.0")
+
+            // File-based fast-path rejects non-RAF & missing files cleanly
+            try checkEqual(RAWLoader.readFujiDynamicRangeEV(from: URL(fileURLWithPath: "/tmp/nonexistent.NEF")), 0.0, accuracy: 1e-6, "Non-RAF extension -> 0.0")
+            try checkEqual(RAWLoader.readFujiDynamicRangeEV(from: URL(fileURLWithPath: "/tmp/nonexistent_fuji_test.RAF")), 0.0, accuracy: 1e-6, "Missing RAF file -> 0.0")
+
+            // Verify FileHandle read path round-trips a temp RAF file
+            let tmpRAF = FileManager.default.temporaryDirectory.appendingPathComponent("blix_verify_fuji_dr200.RAF")
+            try validDR200.write(to: tmpRAF)
+            defer { try? FileManager.default.removeItem(at: tmpRAF) }
+            try checkEqual(RAWLoader.readFujiDynamicRangeEV(from: tmpRAF), 1.0, accuracy: 1e-6, "readFujiDynamicRangeEV(from:) reads temp DR200 RAF -> +1.0 EV")
+        }
+
         if LibRawDecoder.shared.isAvailable {
             let ver = LibRawDecoder.shared.versionString ?? ""
             try check(ver.hasPrefix("0.22"), "LibRaw dynamic bridge loaded expected 0.22.x release (got '\(ver)')")
@@ -172,9 +303,9 @@ struct VerifyRunner {
             LibRawDecoder.shared.isFallbackEnabled = true
             try check(LibRawDecoder.shared.canUseAsFallback, "Enabling LibRaw fallback turns on canUseAsFallback")
             LibRawDecoder.shared.isFallbackEnabled = prevFallback
-            print("[PASS] 1. RAWLoader.isSupportedRAW, EXIF orientation, crop geometry & LibRaw \(ver) bridge")
+            print("[PASS] 1. RAWLoader.isSupportedRAW, EXIF orientation, crop geometry, Fuji DR parser & LibRaw \(ver) bridge")
         } else {
-            print("[PASS] 1. RAWLoader.isSupportedRAW, EXIF orientation & crop geometry math (LibRaw dylib not built)")
+            print("[PASS] 1. RAWLoader.isSupportedRAW, EXIF orientation, crop geometry & Fuji DR parser (LibRaw dylib not built)")
         }
 
         // 2. SplineCurve
