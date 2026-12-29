@@ -1,23 +1,148 @@
 import SwiftUI
+import AppKit
+import CoreGraphics
 import BlixCore
+
+private struct MeasuredPhotoFrame: Equatable {
+    let url: URL?
+    let rect: CGRect
+
+    static let empty = MeasuredPhotoFrame(url: nil, rect: .zero)
+}
+
+private struct LightTablePhotoFramePreferenceKey: PreferenceKey {
+    static let defaultValue: MeasuredPhotoFrame = .empty
+    static func reduce(value: inout MeasuredPhotoFrame, nextValue: () -> MeasuredPhotoFrame) {
+        let next = nextValue()
+        if !next.rect.isEmpty {
+            value = next
+        }
+    }
+}
+
+private struct LightTableStageBoundsPreferenceKey: PreferenceKey {
+    static let defaultValue: CGRect = .zero
+    static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
+        let next = nextValue()
+        if !next.isEmpty {
+            value = next
+        }
+    }
+}
+
+private struct OutgoingSlideDescriptor {
+    let image: NSImage
+    let item: FilmFrame?
+    let filmStock: CuratedFilmStock?
+    let captureDate: String?
+    let captureISO: Int?
+}
+
+/// Leak-proof local `NSEvent` `.keyUp` monitor for `←` (`123`) and `→` (`124`) so holding an arrow key
+/// in Tier 2 rapid browse triggers the closing `cueDrop` landing + `slideDrop` immediately upon release.
+@MainActor
+private final class ArrowKeyUpMonitor: ObservableObject {
+    private var monitor: Any?
+
+    func install(onArrowKeyUp: @escaping @MainActor () -> Void) {
+        guard monitor == nil else { return }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyUp) { event in
+            if event.keyCode == 123 || event.keyCode == 124 {
+                MainActor.assumeIsolated {
+                    onArrowKeyUp()
+                }
+            }
+            return event
+        }
+    }
+
+    func teardown() {
+        if let monitor {
+            NSEvent.removeMonitor(monitor)
+            self.monitor = nil
+        }
+    }
+
+    deinit {
+        if let monitor {
+            NSEvent.removeMonitor(monitor)
+        }
+    }
+}
+
+private struct TweezersFlightState: Identifiable {
+    let id: UUID
+    let targetURL: URL
+    let fallbackImage: NSImage
+    let sourceFrame: CGRect
+    let fallbackDestFrame: CGRect
+    let isLit: Bool
+}
 
 struct ContactSheetView: View {
     @ObservedObject var viewModel: EditorViewModel
     @ObservedObject var settings: AppSettings
+    var workspaceTransitionNamespace: Namespace.ID? = nil
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var gridLightboxNamespace
     @FocusState private var isFocused: Bool
+    @StateObject private var arrowKeyUpMonitor = ArrowKeyUpMonitor()
+
     @State private var hoveredItemURL: URL?
+    @State private var hoveredFilter: FlagFilter?
     @State private var lastGridTap: (url: URL, time: Date)?
-    @State private var stripTransportOffset: CGFloat = 0
     @State private var syncedCompareLoupeUV: CGPoint?
+    @State private var isCompactSearchPresented = false
+    @State private var diffuserBrightness: Double
+    @State private var ignitionTask: Task<Void, Never>?
+
+    // §3.2 ③ Tier 3 Tweezers flight coordination (backlight stays 100% constant during frame switches)
+    @State private var measuredPhotoFrame: MeasuredPhotoFrame = .empty
+    @State private var lightTableStageBounds: CGRect = .zero
+    @State private var activeTweezersFlight: TweezersFlightState?
+    @State private var tweezersProgress: CGFloat = 0
+    @State private var tweezersTask: Task<Void, Never>?
+    @State private var lastHandledSwitchID: UUID?
+    @State private var lastHandledRapidSettledToken: UUID?
+
+    init(
+        viewModel: EditorViewModel,
+        settings: AppSettings,
+        workspaceTransitionNamespace: Namespace.ID? = nil
+    ) {
+        self.viewModel = viewModel
+        self.settings = settings
+        self.workspaceTransitionNamespace = workspaceTransitionNamespace
+        self._diffuserBrightness = State(initialValue: viewModel.isLightTableLit ? 1.0 : 0.0)
+        self._lastHandledSwitchID = State(initialValue: viewModel.lastFrameSwitch?.id)
+        self._lastHandledRapidSettledToken = State(initialValue: viewModel.rapidBrowseSettledToken)
+    }
+
+    private var isTextEditingActive: Bool {
+        NSApp.keyWindow?.firstResponder is NSTextView
+    }
+
+    private var loupeModeBinding: Binding<Bool> {
+        Binding(
+            get: { viewModel.isLoupeMode },
+            set: { newVal in
+                guard viewModel.isLoupeMode != newVal else { return }
+                withAnimation(BlixMotion.resolve(BlixMotion.lever, reduceMotion: reduceMotion)) {
+                    viewModel.isLoupeMode = newVal
+                }
+                if newVal, let url = viewModel.selectedItemURL {
+                    viewModel.loadLoupePreview(for: url)
+                }
+            }
+        )
+    }
 
     var body: some View {
         HStack(spacing: 0) {
             if !viewModel.isFocusCullingMode && viewModel.showRollsSidebar && !viewModel.rolls.isEmpty {
                 RollsSidebarView(viewModel: viewModel, settings: settings)
-                Rectangle()
-                    .fill(BlixTheme.hairline)
-                    .frame(width: 1)
+                BlixHairline(axis: .vertical)
             }
 
             VStack(spacing: 0) {
@@ -27,27 +152,24 @@ struct ContactSheetView: View {
                     cullingToolbar
                 }
 
-                Rectangle()
-                    .fill(BlixTheme.hairline)
-                    .frame(height: 1)
-
-                if let roll = viewModel.activeRoll, !roll.isAvailable {
-                    offlineRollState(roll)
-                } else if viewModel.isCullingSummaryVisible {
-                    cullingSummaryView
-                } else if viewModel.isCompareMode {
-                    compareLightTableView
-                } else if viewModel.filteredItems.isEmpty {
-                    emptyFilterState
-                } else if viewModel.isLoupeMode || viewModel.isFocusCullingMode {
-                    loupeLightTable
-                } else {
-                    contactSheetGrid
+                ZStack {
+                    if let roll = viewModel.activeRoll, !roll.isAvailable {
+                        offlineRollState(roll)
+                    } else if viewModel.isCullingSummaryVisible {
+                        cullingSummaryView
+                    } else if viewModel.isCompareMode {
+                        compareLightTableView
+                    } else if viewModel.filteredItems.isEmpty {
+                        emptyFilterState
+                    } else if viewModel.isLoupeMode || viewModel.isFocusCullingMode {
+                        loupeLightTable
+                    } else {
+                        contactSheetGrid
+                    }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                Rectangle()
-                    .fill(BlixTheme.hairline)
-                    .frame(height: 1)
+                BlixHairline()
 
                 bottomHintBar
             }
@@ -58,8 +180,47 @@ struct ContactSheetView: View {
         .focused($isFocused)
         .onAppear {
             isFocused = true
+            diffuserBrightness = viewModel.isLightTableLit ? 1.0 : 0.0
+            lastHandledSwitchID = viewModel.lastFrameSwitch?.id
+            lastHandledRapidSettledToken = viewModel.rapidBrowseSettledToken
+            arrowKeyUpMonitor.install { [weak viewModel] in
+                viewModel?.endRapidBrowseIfNeeded()
+            }
+        }
+        .onDisappear {
+            arrowKeyUpMonitor.teardown()
+            ignitionTask?.cancel()
+            ignitionTask = nil
+            cancelStageSwitchTasks()
+        }
+        .onChange(of: viewModel.isLightTableLit) { _, isLit in
+            cancelStageSwitchTasks()
+            runBacklightTransition(to: isLit)
+        }
+        .onChange(of: viewModel.isLoupeMode) { _, _ in
+            cancelStageSwitchTasks()
+        }
+        .onChange(of: viewModel.isCompareMode) { _, _ in
+            cancelStageSwitchTasks()
+        }
+        .onChange(of: viewModel.lastFrameSwitch?.id) { _, newID in
+            guard let event = viewModel.lastFrameSwitch,
+                  newID == event.id,
+                  newID != lastHandledSwitchID else { return }
+            lastHandledSwitchID = newID
+            handleLightTableStageSwitch(event)
+        }
+        .onChange(of: viewModel.rapidBrowseSettledToken) { _, newToken in
+            guard let newToken, newToken != lastHandledRapidSettledToken else { return }
+            lastHandledRapidSettledToken = newToken
+            handleRapidBrowseSettled()
         }
         .onKeyPress(.escape) {
+            if isCompactSearchPresented {
+                isCompactSearchPresented = false
+                return .handled
+            }
+            if isTextEditingActive { return .ignored }
             if viewModel.isCompareMode {
                 viewModel.exitCompareMode()
                 return .handled
@@ -76,44 +237,51 @@ struct ContactSheetView: View {
             return .ignored
         }
         .onKeyPress(.leftArrow) {
+            if isTextEditingActive { return .ignored }
             if viewModel.isCompareMode {
                 viewModel.compareFocusIndex = max(0, viewModel.compareFocusIndex - 1)
                 return .handled
             }
             viewModel.isCullingSummaryVisible = false
-            viewModel.selectPreviousPhoto()
+            let isRepeat = (NSApp.currentEvent?.type == .keyDown && NSApp.currentEvent?.isARepeat == true)
+            viewModel.stepFrame(direction: -1, isKeyRepeat: isRepeat)
             return .handled
         }
         .onKeyPress(.rightArrow) {
+            if isTextEditingActive { return .ignored }
             if viewModel.isCompareMode {
                 viewModel.compareFocusIndex = min(max(0, viewModel.compareURLs.count - 1), viewModel.compareFocusIndex + 1)
                 return .handled
             }
             viewModel.isCullingSummaryVisible = false
-            viewModel.selectNextPhoto()
+            let isRepeat = (NSApp.currentEvent?.type == .keyDown && NSApp.currentEvent?.isARepeat == true)
+            viewModel.stepFrame(direction: 1, isKeyRepeat: isRepeat)
             return .handled
         }
         .onKeyPress(.upArrow) {
+            if isTextEditingActive { return .ignored }
             if viewModel.isCompareMode {
                 viewModel.pickInCompare(at: viewModel.compareFocusIndex)
                 return .handled
             } else if viewModel.isFocusCullingMode {
-                viewModel.cullCurrentPhoto(as: .picked)
+                viewModel.setCullFlagAndAdvance(.picked)
                 return .handled
             }
             return .ignored
         }
         .onKeyPress(.downArrow) {
+            if isTextEditingActive { return .ignored }
             if viewModel.isCompareMode {
                 viewModel.eliminateFromCompare(at: viewModel.compareFocusIndex)
                 return .handled
             } else if viewModel.isFocusCullingMode {
-                viewModel.cullCurrentPhoto(as: .rejected)
+                viewModel.setCullFlagAndAdvance(.rejected)
                 return .handled
             }
             return .ignored
         }
         .onKeyPress(.delete) {
+            if isTextEditingActive { return .ignored }
             if viewModel.isFocusCullingMode && viewModel.canUndoCull {
                 viewModel.undoLastCull()
                 return .handled
@@ -121,6 +289,7 @@ struct ContactSheetView: View {
             return .ignored
         }
         .onKeyPress(.return) {
+            if isTextEditingActive { return .ignored }
             if viewModel.isCompareMode {
                 if viewModel.compareFocusIndex < viewModel.compareURLs.count {
                     let target = viewModel.compareURLs[viewModel.compareFocusIndex]
@@ -141,6 +310,7 @@ struct ContactSheetView: View {
             return .ignored
         }
         .onKeyPress(characters: CharacterSet(charactersIn: "pPxXuUzZfFcC+=012345")) { press in
+            if isTextEditingActive { return .ignored }
             let ch = press.characters.lowercased()
             switch ch {
             case "f":
@@ -164,7 +334,7 @@ struct ContactSheetView: View {
                 if viewModel.isCompareMode {
                     viewModel.pickInCompare(at: viewModel.compareFocusIndex)
                 } else if viewModel.isFocusCullingMode {
-                    viewModel.cullCurrentPhoto(as: .picked)
+                    viewModel.setCullFlagAndAdvance(.picked)
                 } else {
                     viewModel.setFlag(.picked)
                 }
@@ -173,7 +343,7 @@ struct ContactSheetView: View {
                 if viewModel.isCompareMode {
                     viewModel.eliminateFromCompare(at: viewModel.compareFocusIndex)
                 } else if viewModel.isFocusCullingMode {
-                    viewModel.cullCurrentPhoto(as: .rejected)
+                    viewModel.setCullFlagAndAdvance(.rejected)
                 } else {
                     viewModel.setFlag(.rejected)
                 }
@@ -207,280 +377,516 @@ struct ContactSheetView: View {
         }
     }
 
-    // MARK: - Top Culling Bar
+    // MARK: - Fluorescent Lightbox Starter Ignition (§3.2)
+
+    private func runBacklightTransition(to isLit: Bool) {
+        ignitionTask?.cancel()
+        ignitionTask = nil
+
+        if reduceMotion {
+            withAnimation(BlixMotion.reduced) {
+                diffuserBrightness = isLit ? 1.0 : 0.0
+            }
+            return
+        }
+
+        guard isLit else {
+            withAnimation(.easeOut(duration: 0.14)) {
+                diffuserBrightness = 0.0
+            }
+            return
+        }
+
+        // Signature fluorescent starter flicker: 0 -> two 40ms flickers -> 250ms ramp to full 5000K glow
+        diffuserBrightness = 0.0
+        ignitionTask = Task { @MainActor in
+            withAnimation(.linear(duration: 0.02)) {
+                diffuserBrightness = 0.62
+            }
+            try? await Task.sleep(nanoseconds: 40_000_000)
+            guard !Task.isCancelled else { return }
+
+            withAnimation(.linear(duration: 0.02)) {
+                diffuserBrightness = 0.14
+            }
+            try? await Task.sleep(nanoseconds: 40_000_000)
+            guard !Task.isCancelled else { return }
+
+            withAnimation(.linear(duration: 0.02)) {
+                diffuserBrightness = 0.80
+            }
+            try? await Task.sleep(nanoseconds: 40_000_000)
+            guard !Task.isCancelled else { return }
+
+            withAnimation(.linear(duration: 0.02)) {
+                diffuserBrightness = 0.30
+            }
+            try? await Task.sleep(nanoseconds: 35_000_000)
+            guard !Task.isCancelled else { return }
+
+            withAnimation(.easeOut(duration: 0.25)) {
+                diffuserBrightness = 1.0
+            }
+            ignitionTask = nil
+        }
+    }
+
+    // MARK: - Responsive Top Culling Toolbar (P0-1, P0-2, §2.3, §2.5, §2.6)
 
     private var cullingToolbar: some View {
         let counts = viewModel.flagCounts
-        return ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
+        let list = viewModel.filteredItems
+        let currentIndex = list.firstIndex(where: { $0.url == viewModel.selectedItemURL }).map { $0 + 1 } ?? 0
+
+        return GeometryReader { geo in
+            let availableWidth = geo.size.width
+            let compactThreshold: CGFloat = counts.rejected > 0 ? 1320 : 1290
+            let isCompact = availableWidth < compactThreshold
+            let isUltraCompact = availableWidth < 1020
+            let sliderSlotWidth: CGFloat = isCompact ? 60 : 72
+
+            HStack(spacing: isUltraCompact ? 6 : 8) {
                 if !viewModel.rolls.isEmpty {
                     BlixPillButton(
                         nil,
                         icon: "sidebar.left",
                         style: .ghost,
                         isActive: viewModel.showRollsSidebar,
-                        compact: true
+                        compact: true,
+                        showActiveDot: false
                     ) {
-                        withAnimation(.easeInOut(duration: 0.16)) {
+                        withAnimation(BlixMotion.resolve(BlixMotion.panel, reduceMotion: reduceMotion)) {
                             viewModel.showRollsSidebar.toggle()
                         }
                     }
                     .help(settings.t(.toggleSidebar))
+
+                    BlixHairline(axis: .vertical)
+                        .frame(height: 16)
                 }
 
-                // Flag Filter Pills
-                HStack(spacing: 4) {
-                    filterPill(title: "\(settings.t(.filterAll)) (\(counts.all))", filter: .all, accent: BlixTheme.safelightAmber)
-                    filterPill(title: "\(settings.t(.filterPicked)) (\(counts.picked))", filter: .picked, accent: BlixTheme.pickEmerald)
-                    filterPill(title: "\(settings.t(.filterUnflagged)) (\(counts.unflagged))", filter: .unflagged, accent: BlixTheme.warmStone)
-                    filterPill(title: "\(settings.t(.filterRejected)) (\(counts.rejected))", filter: .rejected, accent: BlixTheme.safelightCrimson)
-                }
+                // Mechanical rolling frame counter window (§2.3)
+                FrameCounter(current: currentIndex, total: list.count, compact: true)
+                    .accessibilityLabel(
+                        String(format: settings.t(.frameCounterAccessibility), currentIndex, list.count)
+                    )
 
-                // Star rating filter
-                Menu {
-                    Button(settings.t(.minRatingAll)) { viewModel.filter.minRating = 0 }
-                    ForEach(1...5, id: \.self) { star in
-                        Button("≥ \(String(repeating: "★", count: star))") {
-                            viewModel.filter.minRating = star
-                        }
-                    }
-                } label: {
-                    BlixMenuLabel(
-                        title: viewModel.filter.minRating > 0 ? "≥ \(viewModel.filter.minRating)★" : settings.t(.minRatingAll),
-                        icon: "star.fill",
-                        isActive: viewModel.filter.minRating > 0
+                BlixHairline(axis: .vertical)
+                    .frame(height: 16)
+
+                // Flush editorial filter tabs
+                HStack(spacing: isUltraCompact ? 8 : 12) {
+                    filterTab(
+                        title: settings.t(.filterAll),
+                        count: counts.all,
+                        filter: .all,
+                        indicator: BlixTheme.paperIvory.opacity(0.85),
+                        dotColor: nil
+                    )
+                    filterTab(
+                        title: settings.t(.filterPicked),
+                        count: counts.picked,
+                        filter: .picked,
+                        indicator: BlixTheme.pickEmerald,
+                        dotColor: BlixTheme.pickEmerald
+                    )
+                    filterTab(
+                        title: settings.t(.filterUnflagged),
+                        count: counts.unflagged,
+                        filter: .unflagged,
+                        indicator: BlixTheme.paperIvory.opacity(0.85),
+                        dotColor: nil
+                    )
+                    filterTab(
+                        title: settings.t(.filterRejected),
+                        count: counts.rejected,
+                        filter: .rejected,
+                        indicator: BlixTheme.safelightCrimson,
+                        dotColor: BlixTheme.safelightCrimson
                     )
                 }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
+                .frame(maxHeight: .infinity)
 
-                // Search box
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 11))
-                        .foregroundStyle(BlixTheme.warmStone)
-                    TextField(settings.t(.searchFilename), text: $viewModel.filter.searchText)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 11))
-                        .frame(width: 115)
-                    if !viewModel.filter.searchText.isEmpty {
-                        Button {
-                            viewModel.filter.searchText = ""
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 10))
-                                .foregroundStyle(BlixTheme.warmStone)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5)
-                .background(BlixTheme.recessBg, in: RoundedRectangle(cornerRadius: 7))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 7)
-                        .stroke(Color.white.opacity(0.05), lineWidth: 0.75)
-                )
+                BlixHairline(axis: .vertical)
+                    .frame(height: 16)
 
-                Spacer(minLength: 8)
+                // Star rating filter: collapses to compact ★ icon menu below 1240pt (P0-1)
+                ratingFilterControl(compact: isCompact)
 
-                // Light Table / Grid toggle
-                BlixSegmentedControl(
-                    selection: $viewModel.isLoupeMode,
-                    options: [
-                        BlixSegmentOption(value: true, title: settings.t(.loupeView), icon: "light.panel"),
-                        BlixSegmentOption(value: false, title: settings.t(.gridView), icon: "square.grid.2x2")
-                    ],
-                    accentColor: BlixTheme.safelightAmber,
-                    compact: true
-                )
-                .frame(width: 148)
-                .onChange(of: viewModel.isLoupeMode) { _, newVal in
-                    if newVal, let url = viewModel.selectedItemURL {
-                        viewModel.loadLoupePreview(for: url)
-                    }
-                }
+                // Search control: collapses to compact magnifier icon button + popover below 1240pt (P0-1)
+                searchControl(compact: isCompact)
 
-                if !viewModel.isLoupeMode {
+                Spacer(minLength: 4)
+
+                // Lightbox / Grid ModeDial + fixed reserved Grid-size slider slot (P0-2 zero X shift!)
+                HStack(spacing: 8) {
+                    ModeDial(
+                        selection: loupeModeBinding,
+                        items: [
+                            ModeDialItem(id: true, title: settings.t(.loupeView), systemImage: "light.panel"),
+                            ModeDialItem(id: false, title: settings.t(.gridView), systemImage: "square.grid.2x2")
+                        ],
+                        compactIconOnly: isCompact,
+                        style: .topBar
+                    )
+                    .accessibilityLabel(settings.t(.toolbarViewModeToggle))
+
                     BlixMiniSlider(value: $viewModel.gridColumnSize, range: 150...340)
-                        .frame(width: 74)
+                        .frame(width: sliderSlotWidth)
+                        .opacity(viewModel.isLoupeMode ? 0 : 1)
+                        .disabled(viewModel.isLoupeMode)
+                        .allowsHitTesting(!viewModel.isLoupeMode)
+                        .accessibilityLabel(settings.t(.toolbarGridSizeLabel))
+                        .accessibilityHidden(viewModel.isLoupeMode)
                 }
 
-                // Single calm entry point into Focus Culling (F)
+                if !viewModel.libraryItems.isEmpty || counts.rejected > 0 {
+                    BlixHairline(axis: .vertical)
+                        .frame(height: 16)
+                        .opacity(viewModel.isLoupeMode ? 0 : 1)
+                }
+
                 if !viewModel.libraryItems.isEmpty {
                     BlixPillButton(
-                        settings.t(.quickCullBtn),
+                        isUltraCompact ? nil : settings.t(.quickCullBtn),
                         icon: "viewfinder",
                         style: .subtle,
                         compact: true
                     ) {
                         viewModel.enterFocusCulling()
                     }
+                    .help(settings.t(.quickCullBtn))
+                    .accessibilityLabel(settings.t(.quickCullBtn))
                 }
 
-                // Clean Rejected RAWs button (3-layer safe trash)
                 if counts.rejected > 0 {
                     BlixPillButton(
-                        "\(settings.t(.cleanRejectedBtn)) (\(counts.rejected))",
+                        isUltraCompact
+                            ? "\(counts.rejected)"
+                            : "\(settings.t(.cleanRejectedBtn)) (\(counts.rejected))",
                         icon: "trash",
                         style: .destructive,
                         compact: true
                     ) {
                         viewModel.showRejectReviewSheet = true
                     }
+                    .help("\(settings.t(.cleanRejectedBtn)) (\(counts.rejected))")
+                    .accessibilityLabel("\(settings.t(.cleanRejectedBtn)) (\(counts.rejected))")
                 }
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+            .frame(width: geo.size.width, height: BlixTheme.subToolbarHeight)
+            .onChange(of: isCompact) { _, nowCompact in
+                if !nowCompact && isCompactSearchPresented {
+                    isCompactSearchPresented = false
+                }
+            }
         }
-        .background(BlixTheme.panelBg)
+        .frame(height: BlixTheme.subToolbarHeight)
+        .blixTopPlate()
     }
 
-    // MARK: - Focus Culling Minimal Top Bar
+    private func ratingFilterControl(compact: Bool) -> some View {
+        let active = viewModel.filter.minRating > 0
+        return Menu {
+            Button(settings.t(.minRatingAll)) { viewModel.filter.minRating = 0 }
+            ForEach(1...5, id: \.self) { star in
+                Button("≥ \(String(repeating: "★", count: star))") {
+                    viewModel.filter.minRating = star
+                }
+            }
+        } label: {
+            if compact {
+                HStack(spacing: 3) {
+                    Image(systemName: "star.fill")
+                        .font(BlixType.caption)
+                        .foregroundStyle(active ? BlixTheme.rebateInk : BlixTheme.silverInk)
+                    if active {
+                        Text("\(viewModel.filter.minRating)")
+                            .blixEngraving(size: 10, tracking: 0.2)
+                            .foregroundStyle(BlixTheme.paperIvory)
+                    }
+                }
+                .padding(.horizontal, active ? 7 : 8)
+                .frame(height: BlixTheme.controlHeightCompact)
+                .background(
+                    active ? BlixTheme.elevatedBg : BlixTheme.recessBg,
+                    in: RoundedRectangle(cornerRadius: BlixTheme.radiusControl)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: BlixTheme.radiusControl)
+                        .stroke(active ? BlixTheme.strongBorder : BlixTheme.subtleBorder, lineWidth: 0.75)
+                )
+                .blixCursor(.pointingHand)
+            } else {
+                BlixMenuLabel(
+                    title: active ? "≥ \(viewModel.filter.minRating)★" : settings.t(.minRatingAll),
+                    icon: "star.fill",
+                    isActive: active
+                )
+            }
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help(settings.t(.toolbarRatingFilter))
+        .accessibilityLabel(settings.t(.toolbarRatingFilter))
+    }
+
+    @ViewBuilder
+    private func searchControl(compact: Bool) -> some View {
+        let hasQuery = !viewModel.filter.searchText.isEmpty
+        if compact {
+            BlixPillButton(
+                nil,
+                icon: "magnifyingglass",
+                style: .subtle,
+                isActive: hasQuery || isCompactSearchPresented,
+                compact: true,
+                showActiveDot: false
+            ) {
+                isCompactSearchPresented.toggle()
+            }
+            .help(settings.t(.toolbarSearchToggle))
+            .accessibilityLabel(settings.t(.toolbarSearchToggle))
+            .popover(isPresented: $isCompactSearchPresented, arrowEdge: .bottom) {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(BlixType.caption)
+                        .foregroundStyle(hasQuery ? BlixTheme.paperIvory : BlixTheme.warmStone)
+                    TextField(settings.t(.searchFilename), text: $viewModel.filter.searchText)
+                        .textFieldStyle(.plain)
+                        .font(BlixType.bodySmall.monospaced())
+                        .foregroundStyle(BlixTheme.paperIvory)
+                        .frame(width: 180)
+                    if hasQuery {
+                        Button {
+                            viewModel.filter.searchText = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(BlixType.caption)
+                                .foregroundStyle(BlixTheme.warmStone)
+                        }
+                        .buttonStyle(.plain)
+                        .blixCursor(.pointingHand)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(BlixTheme.panelBg)
+                .preferredColorScheme(.dark)
+            }
+        } else {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(BlixType.caption)
+                    .foregroundStyle(hasQuery ? BlixTheme.paperIvory : BlixTheme.warmStone)
+                TextField(settings.t(.searchFilename), text: $viewModel.filter.searchText)
+                    .textFieldStyle(.plain)
+                    .font(BlixType.bodySmall.monospaced())
+                    .foregroundStyle(BlixTheme.paperIvory)
+                    .frame(width: 118)
+                if hasQuery {
+                    Button {
+                        viewModel.filter.searchText = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(BlixType.caption)
+                            .foregroundStyle(BlixTheme.warmStone)
+                    }
+                    .buttonStyle(.plain)
+                    .blixCursor(.pointingHand)
+                }
+            }
+            .padding(.horizontal, 8)
+            .frame(height: BlixTheme.controlHeightCompact)
+            .background(BlixTheme.recessBg, in: RoundedRectangle(cornerRadius: BlixTheme.radiusControl))
+            .overlay(
+                RoundedRectangle(cornerRadius: BlixTheme.radiusControl)
+                    .stroke(hasQuery ? BlixTheme.strongBorder : BlixTheme.subtleBorder, lineWidth: 0.75)
+            )
+        }
+    }
+
+    // MARK: - Focus Culling Minimal Top Bar (§2.3, §3.4)
 
     private var focusCullingTopBar: some View {
         let list = viewModel.filteredItems
         let counts = viewModel.flagCounts
         let currentIndex = list.firstIndex(where: { $0.url == viewModel.selectedItemURL }).map { $0 + 1 } ?? 0
 
-        return HStack(spacing: 12) {
-            HStack(spacing: 8) {
-                Text("\(currentIndex) / \(list.count)")
-                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                    .monospacedDigit()
-                    .foregroundStyle(BlixTheme.paperIvory)
+        return GeometryReader { geo in
+            let isCompact = geo.size.width < 1120
 
-                Rectangle()
-                    .fill(BlixTheme.hairline)
-                    .frame(width: 1, height: 12)
-
+            HStack(spacing: isCompact ? 8 : 10) {
+                // Rolling FrameCounter + clearly labeled Picked / Rejected counters
                 HStack(spacing: 10) {
-                    Label("\(counts.picked)", systemImage: "flag.fill")
-                        .font(.system(size: 11, weight: .medium, design: .monospaced))
-                        .foregroundStyle(BlixTheme.pickEmerald)
-                    Label("\(counts.rejected)", systemImage: "xmark.circle.fill")
-                        .font(.system(size: 11, weight: .medium, design: .monospaced))
-                        .foregroundStyle(BlixTheme.safelightCrimson)
+                    FrameCounter(current: currentIndex, total: list.count, compact: false)
+                        .accessibilityLabel(
+                            String(format: settings.t(.frameCounterAccessibility), currentIndex, list.count)
+                        )
+
+                    BlixHairline(axis: .vertical)
+                        .frame(height: 16)
+
+                    HStack(spacing: 12) {
+                        cullingStatusCounter(
+                            icon: "flag.fill",
+                            label: settings.t(.cullPickedLabel),
+                            count: counts.picked,
+                            color: BlixTheme.pickEmerald
+                        )
+                        cullingStatusCounter(
+                            icon: "xmark.circle.fill",
+                            label: settings.t(.cullRejectedLabel),
+                            count: counts.rejected,
+                            color: BlixTheme.safelightCrimson
+                        )
+                    }
                 }
-            }
 
-            Spacer()
+                Spacer(minLength: 8)
 
-            BlixPillButton(
-                settings.t(.autoAdvanceLabel),
-                icon: "forward.end",
-                style: .subtle,
-                isActive: viewModel.autoAdvanceOnFlag,
-                compact: true
-            ) {
-                viewModel.autoAdvanceOnFlag.toggle()
-                BlixFeedback.shared.play(.loupeClick)
-            }
-
-            if viewModel.canUndoCull {
                 BlixPillButton(
-                    settings.t(.undoCullBtn),
+                    isCompact ? nil : settings.t(.autoAdvanceLabel),
+                    icon: "forward.end",
+                    style: .subtle,
+                    isActive: viewModel.autoAdvanceOnFlag,
+                    compact: true
+                ) {
+                    viewModel.autoAdvanceOnFlag.toggle()
+                    BlixFeedback.shared.play(.loupeClick)
+                }
+                .help(settings.t(.autoAdvanceLabel))
+
+                BlixPillButton(
+                    isCompact ? nil : settings.t(.undoCullBtn),
                     icon: "arrow.uturn.backward",
                     style: .ghost,
+                    isDisabled: !viewModel.canUndoCull,
                     compact: true
                 ) {
                     viewModel.undoLastCull()
                 }
-            }
+                .help(settings.t(.undoCullBtn))
 
-            if viewModel.isCompareMode {
-                if viewModel.compareURLs.count < 4 {
+                BlixHairline(axis: .vertical)
+                    .frame(height: 16)
+
+                if viewModel.isCompareMode {
                     BlixPillButton(
-                        settings.t(.addToCompareBtn),
+                        isCompact ? nil : settings.t(.addToCompareBtn),
                         icon: "plus",
                         style: .subtle,
+                        isDisabled: viewModel.compareURLs.count >= 4,
                         compact: true
                     ) {
                         viewModel.addNextToCompare()
                     }
+                    .help(settings.t(.addToCompareBtn))
+
+                    // Restrained ivory active toggle (Red Dot rule: NO vermilion on active toggle!)
+                    BlixPillButton(
+                        settings.t(.exitCompareBtn),
+                        icon: "rectangle.split.2x1",
+                        style: .subtle,
+                        isActive: true,
+                        compact: true
+                    ) {
+                        viewModel.exitCompareMode()
+                    }
+                } else if list.count >= 2 {
+                    BlixPillButton(
+                        settings.t(.compareBtn),
+                        icon: "rectangle.split.2x1",
+                        style: .subtle,
+                        compact: true
+                    ) {
+                        viewModel.toggleCompareMode()
+                    }
                 }
+
                 BlixPillButton(
-                    settings.t(.exitCompareBtn),
-                    icon: "rectangle.split.2x1",
-                    style: .prominent,
-                    isActive: true,
-                    compact: true
-                ) {
-                    viewModel.exitCompareMode()
-                }
-            } else if list.count >= 2 {
-                BlixPillButton(
-                    settings.t(.compareBtn),
-                    icon: "rectangle.split.2x1",
+                    viewModel.loupeMagnification.label,
+                    icon: "magnifyingglass",
                     style: .subtle,
+                    isActive: viewModel.isOpticalLoupeActive,
                     compact: true
                 ) {
-                    viewModel.toggleCompareMode()
+                    viewModel.toggleOpticalLoupe()
+                }
+                .help(settings.t(.opticalLoupeHint))
+
+                if !viewModel.isCompareMode && !viewModel.isLightTableLit && viewModel.lightTableZoomScale > 1.01 {
+                    Button {
+                        viewModel.resetLightTableZoom()
+                    } label: {
+                        BlixMicroBadge(
+                            text: "\(Int((viewModel.lightTableZoomScale * 100).rounded()))%",
+                            foreground: BlixTheme.paperIvory,
+                            background: BlixTheme.elevatedBg,
+                            border: BlixTheme.strongBorder
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .blixCursor(.pointingHand)
+                    .help(settings.t(.zoomReset))
+                }
+
+                if !viewModel.isCompareMode, let item = viewModel.selectedLibraryItem {
+                    if viewModel.isUpgradingLightTableHQ {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else if viewModel.isLightTableHQReady(for: item) {
+                        BlixMicroBadge(
+                            text: "HQ",
+                            foreground: BlixTheme.pickEmerald,
+                            background: BlixTheme.pickEmerald.opacity(0.12),
+                            border: BlixTheme.pickEmerald.opacity(0.35)
+                        )
+                    }
+                }
+
+                BlixHairline(axis: .vertical)
+                    .frame(height: 16)
+
+                BlixPillButton(
+                    settings.t(.exitQuickCullBtn),
+                    icon: "xmark",
+                    style: .ghost,
+                    compact: true
+                ) {
+                    viewModel.exitFocusCulling()
                 }
             }
-
-            BlixPillButton(
-                viewModel.loupeMagnification.label,
-                icon: "magnifyingglass",
-                style: .subtle,
-                isActive: viewModel.isOpticalLoupeActive,
-                compact: true
-            ) {
-                viewModel.toggleOpticalLoupe()
-            }
-
-            if !viewModel.isCompareMode && !viewModel.isLightTableLit && viewModel.lightTableZoomScale > 1.01 {
-                Button {
-                    viewModel.resetLightTableZoom()
-                } label: {
-                    Text("\(Int((viewModel.lightTableZoomScale * 100).rounded()))%")
-                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundStyle(BlixTheme.safelightAmber)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1.5)
-                        .background(BlixTheme.safelightAmber.opacity(0.12), in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .help(settings.t(.zoomReset))
-            }
-
-            if !viewModel.isCompareMode, let item = viewModel.selectedLibraryItem {
-                if viewModel.isUpgradingLightTableHQ {
-                    ProgressView()
-                        .controlSize(.mini)
-                } else if viewModel.isLightTableHQReady(for: item) {
-                    Text("HQ")
-                        .font(.system(size: 8, weight: .bold, design: .monospaced))
-                        .foregroundStyle(BlixTheme.pickEmerald)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1.5)
-                        .background(BlixTheme.pickEmerald.opacity(0.15), in: Capsule())
-                }
-            }
-
-            BlixPillButton(
-                settings.t(.exitQuickCullBtn),
-                icon: "xmark",
-                style: .ghost,
-                compact: true
-            ) {
-                viewModel.exitFocusCulling()
-            }
+            .padding(.horizontal, 14)
+            .frame(width: geo.size.width, height: BlixTheme.subToolbarHeight)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .background(BlixTheme.panelBg)
+        .frame(height: BlixTheme.subToolbarHeight)
+        .blixTopPlate()
     }
 
-    // MARK: - 2-4 Frame Light Table Compare & Knockout View
+    private func cullingStatusCounter(icon: String, label: String, count: Int, color: Color) -> some View {
+        HStack(alignment: .center, spacing: 5) {
+            Image(systemName: icon)
+                .font(BlixType.caption)
+                .foregroundStyle(color)
+            Text(label)
+                .font(BlixType.bodySmall)
+                .foregroundStyle(BlixTheme.silverInk)
+            Text("\(count)")
+                .blixEngraving(size: 11, tracking: 0.3)
+                .contentTransition(.numericText(value: Double(count)))
+                .foregroundStyle(count > 0 ? color : BlixTheme.warmStone)
+        }
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    // MARK: - Continuous 35mm Film Strip Compare View (§3.4)
 
     private var compareLightTableView: some View {
         let urls = viewModel.compareURLs
-        let cols: [GridItem] = urls.count <= 2
-            ? Array(repeating: GridItem(.flexible(), spacing: 14), count: max(1, urls.count))
-            : [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)]
 
         return ZStack {
             lightTableSurface
@@ -490,129 +896,244 @@ struct ContactSheetView: View {
             }
 
             GeometryReader { geo in
-                let rows = urls.count <= 2 ? 1 : 2
-                let cellHeight = max(200, (geo.size.height - 36 - CGFloat(rows - 1) * 14) / CGFloat(rows))
+                let slotCount = max(1, urls.count)
+                let outerPadH: CGFloat = 22
+                let outerPadV: CGFloat = 16
+                let stripEndPad: CGFloat = 12
+                let septumW: CGFloat = 10
+                let topRebateH: CGFloat = 44
+                let bottomRebateH: CGFloat = 52
 
-                LazyVGrid(columns: cols, spacing: 14) {
-                    ForEach(Array(urls.enumerated()), id: \.element) { idx, url in
-                        let frameItem = viewModel.libraryItems.first(where: { $0.url == url })
-                        let isFocusedSlot = (idx == viewModel.compareFocusIndex)
-                        let img = viewModel.compareImages[url] ?? viewModel.thumbnails[url]
+                let availTotalW = max(240, geo.size.width - outerPadH * 2 - stripEndPad * 2 - CGFloat(slotCount - 1) * septumW)
+                let maxSlotW = availTotalW / CGFloat(slotCount)
+                let maxPhotoH = max(140, geo.size.height - outerPadV * 2 - topRebateH - bottomRebateH)
 
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 8)
-                                .fill(Color(red: 0.068, green: 0.068, blue: 0.076))
-                                .shadow(color: .black.opacity(0.42), radius: 12, y: 4)
+                let slotAspects: [CGFloat] = urls.map { url in
+                    let img = viewModel.compareImages[url] ?? viewModel.thumbnails[url]
+                    if let img, img.size.width > 0, img.size.height > 0 {
+                        return img.size.width / img.size.height
+                    }
+                    return 1.5
+                }
 
-                            if let img {
-                                LightTableLoupeView(
-                                    image: img,
-                                    isRejected: frameItem?.flag == .rejected,
-                                    isLoupeActive: viewModel.isOpticalLoupeActive,
-                                    magnification: viewModel.loupeMagnification,
-                                    isLightTableLit: false,
-                                    syncedNormalizedPoint: $syncedCompareLoupeUV
+                let fittedSizes: [CGSize] = slotAspects.map { aspect in
+                    let clampedAspect = max(0.45, min(2.4, aspect))
+                    let scale = min(maxSlotW / clampedAspect, maxPhotoH)
+                    return CGSize(width: scale * clampedAspect, height: scale)
+                }
+
+                let stripPhotoH = max(136, fittedSizes.map(\.height).max() ?? 200)
+                let contentSlotsW = fittedSizes.reduce(CGFloat(0)) { $0 + $1.width } + CGFloat(max(0, slotCount - 1)) * septumW
+                let stripTotalW = contentSlotsW + stripEndPad * 2
+                let stripTotalH = stripPhotoH + topRebateH + bottomRebateH
+                let sprocketCount = max(8, min(22, Int((stripTotalW / 54.0).rounded())))
+
+                let leadItem = urls.first.flatMap { u in viewModel.libraryItems.first(where: { $0.url == u }) }
+                let leadStock = urls.first.flatMap { u in viewModel.isLightTableShowDeveloped ? viewModel.appliedFilmStock(for: u) : nil }
+                let stripEdge = FilmEdgeStyle.resolve(
+                    stock: leadStock,
+                    item: leadItem,
+                    captureISO: urls.first.flatMap { viewModel.captureISOs[$0] }
+                )
+
+                ZStack {
+                    // Punched continuous 35mm acetate strip base
+                    PunchedHorizontalFilmBase(
+                        width: stripTotalW,
+                        height: stripTotalH,
+                        topSprocketY: 20,
+                        bottomSprocketY: stripTotalH - 41,
+                        holeCount: sprocketCount,
+                        holeWidth: 13,
+                        holeHeight: 18,
+                        cornerRadius: 3.5,
+                        horizontalInset: 14,
+                        lightSpillIntensity: diffuserBrightness
+                    )
+
+                    VStack(spacing: 0) {
+                        // Top shared rebate printing + sprocket clearance
+                        HStack {
+                            Text(stripEdge.primary)
+                                .blixRebate(size: 9, tracking: 0.9, color: stripEdge.ink)
+                                .lineLimit(1)
+                            Spacer()
+                            Text(stripEdge.secondary)
+                                .blixRebate(size: 9, tracking: 0.8, color: stripEdge.ink)
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.top, 5)
+                        .frame(height: 18, alignment: .center)
+
+                        Color.clear
+                            .frame(height: topRebateH - 18)
+
+                        // Adjacent frames on one continuous 35mm strip
+                        HStack(spacing: septumW) {
+                            ForEach(Array(urls.enumerated()), id: \.element) { idx, url in
+                                let frameItem = viewModel.libraryItems.first(where: { $0.url == url })
+                                let isFocusedSlot = (idx == viewModel.compareFocusIndex)
+                                let img = viewModel.compareImages[url] ?? viewModel.thumbnails[url]
+                                let slotSize = fittedSizes[idx]
+                                let adaptiveLoupeDiameter = min(220, max(128, min(slotSize.width, slotSize.height) * 0.78))
+
+                                ZStack {
+                                    Color.black
+
+                                    if let img {
+                                        LightTableLoupeView(
+                                            displayImage: img,
+                                            isRejected: frameItem?.flag == .rejected,
+                                            isLoupeActive: viewModel.isOpticalLoupeActive,
+                                            magnification: viewModel.loupeMagnification,
+                                            castsLightboxShadow: viewModel.isLightTableLit,
+                                            loupeDiameter: adaptiveLoupeDiameter,
+                                            syncedNormalizedPoint: $syncedCompareLoupeUV
+                                        )
+                                    } else {
+                                        ProgressView()
+                                    }
+
+                                    // Subtle top-right picked emblem inside aperture corner when picked
+                                    if frameItem?.flag == .picked {
+                                        VStack {
+                                            HStack {
+                                                Spacer()
+                                                Image(systemName: "flag.fill")
+                                                    .font(BlixType.caption)
+                                                    .foregroundStyle(BlixTheme.pickEmerald)
+                                                    .frame(width: 22, height: 22)
+                                                    .background(
+                                                        BlixTheme.obsidianBg.opacity(0.84),
+                                                        in: RoundedRectangle(cornerRadius: BlixTheme.radiusTight)
+                                                    )
+                                                    .overlay(
+                                                        RoundedRectangle(cornerRadius: BlixTheme.radiusTight)
+                                                            .stroke(BlixTheme.pickEmerald.opacity(0.45), lineWidth: 0.75)
+                                                    )
+                                            }
+                                            Spacer()
+                                        }
+                                        .padding(6)
+                                        .allowsHitTesting(false)
+                                    }
+                                }
+                                .frame(width: slotSize.width, height: stripPhotoH)
+                                .overlay(
+                                    Rectangle()
+                                        .stroke(
+                                            isFocusedSlot ? BlixTheme.paperIvory : Color.white.opacity(0.08),
+                                            lineWidth: isFocusedSlot ? 1.5 : 0.75
+                                        )
                                 )
-                                .padding(8)
-                            } else {
-                                ProgressView()
+                                .contentShape(Rectangle())
+                                .blixCursor(viewModel.isOpticalLoupeActive ? .crosshair : .pointingHand)
+                                .onTapGesture {
+                                    viewModel.compareFocusIndex = idx
+                                    viewModel.selectedItemURL = url
+                                }
                             }
+                        }
+                        .padding(.horizontal, stripEndPad)
 
-                            // Top-left slot number + filename + pick badge
-                            VStack {
+                        // Bottom sprocket clearance
+                        Color.clear
+                            .frame(height: 24)
+
+                        // Bottom rebate per-frame index, rebate code, & knockout controls
+                        HStack(spacing: septumW) {
+                            ForEach(Array(urls.enumerated()), id: \.element) { idx, url in
+                                let frameItem = viewModel.libraryItems.first(where: { $0.url == url })
+                                let isFocusedSlot = (idx == viewModel.compareFocusIndex)
+                                let slotSize = fittedSizes[idx]
+
                                 HStack(spacing: 6) {
                                     Text("\(idx + 1)")
-                                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                        .blixEngraving(size: 10, tracking: 0.2)
                                         .foregroundStyle(isFocusedSlot ? BlixTheme.obsidianBg : BlixTheme.paperIvory)
-                                        .frame(width: 20, height: 20)
+                                        .padding(.horizontal, 6)
+                                        .frame(height: 18)
                                         .background(
-                                            isFocusedSlot ? BlixTheme.safelightAmber : Color.black.opacity(0.65),
-                                            in: Circle()
+                                            isFocusedSlot ? BlixTheme.paperIvory : BlixTheme.recessBg,
+                                            in: RoundedRectangle(cornerRadius: BlixTheme.radiusTight)
+                                        )
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: BlixTheme.radiusTight)
+                                                .stroke(isFocusedSlot ? Color.clear : BlixTheme.strongBorder, lineWidth: 0.75)
                                         )
 
                                     if let code = frameItem?.frameCode {
-                                        Text(code)
-                                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                                            .foregroundStyle(BlixTheme.paperIvory.opacity(0.9))
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 2)
-                                            .background(Color.black.opacity(0.55), in: Capsule())
+                                        let rebateColor = isFocusedSlot ? stripEdge.ink : stripEdge.ink.opacity(0.72)
+                                        HStack(alignment: .center, spacing: 4) {
+                                            RebateTriangle()
+                                                .fill(rebateColor)
+                                                .frame(width: 5, height: 5.5)
+                                            Text(code)
+                                                .blixRebate(
+                                                    size: 9,
+                                                    tracking: 0.4,
+                                                    color: rebateColor
+                                                )
+                                        }
                                     }
 
-                                    Spacer()
+                                    Spacer(minLength: 4)
 
-                                    if frameItem?.flag == .picked {
-                                        Image(systemName: "flag.fill")
-                                            .font(.system(size: 11))
-                                            .foregroundStyle(BlixTheme.pickEmerald)
-                                            .padding(5)
-                                            .background(Color.black.opacity(0.6), in: Circle())
-                                    }
-                                }
-                                .padding(12)
-
-                                Spacer()
-
-                                // Minimalist knockout controls: Pick (✓) or Eliminate (×)
-                                HStack(spacing: 8) {
-                                    Spacer()
                                     Button {
                                         viewModel.eliminateFromCompare(at: idx)
                                     } label: {
                                         Image(systemName: "xmark")
-                                            .font(.system(size: 11, weight: .bold))
+                                            .font(BlixType.caption.weight(.bold))
                                             .foregroundStyle(BlixTheme.safelightCrimson)
-                                            .frame(width: 26, height: 26)
-                                            .background(Color.black.opacity(0.68), in: Circle())
-                                            .overlay(Circle().stroke(BlixTheme.safelightCrimson.opacity(0.45), lineWidth: 1))
+                                            .frame(width: 22, height: 20)
+                                            .background(
+                                                BlixTheme.obsidianBg.opacity(0.88),
+                                                in: RoundedRectangle(cornerRadius: BlixTheme.radiusTight)
+                                            )
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: BlixTheme.radiusTight)
+                                                    .stroke(BlixTheme.safelightCrimson.opacity(0.45), lineWidth: 0.75)
+                                            )
                                     }
                                     .buttonStyle(.plain)
+                                    .blixCursor(.pointingHand)
                                     .help(settings.t(.rejectAction))
 
                                     Button {
                                         viewModel.pickInCompare(at: idx)
                                     } label: {
                                         Image(systemName: "flag.fill")
-                                            .font(.system(size: 10.5, weight: .bold))
+                                            .font(BlixType.caption.weight(.bold))
                                             .foregroundStyle(
                                                 frameItem?.flag == .picked
                                                     ? BlixTheme.obsidianBg
                                                     : BlixTheme.pickEmerald
                                             )
-                                            .frame(width: 26, height: 26)
+                                            .frame(width: 22, height: 20)
                                             .background(
                                                 frameItem?.flag == .picked
                                                     ? BlixTheme.pickEmerald
-                                                    : Color.black.opacity(0.68),
-                                                in: Circle()
+                                                    : BlixTheme.obsidianBg.opacity(0.88),
+                                                in: RoundedRectangle(cornerRadius: BlixTheme.radiusTight)
                                             )
-                                            .overlay(Circle().stroke(BlixTheme.pickEmerald.opacity(0.5), lineWidth: 1))
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: BlixTheme.radiusTight)
+                                                    .stroke(BlixTheme.pickEmerald.opacity(0.5), lineWidth: 0.75)
+                                            )
                                     }
                                     .buttonStyle(.plain)
+                                    .blixCursor(.pointingHand)
                                     .help(settings.t(.pickAction))
                                 }
-                                .padding(12)
+                                .frame(width: slotSize.width, height: bottomRebateH - 24)
                             }
                         }
-                        .frame(height: cellHeight)
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8)
-                                .stroke(
-                                    isFocusedSlot
-                                        ? BlixTheme.safelightAmber.opacity(0.85)
-                                        : Color.white.opacity(0.10),
-                                    lineWidth: isFocusedSlot ? 2 : 1
-                                )
-                        )
-                        .onTapGesture {
-                            viewModel.compareFocusIndex = idx
-                            viewModel.selectedItemURL = url
-                        }
+                        .padding(.horizontal, stripEndPad)
                     }
+                    .frame(width: stripTotalW, height: stripTotalH)
                 }
-                .padding(18)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .frame(width: geo.size.width, height: geo.size.height)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -626,23 +1147,36 @@ struct ContactSheetView: View {
             lightTableSurface
 
             VStack(spacing: 18) {
-                Image(systemName: "checkmark.seal.fill")
-                    .font(.system(size: 32))
-                    .foregroundStyle(BlixTheme.safelightAmber)
+                RoundedRectangle(cornerRadius: BlixTheme.radiusControl)
+                    .fill(BlixTheme.recessBg)
+                    .frame(width: 44, height: 44)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: BlixTheme.radiusControl)
+                            .stroke(BlixTheme.strongBorder, lineWidth: 0.75)
+                    )
+                    .overlay(
+                        Image(systemName: "checkmark")
+                            .font(BlixType.title)
+                            .foregroundStyle(BlixTheme.pickEmerald)
+                    )
 
                 VStack(spacing: 6) {
                     Text(settings.t(.cullingDoneTitle))
-                        .font(.system(size: 18, weight: .bold, design: .serif))
+                        .font(BlixType.display)
                         .foregroundStyle(BlixTheme.paperIvory)
                     Text(settings.t(.cullingDoneSubtitle))
-                        .font(.system(size: 12))
+                        .font(BlixType.body)
                         .foregroundStyle(BlixTheme.warmStone)
                         .multilineTextAlignment(.center)
                 }
 
-                HStack(spacing: 24) {
+                HStack(spacing: 22) {
                     summaryCounter(value: counts.picked, label: settings.t(.filterPicked), color: BlixTheme.pickEmerald)
-                    summaryCounter(value: counts.unflagged, label: settings.t(.filterUnflagged), color: BlixTheme.warmStone)
+                    BlixHairline(axis: .vertical)
+                        .frame(height: 28)
+                    summaryCounter(value: counts.unflagged, label: settings.t(.filterUnflagged), color: BlixTheme.silverInk)
+                    BlixHairline(axis: .vertical)
+                        .frame(height: 28)
                     summaryCounter(value: counts.rejected, label: settings.t(.filterRejected), color: BlixTheme.safelightCrimson)
                 }
                 .padding(.vertical, 6)
@@ -659,10 +1193,10 @@ struct ContactSheetView: View {
                     }
 
                     if counts.picked > 0 {
-                        BlixPillButton(
-                            settings.t(.openPickedInDarkroom),
-                            icon: "camera.filters",
-                            style: .prominent
+                        ShutterButton(
+                            title: settings.t(.openPickedInDarkroom),
+                            systemImage: "camera.filters",
+                            sound: .leverWind
                         ) {
                             viewModel.filter.flagFilter = .picked
                             viewModel.exitFocusCulling()
@@ -682,86 +1216,242 @@ struct ContactSheetView: View {
             }
             .padding(28)
             .frame(maxWidth: 460)
-            .background(BlixTheme.panelBg.opacity(0.95), in: RoundedRectangle(cornerRadius: 14))
-            .overlay(RoundedRectangle(cornerRadius: 14).stroke(BlixTheme.hairline, lineWidth: 1))
-            .shadow(color: .black.opacity(0.55), radius: 24, y: 10)
+            .background(BlixTheme.panelBg.opacity(0.96), in: RoundedRectangle(cornerRadius: BlixTheme.radiusPanel))
+            .overlay(
+                RoundedRectangle(cornerRadius: BlixTheme.radiusPanel)
+                    .stroke(BlixTheme.strongBorder, lineWidth: 0.75)
+            )
+            .shadow(color: .black.opacity(0.55), radius: 22, y: 10)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func summaryCounter(value: Int, label: String, color: Color) -> some View {
-        VStack(spacing: 3) {
+        VStack(spacing: 4) {
             Text("\(value)")
-                .font(.system(size: 24, weight: .bold, design: .monospaced))
-                .monospacedDigit()
+                .blixEngraving(size: 22, tracking: 0.4)
+                .contentTransition(.numericText(value: Double(value)))
                 .foregroundStyle(color)
             Text(label)
-                .font(.system(size: 11))
+                .font(BlixType.bodySmall)
                 .foregroundStyle(BlixTheme.warmStone)
         }
     }
 
-    private func filterPill(title: String, filter: FlagFilter, accent: Color) -> some View {
+    private func filterTab(
+        title: String,
+        count: Int,
+        filter: FlagFilter,
+        indicator: Color,
+        dotColor: Color?
+    ) -> some View {
         let active = viewModel.filter.flagFilter == filter
+        let hovered = hoveredFilter == filter
         return Button {
-            viewModel.filter.flagFilter = filter
+            withAnimation(BlixMotion.resolve(BlixMotion.detent, reduceMotion: reduceMotion)) {
+                viewModel.filter.flagFilter = filter
+            }
         } label: {
-            Text(title)
-                .font(.system(size: 11, weight: active ? .semibold : .medium))
-                .lineLimit(1)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5)
-                .background(active ? accent.opacity(0.18) : BlixTheme.cardBg.opacity(0.75))
-                .foregroundStyle(active ? accent : BlixTheme.warmStone)
-                .clipShape(RoundedRectangle(cornerRadius: 7))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 7)
-                        .stroke(active ? accent.opacity(0.45) : Color.clear, lineWidth: 0.75)
-                )
+            HStack(alignment: .center, spacing: 5) {
+                if let dotColor {
+                    Circle()
+                        .fill(dotColor.opacity(active ? 1.0 : 0.72))
+                        .frame(width: 4, height: 4)
+                }
+                Text(title)
+                    .font(BlixType.bodySmall.weight(active ? .semibold : .medium))
+                    .foregroundStyle(
+                        active
+                            ? BlixTheme.paperIvory
+                            : (hovered ? BlixTheme.silverInk : BlixTheme.warmStone)
+                    )
+                    .lineLimit(1)
+                Text("\(count)")
+                    .blixEngraving(size: 10, tracking: 0.2)
+                    .contentTransition(.numericText(value: Double(count)))
+                    .foregroundStyle(
+                        active
+                            ? BlixTheme.silverInk
+                            : (hovered ? BlixTheme.warmStone : BlixTheme.mutedStone)
+                    )
+                    .lineLimit(1)
+            }
+            .frame(maxHeight: .infinity)
+            .overlay(alignment: .bottom) {
+                Rectangle()
+                    .fill(active ? indicator : Color.clear)
+                    .frame(height: 1.5)
+            }
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .fixedSize()
-    }
-
-    // MARK: - 5000K Light Table Surface
-
-    @ViewBuilder
-    private var lightTableSurface: some View {
-        if viewModel.isLightTableLit {
-            ZStack {
-                RadialGradient(
-                    colors: [
-                        Color(red: 0.812, green: 0.792, blue: 0.753),
-                        Color(red: 0.702, green: 0.682, blue: 0.639)
-                    ],
-                    center: .center,
-                    startRadius: 40,
-                    endRadius: 680
-                )
-                Rectangle()
-                    .stroke(Color.black.opacity(0.22), lineWidth: 12)
-                    .blur(radius: 10)
-            }
-        } else {
-            BlixTheme.obsidianBg
+        .fixedSize(horizontal: true, vertical: false)
+        .blixCursor(.pointingHand)
+        .onHover { hovering in
+            hoveredFilter = hovering ? filter : (hoveredFilter == filter ? nil : hoveredFilter)
         }
     }
 
-    // MARK: - Contact Sheet Grid
+    // MARK: - §3.2 ③ Tier 3 Tweezers Orchestration (Constant Light — Zero Backlight Dimming)
+
+    private func cancelStageSwitchTasks() {
+        tweezersTask?.cancel()
+        tweezersTask = nil
+        activeTweezersFlight = nil
+        tweezersProgress = 0
+    }
+
+    private func handleLightTableStageSwitch(_ event: FrameSwitchEvent) {
+        cancelStageSwitchTasks()
+
+        guard viewModel.workspaceMode == .contactSheet,
+              (viewModel.isLoupeMode || viewModel.isFocusCullingMode),
+              !viewModel.isCompareMode else {
+            return
+        }
+
+        switch event.kind {
+        case .rapid, .instant:
+            break
+
+        case .step, .cullPick, .cullReject:
+            break
+
+        case .tweezers(let sourceFrame):
+            let flyingImage = viewModel.lastFrameSwitchTweezersImage ?? viewModel.displayThumbnail(for: event.targetURL)
+            let isLitNow = viewModel.isLightTableLit
+            let targetItem = viewModel.libraryItems.first(where: { $0.url == event.targetURL })
+            let resolvedDest = computeTweezersDestFrame(
+                for: event.targetURL,
+                image: flyingImage,
+                item: targetItem,
+                isLit: isLitNow
+            )
+
+            if reduceMotion || sourceFrame.isEmpty || resolvedDest.isEmpty {
+                BlixFeedback.shared.slideDrop()
+                return
+            }
+
+            if let flyingImage {
+                let flightID = event.id
+                let totalDuration = BlixMotion.tweezersDuration
+                let touchdownDelay = BlixMotion.tweezersTouchdownDelay
+
+                var snapTx = Transaction()
+                snapTx.disablesAnimations = true
+                withTransaction(snapTx) {
+                    tweezersProgress = 0
+                    activeTweezersFlight = TweezersFlightState(
+                        id: flightID,
+                        targetURL: event.targetURL,
+                        fallbackImage: flyingImage,
+                        sourceFrame: sourceFrame,
+                        fallbackDestFrame: resolvedDest,
+                        isLit: isLitNow
+                    )
+                }
+
+                // Linear progress over BlixMotion.tweezersDuration (0.40s): 60ms lift + 220ms carry + 120ms place
+                withAnimation(.linear(duration: totalDuration)) {
+                    tweezersProgress = 1.0
+                }
+
+                tweezersTask = Task { @MainActor in
+                    let touchdownNs = UInt64(max(0.05, touchdownDelay) * 1_000_000_000)
+                    let totalNs = UInt64(max(touchdownDelay + 0.01, totalDuration) * 1_000_000_000)
+
+                    try? await Task.sleep(nanoseconds: touchdownNs)
+                    guard !Task.isCancelled, activeTweezersFlight?.id == flightID else { return }
+                    // Touchdown (370ms): tactile placement click + alignment haptic
+                    BlixFeedback.shared.slideDrop()
+
+                    if totalNs > touchdownNs {
+                        try? await Task.sleep(nanoseconds: totalNs - touchdownNs)
+                    }
+                    guard !Task.isCancelled, activeTweezersFlight?.id == flightID else { return }
+
+                    var finishTx = Transaction()
+                    finishTx.disablesAnimations = true
+                    withTransaction(finishTx) {
+                        activeTweezersFlight = nil
+                        tweezersProgress = 0
+                    }
+                    tweezersTask = nil
+                }
+            } else {
+                BlixFeedback.shared.slideDrop()
+            }
+        }
+    }
+
+    /// Computes the exact canonical destination carrier rect in `"blix-light-table-stage"` coordinates for
+    /// `targetURL`, preferring the live measured frame when it matches `targetURL` and otherwise deriving the
+    /// pixel-identical geometry from `lightTableStageBounds` + `SlideCarrierMetrics` on frame 0.
+    private func computeTweezersDestFrame(
+        for targetURL: URL,
+        image: NSImage?,
+        item: FilmFrame?,
+        isLit: Bool
+    ) -> CGRect {
+        if measuredPhotoFrame.url == targetURL && !measuredPhotoFrame.rect.isEmpty {
+            return measuredPhotoFrame.rect
+        }
+        if !lightTableStageBounds.isEmpty {
+            if isLit {
+                let aspect = SlideCarrierMetrics.resolvePhotoAspect(image: image, item: item)
+                let metrics = SlideCarrierMetrics.compute(containerSize: lightTableStageBounds.size, aspect: aspect)
+                return CGRect(
+                    x: lightTableStageBounds.midX - metrics.frameTotalW * 0.5,
+                    y: lightTableStageBounds.midY - metrics.frameTotalH * 0.5,
+                    width: metrics.frameTotalW,
+                    height: metrics.frameTotalH
+                )
+            } else {
+                let aspect = SlideCarrierMetrics.resolvePhotoAspect(image: image, item: item)
+                let imgSize = image?.size ?? CGSize(width: aspect * 1000, height: 1000)
+                let fitted = fittedSizeForUnlitStage(imgSize: imgSize, container: lightTableStageBounds.size, padding: 24)
+                return CGRect(
+                    x: lightTableStageBounds.midX - fitted.width * 0.5,
+                    y: lightTableStageBounds.midY - fitted.height * 0.5,
+                    width: fitted.width,
+                    height: fitted.height
+                )
+            }
+        }
+        return measuredPhotoFrame.rect
+    }
+
+    private func handleRapidBrowseSettled() {
+        guard viewModel.workspaceMode == .contactSheet,
+              (viewModel.isLoupeMode || viewModel.isFocusCullingMode),
+              !viewModel.isCompareMode,
+              viewModel.isLightTableLit else {
+            return
+        }
+    }
+
+    // MARK: - 5000K Milky Acrylic Diffuser Surface (§3.2)
+
+    private var lightTableSurface: some View {
+        LightTableDiffuserSurface(brightness: diffuserBrightness, scrimOpacity: 0)
+    }
+
+    // MARK: - Contact Sheet Grid = 35mm Plastic Slide Mounts (§3.3)
 
     private var contactSheetGrid: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVGrid(
-                    columns: [GridItem(.adaptive(minimum: viewModel.gridColumnSize, maximum: viewModel.gridColumnSize + 60), spacing: 16)],
-                    spacing: 16
+                    columns: [GridItem(.adaptive(minimum: viewModel.gridColumnSize, maximum: viewModel.gridColumnSize + 60), spacing: 18)],
+                    spacing: 18
                 ) {
                     ForEach(viewModel.filteredItems) { item in
-                        contactSheetCard(item)
+                        slideMountCard(item)
                             .id(item.url)
                     }
                 }
-                .padding(18)
+                .padding(20)
             }
             .background(BlixTheme.obsidianBg)
             .onAppear {
@@ -776,7 +1466,7 @@ struct ContactSheetView: View {
                 scrollGridToSelected(using: proxy, animated: false)
             }
             .onChange(of: viewModel.selectedItemURL) { _, newURL in
-                scrollGridTo(url: newURL, using: proxy, animated: true)
+                scrollGridTo(url: newURL, using: proxy, animated: !reduceMotion)
             }
             .onChange(of: viewModel.filteredItems.map(\.url)) { _, _ in
                 scrollGridToSelected(using: proxy, animated: false)
@@ -791,7 +1481,7 @@ struct ContactSheetView: View {
     private func scrollGridTo(url: URL?, using proxy: ScrollViewProxy, animated: Bool) {
         guard let url, viewModel.filteredItems.contains(where: { $0.url == url }) else { return }
         if animated {
-            withAnimation(.easeInOut(duration: 0.2)) {
+            withAnimation(BlixMotion.resolve(BlixMotion.panel, reduceMotion: reduceMotion)) {
                 proxy.scrollTo(url, anchor: .center)
             }
         } else {
@@ -799,585 +1489,694 @@ struct ContactSheetView: View {
         }
     }
 
-    private func contactSheetFilmStripRow(_ rowItems: [FilmFrame], cols: Int) -> some View {
-        VStack(spacing: 0) {
-            LightTableSprocketBar(holeWidth: 8, holeHeight: 11, spacing: 11, cornerRadius: 2.5)
-                .padding(.horizontal, 10)
-                .padding(.top, 6)
-                .padding(.bottom, 4)
-
-            HStack(spacing: 8) {
-                ForEach(rowItems) { item in
-                    filmStripCell(item)
-                }
-                if rowItems.count < cols {
-                    ForEach(0..<(cols - rowItems.count), id: \.self) { _ in
-                        Color.clear.frame(maxWidth: .infinity)
-                    }
-                }
-            }
-            .padding(.horizontal, 10)
-
-            LightTableSprocketBar(holeWidth: 8, holeHeight: 11, spacing: 11, cornerRadius: 2.5)
-                .padding(.horizontal, 10)
-                .padding(.top, 4)
-                .padding(.bottom, 6)
-        }
-        .background(
-            LinearGradient(
-                colors: [
-                    Color(red: 0.086, green: 0.082, blue: 0.094),
-                    Color(red: 0.067, green: 0.063, blue: 0.075)
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            ),
-            in: RoundedRectangle(cornerRadius: 4)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 4)
-                .stroke(Color.white.opacity(0.06), lineWidth: 0.75)
-        )
-        .shadow(color: .black.opacity(0.36), radius: 10, y: 4)
-    }
-
-    private func filmStripCell(_ item: FilmFrame) -> some View {
+    /// Flat 50×50mm 35mm archival plastic slide mount (`#D8D5CE`) with real 72% (36/50) aperture cutout,
+    /// engraved top frame code, hover-only filename, and physical lift on selection (no white outline stroke).
+    private func slideMountCard(_ item: FilmFrame) -> some View {
         let isSelected = viewModel.selectedItemURL == item.url
         let isHovered = hoveredItemURL == item.url
         let thumb = viewModel.displayThumbnail(for: item.url)
 
-        return VStack(alignment: .leading, spacing: 4) {
-            // Top film rebate: amber frame code + badges
-            HStack(spacing: 4) {
-                Text(item.frameCode)
-                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                    .foregroundStyle(isSelected ? BlixTheme.safelightAmber : BlixTheme.safelightAmber.opacity(0.65))
+        let mountInkPrimary = Color(red: 0.16, green: 0.155, blue: 0.148)
+        let mountInkSecondary = Color(red: 0.36, green: 0.35, blue: 0.33)
+        let mountStampAmber = Color(red: 0.48, green: 0.31, blue: 0.08)
+        let mountStampEmerald = Color(red: 0.11, green: 0.44, blue: 0.25)
+        let mountStampCrimson = Color(red: 0.64, green: 0.16, blue: 0.14)
 
-                Spacer()
-
-                if item.isPrinted {
-                    Text(settings.t(.printedBadge))
-                        .font(.system(size: 8.5, weight: .medium))
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(BlixTheme.pickEmerald.opacity(0.18))
-                        .foregroundStyle(BlixTheme.pickEmerald)
-                        .clipShape(Capsule())
-                } else if item.hasEdits {
-                    Text(settings.t(.editedBadge))
-                        .font(.system(size: 8.5, weight: .medium))
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(BlixTheme.safelightAmber.opacity(0.18))
-                        .foregroundStyle(BlixTheme.safelightAmber)
-                        .clipShape(Capsule())
-                }
-
-                flagBadge(item.flag)
+        let photoAspect: CGFloat = {
+            if let img = thumb, img.size.width > 0, img.size.height > 0 {
+                return img.size.width / img.size.height
             }
+            if let meta = item.metadata, meta.width > 0, meta.height > 0 {
+                return CGFloat(meta.width) / CGFloat(meta.height)
+            }
+            return 1.5
+        }()
+        let isPortrait = photoAspect < 0.96
+        let isSquare = photoAspect >= 0.96 && photoAspect <= 1.04
 
-            // Film Frame Image Window
-            ZStack {
-                Rectangle()
-                    .fill(Color.black)
-
-                if let img = thumb {
-                    Image(nsImage: img)
-                        .resizable()
-                        .aspectRatio(contentMode: .fit)
-                        .opacity(item.flag == .rejected ? 0.35 : 1.0)
+        return GeometryReader { geo in
+            let mountW = geo.size.width
+            let apertureSize: CGSize = {
+                if isSquare {
+                    let s = mountW * 0.68
+                    return CGSize(width: s, height: s)
+                } else if isPortrait {
+                    let h = mountW * 0.72
+                    let w = min(mountW * 0.64, max(mountW * 0.44, h * photoAspect))
+                    return CGSize(width: w, height: h)
                 } else {
-                    ProgressView()
-                        .controlSize(.small)
+                    let w = mountW * 0.72
+                    let h = min(mountW * 0.64, max(mountW * 0.44, w / photoAspect))
+                    return CGSize(width: w, height: h)
                 }
+            }()
 
-                if item.flag == .rejected {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 26, weight: .light))
-                        .foregroundStyle(BlixTheme.safelightCrimson.opacity(0.85))
-                }
-            }
-            .aspectRatio(3.0 / 2.0, contentMode: .fit)
-            .clipShape(RoundedRectangle(cornerRadius: 2))
-            .overlay(
-                RoundedRectangle(cornerRadius: 2)
-                    .stroke(
-                        isSelected ? BlixTheme.safelightAmber : Color.white.opacity(isHovered ? 0.16 : 0.06),
-                        lineWidth: isSelected ? 1.75 : 0.75
-                    )
-            )
-
-            // Bottom film rebate: filename + stars
-            HStack(spacing: 4) {
-                Text(item.fileName)
-                    .font(.system(size: 9.5, design: .monospaced))
-                    .foregroundStyle(BlixTheme.warmStone.opacity(0.85))
-                    .lineLimit(1)
-
-                Spacer()
-
-                if item.rating > 0 || isHovered {
-                    HStack(spacing: 2) {
-                        ForEach(1...5, id: \.self) { star in
-                            Image(systemName: star <= item.rating ? "star.fill" : "star")
-                                .font(.system(size: 8.5))
-                                .foregroundStyle(star <= item.rating ? BlixTheme.safelightAmber : BlixTheme.warmStone.opacity(0.45))
-                                .onTapGesture {
-                                    viewModel.setRating(item.rating == star ? 0 : star, for: item.url)
-                                }
-                        }
-                    }
-                }
-            }
-        }
-        .padding(.vertical, 4)
-        .padding(.horizontal, 3)
-        .frame(maxWidth: .infinity)
-        .contentShape(Rectangle())
-        .onHover { hovering in
-            hoveredItemURL = hovering ? item.url : (hoveredItemURL == item.url ? nil : hoveredItemURL)
-        }
-        .onTapGesture {
-            let now = Date()
-            if let last = lastGridTap,
-               last.url == item.url,
-               now.timeIntervalSince(last.time) < 0.32 {
-                lastGridTap = nil
-                viewModel.openInLightTable(item.url)
-            } else {
-                lastGridTap = (item.url, now)
-                viewModel.selectItem(item.url)
-            }
-        }
-        .contextMenu {
-            if item.flag != .rejected {
-                Button(settings.t(.openInDarkroom)) { viewModel.openInDarkroom(item.url) }
-            }
-            Divider()
-            Button(settings.t(.pickAction)) { viewModel.setFlag(.picked, for: item.url) }
-            Button(settings.t(.rejectAction)) { viewModel.setFlag(.rejected, for: item.url) }
-            Button(settings.t(.unflagAction)) { viewModel.setFlag(.unflagged, for: item.url) }
-        }
-    }
-
-    private func contactSheetCard(_ item: FilmFrame) -> some View {
-        let isSelected = viewModel.selectedItemURL == item.url
-        let isHovered = hoveredItemURL == item.url
-        let thumb = viewModel.displayThumbnail(for: item.url)
-
-        return VStack(alignment: .leading, spacing: 7) {
-            // 35mm Slide Mount Header
-            HStack {
-                Text(item.frameCode)
-                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                    .foregroundStyle(isSelected ? BlixTheme.safelightAmber : BlixTheme.warmStone)
-
-                Spacer()
-
-                if item.isPrinted {
-                    Text(settings.t(.printedBadge))
-                        .font(.system(size: 9, weight: .medium))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1.5)
-                        .background(BlixTheme.pickEmerald.opacity(0.18))
-                        .foregroundStyle(BlixTheme.pickEmerald)
-                        .clipShape(Capsule())
-                } else if item.hasEdits {
-                    Text(settings.t(.editedBadge))
-                        .font(.system(size: 9, weight: .medium))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1.5)
-                        .background(BlixTheme.safelightAmber.opacity(0.18))
-                        .foregroundStyle(BlixTheme.safelightAmber)
-                        .clipShape(Capsule())
-                }
-
-                flagBadge(item.flag)
-            }
-
-            // Negative / Slide Preview (1:1 square slide-mount stage so portrait & landscape frames share equal visual weight)
             ZStack {
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(BlixTheme.recessBg.opacity(0.65))
+                // Entire card IS the flat matte 50×50mm 35mm plastic slide mount
+                RoundedRectangle(cornerRadius: BlixTheme.radiusControl)
+                    .fill(BlixTheme.slideMountIvory)
+                    .shadow(
+                        color: Color.black.opacity(isSelected ? 0.78 : (isHovered ? 0.52 : 0.34)),
+                        radius: isSelected ? 18 : (isHovered ? 10 : 6),
+                        y: isSelected ? 10 : (isHovered ? 4 : 2)
+                    )
                     .overlay(
-                        RoundedRectangle(cornerRadius: 6)
-                            .stroke(Color.white.opacity(0.04), lineWidth: 0.75)
+                        RoundedRectangle(cornerRadius: BlixTheme.radiusControl)
+                            .stroke(
+                                isSelected && reduceMotion
+                                    ? mountInkPrimary.opacity(0.65)
+                                    : Color.black.opacity(0.22),
+                                lineWidth: isSelected && reduceMotion ? 1.25 : 0.75
+                            )
                     )
-
-                if let img = thumb {
-                    Image(nsImage: img)
-                        .resizable()
-                        .interpolation(.high)
-                        .aspectRatio(contentMode: .fit)
-                        .clipShape(RoundedRectangle(cornerRadius: 4))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 4)
-                                .stroke(Color.white.opacity(0.08), lineWidth: 0.75)
-                        )
-                        .shadow(color: .black.opacity(0.45), radius: 5, y: 2)
-                        .padding(5)
-                        .opacity(item.flag == .rejected ? 0.35 : 1.0)
-                } else {
-                    ProgressView()
-                        .controlSize(.small)
-                }
-
-                if item.flag == .rejected {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 28, weight: .light))
-                        .foregroundStyle(BlixTheme.safelightCrimson.opacity(0.85))
-                }
-            }
-            .aspectRatio(1.0, contentMode: .fit)
-
-            // Filename + Star Rating + Quick Culling
-            HStack(spacing: 4) {
-                Text(item.fileName)
-                    .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundStyle(BlixTheme.paperIvory.opacity(0.84))
-                    .lineLimit(1)
-
-                Spacer()
-
-                if item.rating > 0 || isHovered {
-                    HStack(spacing: 2) {
-                        ForEach(1...5, id: \.self) { star in
-                            Image(systemName: star <= item.rating ? "star.fill" : "star")
-                                .font(.system(size: 9))
-                                .foregroundStyle(star <= item.rating ? BlixTheme.safelightAmber : BlixTheme.warmStone.opacity(0.45))
-                                .onTapGesture {
-                                    viewModel.setRating(item.rating == star ? 0 : star, for: item.url)
-                                }
-                        }
+                    .overlay(alignment: .top) {
+                        Rectangle()
+                            .fill(Color.white.opacity(0.35))
+                            .frame(height: 0.75)
+                            .clipShape(RoundedRectangle(cornerRadius: BlixTheme.radiusControl))
                     }
-                }
-            }
-        }
-        .padding(9)
-        .background(
-            RoundedRectangle(cornerRadius: 10)
-                .fill(
-                    isSelected
-                        ? BlixTheme.elevatedBg
-                        : (isHovered ? BlixTheme.cardBg.opacity(0.85) : BlixTheme.cardBg.opacity(0.42))
-                )
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .stroke(
-                    isSelected ? BlixTheme.safelightAmber : Color.white.opacity(isHovered ? 0.08 : 0.0),
-                    lineWidth: isSelected ? 1.5 : 0.75
-                )
-        )
-        .shadow(
-            color: isSelected ? BlixTheme.safelightAmber.opacity(0.14) : .black.opacity(0.28),
-            radius: isSelected ? 8 : 4,
-            y: 2
-        )
-        .contentShape(RoundedRectangle(cornerRadius: 10))
-        .onHover { hovering in
-            hoveredItemURL = hovering ? item.url : (hoveredItemURL == item.url ? nil : hoveredItemURL)
-        }
-        .onTapGesture {
-            let now = Date()
-            if let last = lastGridTap,
-               last.url == item.url,
-               now.timeIntervalSince(last.time) < 0.32 {
-                lastGridTap = nil
-                viewModel.openInLightTable(item.url)
-            } else {
-                lastGridTap = (item.url, now)
-                viewModel.selectItem(item.url)
-            }
-        }
-        .contextMenu {
-            if item.flag != .rejected {
-                Button(settings.t(.openInDarkroom)) { viewModel.openInDarkroom(item.url) }
-            }
-            Divider()
-            Button(settings.t(.pickAction)) { viewModel.setFlag(.picked, for: item.url) }
-            Button(settings.t(.rejectAction)) { viewModel.setFlag(.rejected, for: item.url) }
-            Button(settings.t(.unflagAction)) { viewModel.setFlag(.unflagged, for: item.url) }
-        }
-    }
 
-    @ViewBuilder
-    private func flagBadge(_ flag: PickFlag) -> some View {
-        switch flag {
-        case .picked:
-            Image(systemName: "flag.fill")
-                .font(.system(size: 10))
-                .foregroundStyle(BlixTheme.pickEmerald)
-        case .rejected:
-            Image(systemName: "xmark.circle.fill")
-                .font(.system(size: 10))
-                .foregroundStyle(BlixTheme.safelightCrimson)
-        case .unflagged:
-            EmptyView()
-        }
-    }
+                // Centered recessed 36×24mm (72%) aperture window
+                ZStack {
+                    BlixTheme.obsidianBg
 
-    // MARK: - Loupe Light Table Mode
-
-    private var loupeLightTable: some View {
-        VStack(spacing: 0) {
-            ZStack {
-                lightTableSurface
-
-                // Only intercept gestures here when the 5000K Light Table box is ON; when unlit,
-                // `LightTableMetalCanvasView` handles both Optical Loupe and manual pinch/pan natively on GPU.
-                LoupeZoomGestureOverlay(isActive: viewModel.isOpticalLoupeActive && viewModel.isLightTableLit) { up in
-                    viewModel.stepLoupeMagnification(up: up)
-                }
-
-                if let item = viewModel.selectedLibraryItem {
-                    let fullDevImg = (viewModel.isLightTableShowDeveloped && viewModel.developedFullResLoupeURL == item.url)
-                        ? viewModel.developedFullResLoupeImage
-                        : nil
-                    let devImg = (viewModel.isLightTableShowDeveloped && viewModel.developedLoupeImageURL == item.url)
-                        ? viewModel.developedLoupeImage
-                        : nil
-                    let fullHiImg = (viewModel.fullResLoupeImageURL == item.url) ? viewModel.fullResLoupeImage : nil
-                    let hiImg = (viewModel.loupeImageURL == item.url) ? viewModel.loupeImage : nil
-                    let devFallback = viewModel.isLightTableShowDeveloped ? viewModel.developedThumbnails[item.url] : nil
-                    let displayImg: NSImage? = {
-                        if viewModel.isLightTableShowDeveloped && item.hasEdits {
-                            return fullDevImg ?? devImg ?? devFallback ?? fullHiImg ?? hiImg ?? viewModel.thumbnails[item.url]
-                        }
-                        return fullHiImg ?? hiImg ?? viewModel.thumbnails[item.url]
-                    }()
-                    if viewModel.isLightTableLit {
-                        let appliedStock = viewModel.isLightTableShowDeveloped ? viewModel.appliedFilmStock(for: item.url) : nil
-                        SingleSlideLightTableView(
-                            item: item,
-                            image: displayImg,
-                            filmStock: appliedStock,
-                            captureDate: viewModel.captureDates[item.url],
-                            captureISO: viewModel.captureISOs[item.url],
-                            isLoupeActive: viewModel.isOpticalLoupeActive,
-                            magnification: viewModel.loupeMagnification,
-                            navigationDirection: viewModel.navigationDirection,
-                            transitionToken: viewModel.frameTransitionToken
-                        )
-                    } else if let img = displayImg {
-                        LightTableMetalCanvasView(
-                            photoURL: item.url,
-                            image: img,
-                            renderEngine: viewModel.renderEngine,
-                            contentPadding: 24,
-                            isLoupeActive: viewModel.isOpticalLoupeActive,
-                            loupeMagnification: viewModel.loupeMagnification,
-                            isManualZoomEnabled: viewModel.canManuallyZoomLightTable,
-                            externalZoomScale: viewModel.lightTableZoomScale,
-                            zoomCommandToken: viewModel.lightTableZoomCommandToken,
-                            onZoomSync: { scale, justStarted in
-                                viewModel.syncLightTableZoomFromGesture(scale, justStartedZooming: justStarted)
-                            },
-                            onLoupeMagnificationStep: { up in
-                                viewModel.stepLoupeMagnification(up: up)
-                            }
-                        )
-                        .opacity(item.flag == .rejected ? 0.45 : 1.0)
+                    if let img = thumb {
+                        Image(nsImage: img)
+                            .resizable()
+                            .interpolation(.high)
+                            .aspectRatio(contentMode: .fit)
+                            .opacity(item.flag == .rejected ? 0.35 : 1.0)
                     } else {
                         ProgressView()
+                            .controlSize(.small)
                     }
 
-                    // Brief tactile flag stamp overlay during Focus Culling auto-advance
-                    if let feedbackFlag = viewModel.focusCullingFeedbackFlag, feedbackFlag != .unflagged {
-                        VStack {
-                            Spacer()
-                            HStack {
-                                Spacer()
-                                HStack(spacing: 6) {
-                                    Image(systemName: feedbackFlag == .picked ? "flag.fill" : "xmark.circle.fill")
-                                        .font(.system(size: 13, weight: .bold))
-                                    Text(feedbackFlag == .picked ? settings.t(.filterPicked) : settings.t(.filterRejected))
-                                        .font(.system(size: 12, weight: .semibold))
-                                }
-                                .foregroundStyle(feedbackFlag == .picked ? BlixTheme.pickEmerald : BlixTheme.safelightCrimson)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 6)
-                                .background(BlixTheme.obsidianBg.opacity(0.84), in: Capsule())
-                                .overlay(
-                                    Capsule().stroke(
-                                        (feedbackFlag == .picked ? BlixTheme.pickEmerald : BlixTheme.safelightCrimson).opacity(0.5),
-                                        lineWidth: 1
-                                    )
-                                )
-                                .padding(20)
-                            }
-                        }
-                        .transition(.opacity)
-                        .allowsHitTesting(false)
+                    if item.flag == .rejected {
+                        Image(systemName: "xmark")
+                            .font(BlixType.display)
+                            .foregroundStyle(BlixTheme.safelightCrimson.opacity(0.85))
                     }
                 }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .frame(width: apertureSize.width, height: apertureSize.height)
+                .clipShape(RoundedRectangle(cornerRadius: BlixTheme.radiusTight))
+                // 1pt recessed inner shadow around the plastic mount aperture cutout
+                .overlay(alignment: .top) {
+                    Rectangle()
+                        .fill(Color.black.opacity(0.55))
+                        .frame(height: 1.25)
+                }
+                .overlay(alignment: .leading) {
+                    Rectangle()
+                        .fill(Color.black.opacity(0.35))
+                        .frame(width: 1.0)
+                }
+                .overlay(
+                    RoundedRectangle(cornerRadius: BlixTheme.radiusTight)
+                        .stroke(Color.black.opacity(0.45), lineWidth: 1.0)
+                )
+                .modifier(
+                    OptionalMatchedGeometry(
+                        id: "blix-grid-lightbox-\(item.url.path)",
+                        namespace: gridLightboxNamespace,
+                        isSource: true,
+                        enabled: !reduceMotion
+                    )
+                )
+                .modifier(
+                    OptionalMatchedGeometry(
+                        id: "blix-active-frame-\(item.url.path)",
+                        namespace: workspaceTransitionNamespace,
+                        isSource: true,
+                        enabled: isSelected && !reduceMotion
+                    )
+                )
 
-            if !viewModel.isFocusCullingMode {
-            if let item = viewModel.selectedLibraryItem {
-                HStack(spacing: 10) {
-                    Text("\(item.frameCode)  •  \(item.fileName)")
-                        .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                        .foregroundStyle(BlixTheme.paperIvory)
+                // Top & bottom mount engravings (overlaid cleanly in mount margins)
+                VStack(spacing: 0) {
+                    // Top mount edge: frame code engraving + flag + corner stamp
+                    HStack(spacing: 4) {
+                        Text(item.frameCode)
+                            .blixRebate(
+                                size: 9,
+                                tracking: 0.5,
+                                color: isSelected ? mountInkPrimary : mountInkSecondary
+                            )
 
-                    HStack(spacing: 2.5) {
-                        ForEach(1...5, id: \.self) { star in
-                            Image(systemName: star <= item.rating ? "star.fill" : "star")
-                                .font(.system(size: 10))
-                                .foregroundStyle(star <= item.rating ? BlixTheme.safelightAmber : BlixTheme.warmStone.opacity(0.42))
-                                .onTapGesture {
-                                    viewModel.setRating(item.rating == star ? 0 : star, for: item.url)
-                                }
+                        Spacer(minLength: 4)
+
+                        if item.flag == .picked {
+                            Image(systemName: "flag.fill")
+                                .font(BlixType.caption)
+                                .foregroundStyle(mountStampEmerald)
+                        } else if item.flag == .rejected {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(BlixType.caption)
+                                .foregroundStyle(mountStampCrimson)
+                        }
+
+                        if item.isPrinted {
+                            Text(settings.t(.printedBadge))
+                                .font(BlixType.caption.weight(.semibold))
+                                .foregroundStyle(mountStampEmerald)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 1)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: BlixTheme.radiusTight)
+                                        .stroke(mountStampEmerald.opacity(0.65), lineWidth: 0.75)
+                                )
+                        } else if item.hasEdits {
+                            Text(settings.t(.editedBadge))
+                                .font(BlixType.caption.weight(.semibold))
+                                .foregroundStyle(mountStampAmber)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 1)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: BlixTheme.radiusTight)
+                                        .stroke(mountStampAmber.opacity(0.60), lineWidth: 0.75)
+                                )
                         }
                     }
+                    .padding(.horizontal, 8)
+                    .padding(.top, 5)
 
-                    Spacer()
+                    Spacer(minLength: 0)
 
-                    // Viewing tools group
-                    HStack(spacing: 6) {
-                        if item.hasEdits {
-                            if viewModel.isRenderingLoupeDeveloped {
-                                ProgressView()
-                                    .controlSize(.mini)
+                    // Bottom mount edge: filename ONLY on hover + star rating
+                    HStack(spacing: 4) {
+                        if isHovered {
+                            Text(item.fileName)
+                                .blixEngraving(size: 10, tracking: 0.2)
+                                .foregroundStyle(mountInkPrimary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .transition(.opacity)
+                        }
+
+                        Spacer(minLength: 2)
+
+                        if item.rating > 0 || isHovered {
+                            HStack(spacing: 1.5) {
+                                ForEach(1...5, id: \.self) { star in
+                                    Image(systemName: star <= item.rating ? "star.fill" : "star")
+                                        .font(BlixType.caption)
+                                        .foregroundStyle(
+                                            star <= item.rating
+                                                ? mountStampAmber
+                                                : mountInkSecondary.opacity(0.45)
+                                        )
+                                        .onTapGesture {
+                                            viewModel.setRating(item.rating == star ? 0 : star, for: item.url)
+                                        }
+                                }
                             }
-                            BlixPillButton(
-                                viewModel.isLightTableShowDeveloped ? settings.t(.lightTableShowDeveloped) : settings.t(.lightTableShowOriginal),
-                                icon: viewModel.isLightTableShowDeveloped ? "circle.lefthalf.filled" : "circle",
-                                style: .subtle,
-                                isActive: viewModel.isLightTableShowDeveloped,
-                                compact: true
-                            ) {
-                                viewModel.isLightTableShowDeveloped.toggle()
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.bottom, 5)
+                }
+            }
+            .frame(width: mountW, height: mountW)
+        }
+        .aspectRatio(1.0, contentMode: .fit)
+        .scaleEffect(isSelected && !reduceMotion ? 1.02 : 1.0)
+        .offset(y: isSelected && !reduceMotion ? -2 : 0)
+        .zIndex(isSelected ? 2 : (isHovered ? 1 : 0))
+        .animation(BlixMotion.resolve(BlixMotion.lever, reduceMotion: reduceMotion), value: isSelected)
+        .animation(BlixMotion.resolve(.easeOut(duration: 0.12), reduceMotion: reduceMotion), value: isHovered)
+        .contentShape(RoundedRectangle(cornerRadius: BlixTheme.radiusControl))
+        .blixCursor(.pointingHand)
+        .accessibilityLabel("\(settings.t(.slideMountLabel)) \(item.frameCode), \(item.fileName)")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .onHover { hovering in
+            hoveredItemURL = hovering ? item.url : (hoveredItemURL == item.url ? nil : hoveredItemURL)
+        }
+        .onTapGesture {
+            let now = Date()
+            if let last = lastGridTap,
+               last.url == item.url,
+               now.timeIntervalSince(last.time) < 0.32 {
+                lastGridTap = nil
+                withAnimation(BlixMotion.resolve(BlixMotion.lever, reduceMotion: reduceMotion)) {
+                    viewModel.openInLightTable(item.url)
+                }
+            } else {
+                lastGridTap = (item.url, now)
+                viewModel.selectItem(item.url)
+            }
+        }
+        .contextMenu {
+            if item.flag != .rejected {
+                Button(settings.t(.openInDarkroom)) { viewModel.openInDarkroom(item.url) }
+            }
+            Divider()
+            Button(settings.t(.pickAction)) { viewModel.setFlag(.picked, for: item.url) }
+            Button(settings.t(.rejectAction)) { viewModel.setFlag(.rejected, for: item.url) }
+            Button(settings.t(.unflagAction)) { viewModel.setFlag(.unflagged, for: item.url) }
+        }
+    }
+
+    // MARK: - Loupe Light Table Mode (§3.2, P0-2)
+
+    private var loupeLightTable: some View {
+        ZStack {
+            VStack(spacing: 0) {
+                ZStack {
+                    lightTableSurface
+
+                    // Only intercept gestures here when the 5000K Light Table box is ON; when unlit,
+                    // `LightTableMetalCanvasView` handles both Optical Loupe and manual pinch/pan natively on GPU.
+                    LoupeZoomGestureOverlay(isActive: viewModel.isOpticalLoupeActive && viewModel.isLightTableLit) { up in
+                        viewModel.stepLoupeMagnification(up: up)
+                    }
+
+                    if let item = viewModel.selectedLibraryItem {
+                        let fullDevImg = (viewModel.isLightTableShowDeveloped && viewModel.developedFullResLoupeURL == item.url)
+                            ? viewModel.developedFullResLoupeImage
+                            : nil
+                        let devImg = (viewModel.isLightTableShowDeveloped && viewModel.developedLoupeImageURL == item.url)
+                            ? viewModel.developedLoupeImage
+                            : nil
+                        let fullHiImg = (viewModel.fullResLoupeImageURL == item.url) ? viewModel.fullResLoupeImage : nil
+                        let hiImg = (viewModel.loupeImageURL == item.url) ? viewModel.loupeImage : nil
+                        let devFallback = viewModel.isLightTableShowDeveloped ? viewModel.developedThumbnails[item.url] : nil
+
+                        let fastDisplayImg: NSImage? = {
+                            if viewModel.isLightTableShowDeveloped && item.hasEdits {
+                                return devImg ?? devFallback ?? hiImg ?? viewModel.thumbnails[item.url]
+                            }
+                            return hiImg ?? viewModel.thumbnails[item.url]
+                        }()
+
+                        let hqDisplayImg: NSImage? = {
+                            if viewModel.isLightTableShowDeveloped && item.hasEdits {
+                                return fullDevImg
+                            }
+                            return fullHiImg
+                        }()
+
+                        let metalDisplayImg: NSImage? = hqDisplayImg ?? fastDisplayImg
+
+                        if viewModel.isLightTableLit {
+                            let appliedStock = viewModel.isLightTableShowDeveloped ? viewModel.appliedFilmStock(for: item.url) : nil
+                            let outgoingSlide: OutgoingSlideDescriptor? = {
+                                guard let img = viewModel.lastFrameSwitchOutgoingImage else { return nil }
+                                let outURL = viewModel.lastFrameSwitch?.outgoingURL
+                                let outItem = outURL.flatMap { u in viewModel.libraryItems.first(where: { $0.url == u }) }
+                                let outStock = outURL.flatMap { u in
+                                    viewModel.isLightTableShowDeveloped ? viewModel.appliedFilmStock(for: u) : nil
+                                }
+                                return OutgoingSlideDescriptor(
+                                    image: img,
+                                    item: outItem,
+                                    filmStock: outStock,
+                                    captureDate: outURL.flatMap { viewModel.captureDates[$0] },
+                                    captureISO: outURL.flatMap { viewModel.captureISOs[$0] }
+                                )
+                            }()
+                            let isStageHiddenForTweezers = (activeTweezersFlight != nil && activeTweezersFlight?.isLit == true)
+
+                            SingleSlideLightTableView(
+                                item: item,
+                                fastImage: fastDisplayImg,
+                                hqImage: hqDisplayImg,
+                                outgoingSlide: outgoingSlide,
+                                frameSwitchEvent: viewModel.lastFrameSwitch,
+                                rapidBrowseSettledToken: viewModel.rapidBrowseSettledToken,
+                                isHiddenForTweezersFlight: isStageHiddenForTweezers,
+                                hasValidTweezersDest: (!lightTableStageBounds.isEmpty || !measuredPhotoFrame.rect.isEmpty)
+                                    && (viewModel.lastFrameSwitchTweezersImage != nil || viewModel.displayThumbnail(for: item.url) != nil),
+                                filmStock: appliedStock,
+                                captureDate: viewModel.captureDates[item.url],
+                                captureISO: viewModel.captureISOs[item.url],
+                                isLoupeActive: viewModel.isOpticalLoupeActive,
+                                magnification: viewModel.loupeMagnification,
+                                lightSpillIntensity: diffuserBrightness,
+                                stageCoordinateSpaceName: "blix-light-table-stage",
+                                gridLightboxNamespace: gridLightboxNamespace,
+                                workspaceTransitionNamespace: workspaceTransitionNamespace
+                            )
+                        } else if let img = metalDisplayImg {
+                            LightTableMetalCanvasView(
+                                photoURL: item.url,
+                                image: img,
+                                renderEngine: viewModel.renderEngine,
+                                contentPadding: 24,
+                                isLoupeActive: viewModel.isOpticalLoupeActive,
+                                loupeMagnification: viewModel.loupeMagnification,
+                                isManualZoomEnabled: viewModel.canManuallyZoomLightTable,
+                                externalZoomScale: viewModel.lightTableZoomScale,
+                                zoomCommandToken: viewModel.lightTableZoomCommandToken,
+                                frameSwitchEvent: viewModel.lastFrameSwitch,
+                                rapidBrowseSettledToken: viewModel.rapidBrowseSettledToken,
+                                onZoomSync: { scale, justStarted in
+                                    viewModel.syncLightTableZoomFromGesture(scale, justStartedZooming: justStarted)
+                                },
+                                onLoupeMagnificationStep: { up in
+                                    viewModel.stepLoupeMagnification(up: up)
+                                }
+                            )
+                            .opacity(item.flag == .rejected ? 0.45 : 1.0)
+                            .background(
+                                GeometryReader { geo in
+                                    let frameInStage = geo.frame(in: .named("blix-light-table-stage"))
+                                    let fitted = fittedSizeForUnlitStage(imgSize: img.size, container: frameInStage.size, padding: 24)
+                                    let photoRect = CGRect(
+                                        x: frameInStage.midX - fitted.width * 0.5,
+                                        y: frameInStage.midY - fitted.height * 0.5,
+                                        width: fitted.width,
+                                        height: fitted.height
+                                    )
+                                    Color.clear.preference(
+                                        key: LightTablePhotoFramePreferenceKey.self,
+                                        value: MeasuredPhotoFrame(url: item.url, rect: photoRect)
+                                    )
+                                }
+                            )
+                            .modifier(
+                                OptionalMatchedGeometry(
+                                    id: "blix-grid-lightbox-\(item.url.path)",
+                                    namespace: gridLightboxNamespace,
+                                    isSource: true,
+                                    enabled: !reduceMotion
+                                )
+                            )
+                            .modifier(
+                                OptionalMatchedGeometry(
+                                    id: "blix-active-frame-\(item.url.path)",
+                                    namespace: workspaceTransitionNamespace,
+                                    isSource: true,
+                                    enabled: !reduceMotion
+                                )
+                            )
+                        } else {
+                            ProgressView()
+                        }
+
+                        // Brief tactile flag stamp overlay during Focus Culling auto-advance
+                        if let feedbackFlag = viewModel.focusCullingFeedbackFlag, feedbackFlag != .unflagged {
+                            VStack {
+                                Spacer()
+                                HStack {
+                                    Spacer()
+                                    HStack(spacing: 6) {
+                                        Image(systemName: feedbackFlag == .picked ? "flag.fill" : "xmark.circle.fill")
+                                            .font(BlixType.body.weight(.bold))
+                                        Text(feedbackFlag == .picked ? settings.t(.filterPicked) : settings.t(.filterRejected))
+                                            .font(BlixType.body.weight(.semibold))
+                                    }
+                                    .foregroundStyle(feedbackFlag == .picked ? BlixTheme.pickEmerald : BlixTheme.safelightCrimson)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .background(
+                                        BlixTheme.obsidianBg.opacity(0.90),
+                                        in: RoundedRectangle(cornerRadius: BlixTheme.radiusControl)
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: BlixTheme.radiusControl).stroke(
+                                            (feedbackFlag == .picked ? BlixTheme.pickEmerald : BlixTheme.safelightCrimson).opacity(0.5),
+                                            lineWidth: 1
+                                        )
+                                    )
+                                    .padding(20)
+                                }
+                            }
+                            .transition(.opacity)
+                            .allowsHitTesting(false)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(
+                    GeometryReader { stageGeo in
+                        Color.clear.preference(
+                            key: LightTableStageBoundsPreferenceKey.self,
+                            value: stageGeo.frame(in: .named("blix-light-table-stage"))
+                        )
+                    }
+                )
+                .clipped()
+
+                if !viewModel.isFocusCullingMode {
+                    if let item = viewModel.selectedLibraryItem {
+                        lightTableActionBar(item: item)
+                    }
+
+                    BlixHairline()
+
+                    FilmstripView(
+                        viewModel: viewModel,
+                        settings: settings,
+                        enableTweezersPickup: true,
+                        coordinateSpaceName: "blix-light-table-stage"
+                    )
+                }
+            }
+
+            // Tier 3 Tweezers Pickup 3-phase perforated 35mm carrier flight overlay (400ms)
+            // Uses live fast/developed preview as it loads during flight (NEVER animates 45MP through SwiftUI)
+            if let flight = activeTweezersFlight, !reduceMotion {
+                let targetItem = viewModel.selectedLibraryItem?.url == flight.targetURL
+                    ? viewModel.selectedLibraryItem
+                    : viewModel.libraryItems.first(where: { $0.url == flight.targetURL })
+                let liveFlightImage: NSImage = {
+                    if viewModel.selectedItemURL == flight.targetURL {
+                        if viewModel.isLightTableShowDeveloped, targetItem?.hasEdits == true {
+                            return (viewModel.developedLoupeImageURL == flight.targetURL ? viewModel.developedLoupeImage : nil)
+                                ?? viewModel.developedThumbnails[flight.targetURL]
+                                ?? (viewModel.loupeImageURL == flight.targetURL ? viewModel.loupeImage : nil)
+                                ?? flight.fallbackImage
+                        }
+                        return (viewModel.loupeImageURL == flight.targetURL ? viewModel.loupeImage : nil)
+                            ?? flight.fallbackImage
+                    }
+                    return flight.fallbackImage
+                }()
+                let appliedStock = (flight.isLit && viewModel.isLightTableShowDeveloped)
+                    ? viewModel.appliedFilmStock(for: flight.targetURL)
+                    : nil
+                let resolvedDestFrame: CGRect = {
+                    let computed = computeTweezersDestFrame(
+                        for: flight.targetURL,
+                        image: liveFlightImage,
+                        item: targetItem,
+                        isLit: flight.isLit
+                    )
+                    return computed.isEmpty ? flight.fallbackDestFrame : computed
+                }()
+
+                TweezersFlightOverlay(
+                    progress: tweezersProgress,
+                    image: liveFlightImage,
+                    sourceFrame: flight.sourceFrame,
+                    destFrame: resolvedDestFrame,
+                    isLightTableLit: flight.isLit,
+                    isRejected: targetItem?.flag == .rejected,
+                    item: targetItem,
+                    filmStock: appliedStock,
+                    captureDate: viewModel.captureDates[flight.targetURL],
+                    captureISO: viewModel.captureISOs[flight.targetURL],
+                    lightSpillIntensity: diffuserBrightness
+                )
+                .allowsHitTesting(false)
+            }
+        }
+        .clipped()
+        .coordinateSpace(name: "blix-light-table-stage")
+        .onPreferenceChange(LightTablePhotoFramePreferenceKey.self) { frame in
+            if !frame.rect.isEmpty {
+                measuredPhotoFrame = frame
+            }
+        }
+        .onPreferenceChange(LightTableStageBoundsPreferenceKey.self) { bounds in
+            if !bounds.isEmpty {
+                lightTableStageBounds = bounds
+            }
+        }
+    }
+
+    private func fittedSizeForUnlitStage(imgSize: CGSize, container: CGSize, padding: CGFloat) -> CGSize {
+        let availW = max(1, container.width - padding * 2)
+        let availH = max(1, container.height - padding * 2)
+        guard imgSize.width > 0, imgSize.height > 0 else {
+            return CGSize(width: availW, height: availH)
+        }
+        let scale = min(availW / imgSize.width, availH / imgSize.height)
+        return CGSize(width: imgSize.width * scale, height: imgSize.height * scale)
+    }
+
+    // MARK: - Bottom Action Bar (Fixed Slots, P0-2, TopPlate, Single Vermilion ShutterButton)
+
+    private func lightTableActionBar(item: FilmFrame) -> some View {
+        GeometryReader { geo in
+            let isTight = geo.size.width < 1010
+
+            HStack(alignment: .center, spacing: isTight ? 6 : 10) {
+                HStack(alignment: .center, spacing: 6) {
+                    Text(item.frameCode)
+                        .blixRebate(size: 10, tracking: 0.4, color: BlixTheme.rebateInk)
+                    Circle()
+                        .fill(BlixTheme.mutedStone.opacity(0.75))
+                        .frame(width: 2.5, height: 2.5)
+                    Text(item.fileName)
+                        .blixEngraving(size: 11, tracking: 0.3)
+                        .foregroundStyle(BlixTheme.paperIvory)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+
+                HStack(alignment: .center, spacing: 3) {
+                    ForEach(1...5, id: \.self) { star in
+                        Image(systemName: star <= item.rating ? "star.fill" : "star")
+                            .font(BlixType.caption)
+                            .foregroundStyle(star <= item.rating ? BlixTheme.rebateInk : BlixTheme.mutedStone.opacity(0.75))
+                            .blixCursor(.pointingHand)
+                            .onTapGesture {
+                                viewModel.setRating(item.rating == star ? 0 : star, for: item.url)
+                            }
+                    }
+                }
+
+                Spacer(minLength: 6)
+
+                // Transient status readouts sit LEFT of the pinned action buttons so buttons never shift (P0-2)
+                HStack(spacing: 6) {
+                    if viewModel.isRenderingLoupeDeveloped || viewModel.isUpgradingLightTableHQ {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else if viewModel.isLightTableHQReady(for: item) {
+                        BlixMicroBadge(
+                            text: "HQ",
+                            foreground: BlixTheme.pickEmerald,
+                            background: BlixTheme.pickEmerald.opacity(0.12),
+                            border: BlixTheme.pickEmerald.opacity(0.35)
+                        )
+                    }
+
+                    if !viewModel.isLightTableLit && viewModel.lightTableZoomScale > 1.01 {
+                        Button {
+                            viewModel.resetLightTableZoom()
+                        } label: {
+                            BlixMicroBadge(
+                                text: "\(Int((viewModel.lightTableZoomScale * 100).rounded()))%",
+                                foreground: BlixTheme.paperIvory,
+                                background: BlixTheme.elevatedBg,
+                                border: BlixTheme.strongBorder
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .blixCursor(.pointingHand)
+                        .help(settings.t(.zoomReset))
+                    }
+                }
+
+                // Fixed Viewing Tools Group — Developed toggle ALWAYS remains in its slot (disabled on undeveloped frames)
+                HStack(spacing: 6) {
+                    BlixPillButton(
+                        (item.hasEdits && viewModel.isLightTableShowDeveloped)
+                            ? settings.t(.lightTableShowDeveloped)
+                            : settings.t(.lightTableShowOriginal),
+                        icon: (item.hasEdits && viewModel.isLightTableShowDeveloped) ? "circle.lefthalf.filled" : "circle",
+                        style: .subtle,
+                        isActive: item.hasEdits && viewModel.isLightTableShowDeveloped,
+                        isDisabled: !item.hasEdits,
+                        compact: true
+                    ) {
+                        viewModel.isLightTableShowDeveloped.toggle()
+                        BlixFeedback.shared.play(.loupeClick)
+                    }
+
+                    BlixPillButton(
+                        nil,
+                        icon: viewModel.isLightTableLit ? "light.panel.fill" : "light.panel",
+                        style: .subtle,
+                        isActive: viewModel.isLightTableLit,
+                        compact: true
+                    ) {
+                        viewModel.isLightTableLit.toggle()
+                        BlixFeedback.shared.play(.lightSwitch)
+                    }
+                    .help(settings.t(.lightTableBacklightHint))
+
+                    BlixPillButton(
+                        viewModel.loupeMagnification.label,
+                        icon: "magnifyingglass",
+                        style: .subtle,
+                        isActive: viewModel.isOpticalLoupeActive,
+                        compact: true
+                    ) {
+                        viewModel.toggleOpticalLoupe()
+                    }
+                    .help(settings.t(.opticalLoupeHint))
+                    .contextMenu {
+                        ForEach(LoupeMagnification.allCases) { mag in
+                            Button(mag.label) {
+                                viewModel.loupeMagnification = mag
+                                viewModel.isOpticalLoupeActive = true
+                                viewModel.scheduleLightTableFullResUpgrade(for: item.url, immediate: true)
                                 BlixFeedback.shared.play(.loupeClick)
                             }
                         }
-
-                        BlixPillButton(
-                            nil,
-                            icon: viewModel.isLightTableLit ? "light.panel.fill" : "light.panel",
-                            style: .subtle,
-                            isActive: viewModel.isLightTableLit,
-                            compact: true
-                        ) {
-                            withAnimation(.easeInOut(duration: 0.25)) {
-                                viewModel.isLightTableLit.toggle()
-                            }
-                            BlixFeedback.shared.play(.lightSwitch)
-                        }
-                        .help(settings.t(.lightTableBacklightHint))
-
-                        BlixPillButton(
-                            viewModel.loupeMagnification.label,
-                            icon: "magnifyingglass",
-                            style: .subtle,
-                            isActive: viewModel.isOpticalLoupeActive,
-                            compact: true
-                        ) {
-                            viewModel.toggleOpticalLoupe()
-                        }
-                        .help(settings.t(.opticalLoupeHint))
-                        .contextMenu {
-                            ForEach(LoupeMagnification.allCases) { mag in
-                                Button(mag.label) {
-                                    viewModel.loupeMagnification = mag
-                                    viewModel.isOpticalLoupeActive = true
-                                    viewModel.scheduleLightTableFullResUpgrade(for: item.url, immediate: true)
-                                }
-                            }
-                        }
-
-                        if !viewModel.isLightTableLit && viewModel.lightTableZoomScale > 1.01 {
-                            Button {
-                                viewModel.resetLightTableZoom()
-                            } label: {
-                                Text("\(Int((viewModel.lightTableZoomScale * 100).rounded()))%")
-                                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                                    .monospacedDigit()
-                                    .foregroundStyle(BlixTheme.safelightAmber)
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 1.5)
-                                    .background(BlixTheme.safelightAmber.opacity(0.12), in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-                            .help(settings.t(.zoomReset))
-                        }
-
-                        if viewModel.isUpgradingLightTableHQ {
-                            ProgressView()
-                                .controlSize(.mini)
-                        } else if viewModel.isLightTableHQReady(for: item) {
-                            Text("HQ")
-                                .font(.system(size: 8, weight: .bold, design: .monospaced))
-                                .foregroundStyle(BlixTheme.pickEmerald)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1.5)
-                                .background(BlixTheme.pickEmerald.opacity(0.15), in: Capsule())
-                        }
-                    }
-
-                    Rectangle()
-                        .fill(BlixTheme.hairline)
-                        .frame(width: 1, height: 16)
-                        .padding(.horizontal, 2)
-
-                    // Culling & Develop actions group
-                    HStack(spacing: 6) {
-                        BlixPillButton(
-                            settings.t(.filterPicked),
-                            icon: item.flag == .picked ? "flag.fill" : "flag",
-                            style: .subtle,
-                            isActive: item.flag == .picked,
-                            compact: true
-                        ) {
-                            viewModel.setFlag(item.flag == .picked ? .unflagged : .picked, for: item.url)
-                        }
-
-                        BlixPillButton(
-                            settings.t(.filterRejected),
-                            icon: item.flag == .rejected ? "xmark.circle.fill" : "xmark.circle",
-                            style: item.flag == .rejected ? .destructive : .subtle,
-                            compact: true
-                        ) {
-                            viewModel.setFlag(item.flag == .rejected ? .unflagged : .rejected, for: item.url)
-                        }
-
-                        BlixPillButton(
-                            settings.t(.openInDarkroom),
-                            icon: "camera.filters",
-                            style: .prominent,
-                            compact: true
-                        ) {
-                            viewModel.openInDarkroom(item.url)
-                        }
-                        .disabled(item.flag == .rejected)
-                        .opacity(item.flag == .rejected ? 0.35 : 1.0)
                     }
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 8)
-                .background(BlixTheme.panelBg)
-            }
 
-            Rectangle()
-                .fill(BlixTheme.hairline)
-                .frame(height: 1)
+                BlixHairline(axis: .vertical)
+                    .frame(height: 16)
 
-            FilmstripView(viewModel: viewModel, settings: settings)
+                // Fixed Culling & Develop Actions Group
+                HStack(spacing: 6) {
+                    BlixPillButton(
+                        isTight ? nil : settings.t(.filterPicked),
+                        icon: item.flag == .picked ? "flag.fill" : "flag",
+                        style: .subtle,
+                        isActive: item.flag == .picked,
+                        compact: true,
+                        activeIndicator: BlixTheme.pickEmerald
+                    ) {
+                        viewModel.setFlag(item.flag == .picked ? .unflagged : .picked, for: item.url)
+                    }
+                    .help(settings.t(.pickAction))
+
+                    BlixPillButton(
+                        isTight ? nil : settings.t(.filterRejected),
+                        icon: item.flag == .rejected ? "xmark.circle.fill" : "xmark.circle",
+                        style: item.flag == .rejected ? .destructive : .subtle,
+                        compact: true
+                    ) {
+                        viewModel.setFlag(item.flag == .rejected ? .unflagged : .rejected, for: item.url)
+                    }
+                    .help(settings.t(.rejectAction))
+
+                    // Sole vermilion Red Dot element in Light Table
+                    ShutterButton(
+                        title: settings.t(.openInDarkroom),
+                        systemImage: "camera.filters",
+                        sound: .leverWind,
+                        isDisabled: item.flag == .rejected,
+                        compact: true
+                    ) {
+                        viewModel.openInDarkroom(item.url)
+                    }
+                }
             }
+            .padding(.horizontal, isTight ? 12 : 16)
+            .frame(width: geo.size.width, height: 40)
         }
+        .frame(height: 40)
+        .blixTopPlate()
     }
+
+    // MARK: - Offline / Empty / Hint Bars
 
     private func offlineRollState(_ roll: FilmRoll) -> some View {
         VStack(spacing: 14) {
             Image(systemName: "externaldrive.badge.xmark")
-                .font(.system(size: 40))
+                .font(BlixType.display)
                 .foregroundStyle(BlixTheme.safelightCrimson.opacity(0.85))
             Text(settings.t(.rollOffline))
-                .font(.headline)
+                .font(BlixType.title)
                 .foregroundStyle(BlixTheme.paperIvory)
             Text(settings.t(.rollOfflineHint))
-                .font(.caption)
+                .font(BlixType.bodySmall)
                 .foregroundStyle(BlixTheme.warmStone)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 360)
@@ -1395,10 +2194,10 @@ struct ContactSheetView: View {
     private var emptyFilterState: some View {
         VStack(spacing: 12) {
             Image(systemName: "film")
-                .font(.system(size: 36))
+                .font(BlixType.display)
                 .foregroundStyle(BlixTheme.warmStone)
             Text(settings.t(.noMatchingFrames))
-                .font(.subheadline)
+                .font(BlixType.body)
                 .foregroundStyle(BlixTheme.warmStone)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1417,8 +2216,9 @@ struct ContactSheetView: View {
         }()
         return HStack {
             Text(hintText)
-                .font(.system(size: 10, design: .monospaced))
-                .foregroundStyle(BlixTheme.warmStone.opacity(0.8))
+                .font(BlixType.caption.monospaced())
+                .foregroundStyle(BlixTheme.warmStone)
+                .lineLimit(1)
             Spacer()
         }
         .padding(.horizontal, 14)
@@ -1427,29 +2227,1105 @@ struct ContactSheetView: View {
     }
 }
 
-// MARK: - Light Table Optical Loupe
+// MARK: - Optional Matched Geometry Helper (Reduce Motion & Nil-Namespace Safe)
+
+private struct OptionalMatchedGeometry: ViewModifier {
+    let id: String
+    let namespace: Namespace.ID?
+    let isSource: Bool
+    let enabled: Bool
+
+    func body(content: Content) -> some View {
+        if enabled, let namespace {
+            content.matchedGeometryEffect(id: id, in: namespace, isSource: isSource)
+        } else {
+            content
+        }
+    }
+}
+
+// MARK: - Cached Static Acrylic Diffuser Grain & Size-Aware 5000K Diffuser (§3.2)
+
+private enum AcrylicGrainCache {
+    /// Generates a deterministic 256×256 tileable fine acrylic frost noise `CGImage` ONCE per process.
+    static let cgImage: CGImage? = {
+        let size = 256
+        let count = size * size
+        var bytes = [UInt8](repeating: 128, count: count)
+        var rng: UInt64 = 0x5B17_C9A3_D41E_28F1
+        for i in 0..<count {
+            rng = rng &* 6364136223846793005 &+ 1442695040888963407
+            let n1 = Int((rng >> 33) & 0xFF)
+            rng = rng &* 6364136223846793005 &+ 1442695040888963407
+            let n2 = Int((rng >> 33) & 0xFF)
+            // Triangular-distributed fine frost micro-texture centered at 128
+            let centered = 128 + ((n1 + n2 - 255) / 2)
+            bytes[i] = UInt8(max(0, min(255, centered)))
+        }
+        let colorSpace = CGColorSpaceCreateDeviceGray()
+        guard let provider = CGDataProvider(data: Data(bytes) as CFData) else { return nil }
+        return CGImage(
+            width: size,
+            height: size,
+            bitsPerComponent: 8,
+            bitsPerPixel: 8,
+            bytesPerRow: size,
+            space: colorSpace,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: false,
+            intent: .defaultIntent
+        )
+    }()
+}
+
+private struct LightTableDiffuserSurface: View {
+    let brightness: Double
+    var scrimOpacity: Double = 0.0
+
+    var body: some View {
+        ZStack {
+            BlixTheme.obsidianBg
+
+            if brightness > 0.001 {
+                GeometryReader { geo in
+                    let endRadius = max(geo.size.width, geo.size.height) * 0.75
+                    ZStack {
+                        // Size-aware 5000K milky acrylic radial gradient (~12% center-to-edge falloff)
+                        RadialGradient(
+                            colors: [
+                                Color(red: 0.835, green: 0.816, blue: 0.778),
+                                Color(red: 0.735, green: 0.718, blue: 0.682)
+                            ],
+                            center: .center,
+                            startRadius: 24,
+                            endRadius: max(120, endRadius)
+                        )
+
+                        // Cached static fine acrylic grain overlay (~2.5% opacity, zero per-frame generation)
+                        if let grain = AcrylicGrainCache.cgImage {
+                            Image(decorative: grain, scale: 1.0)
+                                .resizable(resizingMode: .tile)
+                                .blendMode(.overlay)
+                                .opacity(0.026)
+                        }
+
+                        // Subtle recessed housing vignette around lightbox perimeter
+                        Rectangle()
+                            .stroke(Color.black.opacity(0.24), lineWidth: 14)
+                            .blur(radius: 10)
+                    }
+                    .opacity(brightness)
+                }
+                .allowsHitTesting(false)
+            }
+
+            // Ultra-lightweight pure-GPU dark scrim pulse for slide-gate eclipse (zero gradient re-render)
+            if scrimOpacity > 0.001 {
+                Color.black
+                    .opacity(scrimOpacity)
+                    .allowsHitTesting(false)
+            }
+        }
+    }
+}
+
+// MARK: - Film Rebate Edge Typography Helper
+
+private struct FilmEdgeStyle {
+    let primary: String
+    let secondary: String
+    let ink: Color
+
+    static func resolve(stock: CuratedFilmStock?, item: FilmFrame?, captureISO: Int?) -> FilmEdgeStyle {
+        guard let stock else {
+            return FilmEdgeStyle(
+                primary: "BLIX SAFETY FILM",
+                secondary: item?.rawRebateStamp(iso: captureISO) ?? "RAW",
+                ink: Color(red: 0.90, green: 0.62, blue: 0.22).opacity(0.92)
+            )
+        }
+
+        let cleanModel = stripBrandPrefix(stock.name, brand: stock.brand).uppercased()
+        let isBW = stock.category == .blackAndWhite
+        let silverInk = Color(red: 0.84, green: 0.83, blue: 0.79).opacity(0.90)
+
+        switch stock.brand.lowercased() {
+        case "blix":
+            return FilmEdgeStyle(
+                primary: "BLIX  \(cleanModel)",
+                secondary: "STANDARD  \(stock.code)",
+                ink: Color(red: 0.90, green: 0.62, blue: 0.22).opacity(0.92)
+            )
+        case "kodak":
+            return FilmEdgeStyle(
+                primary: "KODAK \(cleanModel)",
+                secondary: "SAFETY FILM  \(stock.code)",
+                ink: isBW ? silverInk : Color(red: 0.93, green: 0.67, blue: 0.22).opacity(0.94)
+            )
+        case "fuji":
+            return FilmEdgeStyle(
+                primary: "FUJIFILM  \(cleanModel)",
+                secondary: stock.code,
+                ink: isBW ? silverInk : Color(red: 0.90, green: 0.72, blue: 0.28).opacity(0.92)
+            )
+        case "ilford":
+            return FilmEdgeStyle(
+                primary: "ILFORD  \(cleanModel)",
+                secondary: "PAN  \(stock.code)",
+                ink: silverInk
+            )
+        case "agfa":
+            return FilmEdgeStyle(
+                primary: "AGFAPHOTO  \(cleanModel)",
+                secondary: stock.code,
+                ink: isBW ? silverInk : Color(red: 0.88, green: 0.50, blue: 0.28).opacity(0.92)
+            )
+        case "polaroid":
+            return FilmEdgeStyle(
+                primary: "POLAROID  \(cleanModel)",
+                secondary: stock.code,
+                ink: Color(red: 0.85, green: 0.84, blue: 0.81).opacity(0.88)
+            )
+        case "rollei":
+            return FilmEdgeStyle(
+                primary: "ROLLEI  \(cleanModel)",
+                secondary: stock.code,
+                ink: silverInk
+            )
+        case "lomography":
+            return FilmEdgeStyle(
+                primary: "LOMOGRAPHY  \(cleanModel)",
+                secondary: stock.code,
+                ink: isBW ? silverInk : Color(red: 0.91, green: 0.60, blue: 0.26).opacity(0.92)
+            )
+        default:
+            return FilmEdgeStyle(
+                primary: cleanModel,
+                secondary: stock.code,
+                ink: Color(red: 0.90, green: 0.62, blue: 0.22).opacity(0.92)
+            )
+        }
+    }
+
+    private static func stripBrandPrefix(_ name: String, brand: String) -> String {
+        let lowerName = name.lowercased()
+        let lowerBrand = brand.lowercased()
+        if lowerName.hasPrefix(lowerBrand + " ") {
+            return String(name.dropFirst(brand.count + 1))
+        }
+        return name
+    }
+}
+
+// MARK: - Transparent Punched 35mm Film Base & Sprocket Rows (§3.2)
+
+/// Renders a dark cellulose-acetate 35mm film strip base with genuinely transparent punched sprocket holes
+/// (`.compositingGroup()` + `.blendMode(.destinationOut)` revealing the live diffuser or `obsidianBg` behind),
+/// subtle 1pt top inner shadow inside each hole for film thickness, and a crisp 1px warm light-spill edge when lit.
+private struct PunchedHorizontalFilmBase: View {
+    let width: CGFloat
+    let height: CGFloat
+    let topSprocketY: CGFloat
+    let bottomSprocketY: CGFloat
+    let holeCount: Int
+    let holeWidth: CGFloat
+    let holeHeight: CGFloat
+    let cornerRadius: CGFloat
+    let horizontalInset: CGFloat
+    let lightSpillIntensity: Double
+    var shadowRadius: CGFloat = 18
+    var shadowOpacity: Double = 0.45
+    var shadowY: CGFloat = 7
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            // Layer 1: Dark acetate film base punched with real transparent sprocket holes
+            ZStack(alignment: .topLeading) {
+                RoundedRectangle(cornerRadius: BlixTheme.radiusTight)
+                    .fill(Color(red: 0.055, green: 0.055, blue: 0.062))
+                    .frame(width: width, height: height)
+
+                SingleFrameSprocketRow(
+                    count: holeCount,
+                    holeWidth: holeWidth,
+                    holeHeight: holeHeight,
+                    cornerRadius: cornerRadius,
+                    mode: .cutout
+                )
+                .frame(width: max(1, width - horizontalInset * 2), height: holeHeight)
+                .offset(x: horizontalInset, y: topSprocketY)
+                .blendMode(.destinationOut)
+
+                SingleFrameSprocketRow(
+                    count: holeCount,
+                    holeWidth: holeWidth,
+                    holeHeight: holeHeight,
+                    cornerRadius: cornerRadius,
+                    mode: .cutout
+                )
+                .frame(width: max(1, width - horizontalInset * 2), height: holeHeight)
+                .offset(x: horizontalInset, y: bottomSprocketY)
+                .blendMode(.destinationOut)
+            }
+            .compositingGroup()
+            .shadow(color: .black.opacity(shadowOpacity), radius: shadowRadius, y: shadowY)
+
+            // Layer 2: Transparent inner bevel & 1pt top inner shadow inside every punched hole
+            SingleFrameSprocketRow(
+                count: holeCount,
+                holeWidth: holeWidth,
+                holeHeight: holeHeight,
+                cornerRadius: cornerRadius,
+                mode: .bevelOverlay
+            )
+            .frame(width: max(1, width - horizontalInset * 2), height: holeHeight)
+            .offset(x: horizontalInset, y: topSprocketY)
+
+            SingleFrameSprocketRow(
+                count: holeCount,
+                holeWidth: holeWidth,
+                holeHeight: holeHeight,
+                cornerRadius: cornerRadius,
+                mode: .bevelOverlay
+            )
+            .frame(width: max(1, width - horizontalInset * 2), height: holeHeight)
+            .offset(x: horizontalInset, y: bottomSprocketY)
+
+            // Layer 3: Crisp 1px warm light-spill edge around the film strip when backlit
+            if lightSpillIntensity > 0.01 {
+                RoundedRectangle(cornerRadius: BlixTheme.radiusTight)
+                    .stroke(
+                        Color(red: 1.0, green: 0.94, blue: 0.82).opacity(0.44 * lightSpillIntensity),
+                        lineWidth: 1.0
+                    )
+                    .frame(width: width + 1, height: height + 1)
+                    .offset(x: -0.5, y: -0.5)
+                    .shadow(
+                        color: Color(red: 1.0, green: 0.92, blue: 0.78).opacity(0.28 * lightSpillIntensity),
+                        radius: 2.5
+                    )
+            }
+        }
+        .frame(width: width, height: height)
+        .allowsHitTesting(false)
+    }
+}
+
+private struct SingleFrameSprocketRow: View {
+    enum Mode {
+        /// Opaque mask fill consumed inside `.compositingGroup()` + `.blendMode(.destinationOut)`
+        case cutout
+        /// Transparent interior with 1pt top inner shadow + hairline rim conveying film-base thickness
+        case bevelOverlay
+    }
+
+    let count: Int
+    let holeWidth: CGFloat
+    let holeHeight: CGFloat
+    let cornerRadius: CGFloat
+    let mode: Mode
+
+    var body: some View {
+        HStack(spacing: 0) {
+            ForEach(0..<count, id: \.self) { i in
+                holeView
+                if i < count - 1 {
+                    Spacer(minLength: 4)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var holeView: some View {
+        switch mode {
+        case .cutout:
+            RoundedRectangle(cornerRadius: cornerRadius)
+                .fill(Color.black)
+                .frame(width: holeWidth, height: holeHeight)
+        case .bevelOverlay:
+            RoundedRectangle(cornerRadius: cornerRadius)
+                .fill(Color.clear)
+                .frame(width: holeWidth, height: holeHeight)
+                .overlay(alignment: .top) {
+                    Rectangle()
+                        .fill(Color.black.opacity(0.58))
+                        .frame(height: 1.25)
+                }
+                .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
+                .overlay(
+                    RoundedRectangle(cornerRadius: cornerRadius)
+                        .stroke(Color.black.opacity(0.45), lineWidth: 0.75)
+                )
+        }
+    }
+}
+
+// MARK: - Canonical 35mm Perforated Slide Carrier (Shared 1:1 by Active, Outgoing Ghost & Tweezers Flight)
+
+private struct SlideCarrierMetrics: Equatable {
+    static let padV: CGFloat = 16
+    static let padH: CGFloat = 24
+    static let topRebateH: CGFloat = 48
+    static let bottomRebateH: CGFloat = 48
+    static let sideBorder: CGFloat = 12
+    static let topSprocketY: CGFloat = 21
+    static let bottomSprocketOffsetFromBottom: CGFloat = 41
+    static let holeWidth: CGFloat = 14
+    static let holeHeight: CGFloat = 20
+    static let holeCornerRadius: CGFloat = 4
+    static let horizontalInset: CGFloat = 14
+    static let restingShadowRadius: CGFloat = 10
+    static let restingShadowOpacity: Double = 0.35
+    static let restingShadowY: CGFloat = 4
+
+    let frameTotalW: CGFloat
+    let frameTotalH: CGFloat
+    let photoW: CGFloat
+    let photoH: CGFloat
+    let holeCount: Int
+
+    static func resolvePhotoAspect(image: NSImage?, item: FilmFrame?) -> CGFloat {
+        if let img = image, img.size.width > 0, img.size.height > 0 {
+            return img.size.width / img.size.height
+        }
+        if let meta = item?.metadata, meta.width > 0, meta.height > 0 {
+            return CGFloat(meta.width) / CGFloat(meta.height)
+        }
+        return 1.5
+    }
+
+    static func compute(containerSize: CGSize, aspect: CGFloat) -> SlideCarrierMetrics {
+        let clampedAspect = max(0.3, min(3.5, aspect))
+        let maxPhotoW = max(160, containerSize.width - padH * 2 - sideBorder * 2)
+        let maxPhotoH = max(140, containerSize.height - padV * 2 - topRebateH - bottomRebateH)
+        let fitScale = min(maxPhotoW / clampedAspect, maxPhotoH)
+        let photoW = fitScale * clampedAspect
+        let photoH = fitScale
+        let frameTotalW = photoW + sideBorder * 2
+        let frameTotalH = photoH + topRebateH + bottomRebateH
+        let holeCount = max(6, min(11, Int((frameTotalW / 66.0).rounded())))
+        return SlideCarrierMetrics(
+            frameTotalW: frameTotalW,
+            frameTotalH: frameTotalH,
+            photoW: photoW,
+            photoH: photoH,
+            holeCount: holeCount
+        )
+    }
+
+    static func fromCarrierSize(_ size: CGSize) -> SlideCarrierMetrics {
+        let frameTotalW = max(sideBorder * 2 + 1, size.width)
+        let frameTotalH = max(topRebateH + bottomRebateH + 1, size.height)
+        let photoW = max(1, frameTotalW - sideBorder * 2)
+        let photoH = max(1, frameTotalH - topRebateH - bottomRebateH)
+        let holeCount = max(6, min(11, Int((frameTotalW / 66.0).rounded())))
+        return SlideCarrierMetrics(
+            frameTotalW: frameTotalW,
+            frameTotalH: frameTotalH,
+            photoW: photoW,
+            photoH: photoH,
+            holeCount: holeCount
+        )
+    }
+}
+
+/// Shared matte-black 35mm perforated film carrier used identically by `SingleSlideLightTableView`'s active
+/// resting slide, outgoing lift/fade ghost, and `TweezersFlightOverlay` so geometry, sprockets, rebate
+/// typography, and resting contact shadow match 100% pixel-for-pixel across every transition.
+private struct Perforated35mmSlideCarrier<PhotoContent: View>: View {
+    let metrics: SlideCarrierMetrics
+    let edgeStyle: FilmEdgeStyle
+    let frameNumber: Int
+    let frameCode: String?
+    let captureDate: String?
+    let lightSpillIntensity: Double
+    let shadowRadius: CGFloat
+    let shadowOpacity: Double
+    let shadowY: CGFloat
+    var rebateOpacity: Double = 1.0
+    @ViewBuilder let photoContent: () -> PhotoContent
+
+    private var frameNumText: String {
+        String(format: "%02d", frameNumber)
+    }
+
+    var body: some View {
+        ZStack {
+            PunchedHorizontalFilmBase(
+                width: metrics.frameTotalW,
+                height: metrics.frameTotalH,
+                topSprocketY: SlideCarrierMetrics.topSprocketY,
+                bottomSprocketY: metrics.frameTotalH - SlideCarrierMetrics.bottomSprocketOffsetFromBottom,
+                holeCount: metrics.holeCount,
+                holeWidth: SlideCarrierMetrics.holeWidth,
+                holeHeight: SlideCarrierMetrics.holeHeight,
+                cornerRadius: SlideCarrierMetrics.holeCornerRadius,
+                horizontalInset: SlideCarrierMetrics.horizontalInset,
+                lightSpillIntensity: lightSpillIntensity,
+                shadowRadius: shadowRadius,
+                shadowOpacity: shadowOpacity,
+                shadowY: shadowY
+            )
+
+            VStack(spacing: 0) {
+                // Top film rebate lettering
+                HStack {
+                    Text(edgeStyle.primary)
+                        .blixRebate(size: 9, tracking: 0.9, color: edgeStyle.ink)
+                        .lineLimit(1)
+                    Spacer()
+                    Text(edgeStyle.secondary)
+                        .blixRebate(size: 9, tracking: 0.8, color: edgeStyle.ink)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, SlideCarrierMetrics.horizontalInset)
+                .padding(.top, 5)
+                .frame(height: 18)
+                .opacity(rebateOpacity)
+
+                Color.clear
+                    .frame(height: SlideCarrierMetrics.topRebateH - 18)
+
+                // Single photo aperture window
+                photoContent()
+                    .frame(width: metrics.photoW, height: metrics.photoH)
+                    .padding(.horizontal, SlideCarrierMetrics.sideBorder)
+
+                Color.clear
+                    .frame(height: SlideCarrierMetrics.bottomRebateH - 18)
+
+                // Bottom film rebate frame markers + quartz date back
+                HStack(spacing: 14) {
+                    rebateMarker(frameNumText)
+                    if let frameCode {
+                        rebateMarker(frameCode)
+                    }
+                    Spacer(minLength: 4)
+                    if let date = captureDate {
+                        QuartzDateStampView(dateString: date)
+                    }
+                }
+                .padding(.horizontal, SlideCarrierMetrics.horizontalInset)
+                .padding(.bottom, 5)
+                .frame(height: 18)
+                .opacity(rebateOpacity)
+            }
+            .frame(width: metrics.frameTotalW, height: metrics.frameTotalH)
+        }
+        .frame(width: metrics.frameTotalW, height: metrics.frameTotalH)
+    }
+
+    private func rebateMarker(_ label: String) -> some View {
+        HStack(alignment: .center, spacing: 4) {
+            RebateTriangle()
+                .fill(edgeStyle.ink)
+                .frame(width: 5, height: 5.5)
+            Text(label)
+                .blixRebate(size: 9, tracking: 0.5, color: edgeStyle.ink)
+            RoundedRectangle(cornerRadius: 1)
+                .fill(edgeStyle.ink)
+                .frame(width: 5.5, height: 5.5)
+        }
+    }
+}
+
+// MARK: - Single-Photo 35mm Light Table Stage — Constant Light, Carrier Crossfade & 1pt Seat (§3.2 ③)
+
+private struct SingleSlideLightTableView: View {
+    let item: FilmFrame
+    let fastImage: NSImage?
+    let hqImage: NSImage?
+    let outgoingSlide: OutgoingSlideDescriptor?
+    let frameSwitchEvent: FrameSwitchEvent?
+    let rapidBrowseSettledToken: UUID?
+    let isHiddenForTweezersFlight: Bool
+    let hasValidTweezersDest: Bool
+    let filmStock: CuratedFilmStock?
+    let captureDate: String?
+    let captureISO: Int?
+    let isLoupeActive: Bool
+    let magnification: LoupeMagnification
+    let lightSpillIntensity: Double
+    let stageCoordinateSpaceName: String
+    let gridLightboxNamespace: Namespace.ID
+    let workspaceTransitionNamespace: Namespace.ID?
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @State private var transitionGen: Int = 0
+    @State private var transitionTask: Task<Void, Never>?
+    @State private var isTransitionSettled: Bool = true
+    @State private var lastHandledSwitchID: UUID?
+    @State private var lastHandledRapidToken: UUID?
+
+    // Outgoing complete 35mm carrier ghost:
+    // - `ghostAboveCarrier == true` (step / cull): fades & drifts ON TOP of incoming carrier under constant light
+    // - `ghostAboveCarrier == false` (tweezers): stays 100% solid UNDERNEATH during flight, then fades edges on landing
+    @State private var outgoingGhost: OutgoingSlideDescriptor?
+    @State private var outgoingOpacity: Double = 0.0
+    @State private var outgoingOffset: CGSize = .zero
+    @State private var ghostAboveCarrier: Bool = true
+
+    // 1pt tactile seat into the film holder after crossfade / rapid settle
+    @State private var carrierSeatOffset: CGFloat = 0
+
+    // Fast Culling frame-edge flash (pickEmerald / safelightCrimson)
+    @State private var cullFlashColor: Color?
+    @State private var cullFlashOpacity: Double = 0.0
+
+    private var edgeStyle: FilmEdgeStyle {
+        FilmEdgeStyle.resolve(stock: filmStock, item: item, captureISO: captureISO)
+    }
+
+    /// Base aperture image ALWAYS prefers lightweight `fastImage` (~2560px, <1ms upload) so browsing NEVER
+    /// uploads a 182 MB 45MP bitmap on the main thread; 45MP `hqImage` feeds ONLY the Optical Loupe crop!
+    private var baseDisplayImage: NSImage? {
+        fastImage ?? hqImage
+    }
+
+    /// High-resolution 1:1 sensor source strictly for `InertialLoupeOverlay`'s zero-copy `CGImage.cropping(to:)`.
+    private var loupeSourceImage: NSImage? {
+        if isTransitionSettled && !isHiddenForTweezersFlight, let hqImage {
+            return hqImage
+        }
+        return fastImage ?? hqImage
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let refImage = fastImage ?? hqImage
+            let imgAspect = SlideCarrierMetrics.resolvePhotoAspect(image: refImage, item: item)
+            let metrics = SlideCarrierMetrics.compute(containerSize: geo.size, aspect: imgAspect)
+
+            ZStack {
+                if !ghostAboveCarrier {
+                    ghostLayer(geo: geo)
+                }
+
+                // Active single-photo 35mm slide frame: always renders current `item` under constant light
+                Perforated35mmSlideCarrier(
+                    metrics: metrics,
+                    edgeStyle: edgeStyle,
+                    frameNumber: item.frameNumber,
+                    frameCode: item.frameCode,
+                    captureDate: captureDate,
+                    lightSpillIntensity: lightSpillIntensity,
+                    shadowRadius: SlideCarrierMetrics.restingShadowRadius,
+                    shadowOpacity: SlideCarrierMetrics.restingShadowOpacity,
+                    shadowY: SlideCarrierMetrics.restingShadowY
+                ) {
+                    centerPhotoWindow(width: metrics.photoW, height: metrics.photoH)
+                }
+                .background(
+                    GeometryReader { carrierGeo in
+                        Color.clear.preference(
+                            key: LightTablePhotoFramePreferenceKey.self,
+                            value: MeasuredPhotoFrame(
+                                url: item.url,
+                                rect: carrierGeo.frame(in: .named(stageCoordinateSpaceName))
+                            )
+                        )
+                    }
+                )
+                .offset(y: carrierSeatOffset)
+                .opacity(isHiddenForTweezersFlight ? 0.0 : 1.0)
+
+                if ghostAboveCarrier {
+                    ghostLayer(geo: geo)
+                }
+
+                // Emerald / crimson edge flash on Fast Culling P / X
+                if let flashColor = cullFlashColor, cullFlashOpacity > 0.001 {
+                    RoundedRectangle(cornerRadius: BlixTheme.radiusTight)
+                        .stroke(flashColor.opacity(cullFlashOpacity), lineWidth: 2.5)
+                        .frame(width: metrics.frameTotalW, height: metrics.frameTotalH)
+                        .allowsHitTesting(false)
+                }
+            }
+            .frame(width: geo.size.width, height: geo.size.height)
+        }
+        .onAppear {
+            lastHandledSwitchID = frameSwitchEvent?.id
+            lastHandledRapidToken = rapidBrowseSettledToken
+        }
+        .onChange(of: frameSwitchEvent?.id) { _, newID in
+            guard let event = frameSwitchEvent,
+                  newID == event.id,
+                  newID != lastHandledSwitchID else { return }
+            lastHandledSwitchID = newID
+            runSwitchAnimation(for: event)
+        }
+        .onChange(of: rapidBrowseSettledToken) { _, newToken in
+            guard let newToken, newToken != lastHandledRapidToken else { return }
+            lastHandledRapidToken = newToken
+            runRapidSettleCueDrop()
+        }
+        .onChange(of: isHiddenForTweezersFlight) { _, hidden in
+            // Guard `!ghostAboveCarrier` so an interrupting `.step`/`.rapid` mid-flight is never clobbered
+            guard !hidden, !ghostAboveCarrier else { return }
+            transitionGen &+= 1
+            let gen = transitionGen
+            transitionTask?.cancel()
+            isTransitionSettled = true
+            withAnimation(.easeOut(duration: 0.10)) {
+                outgoingOpacity = 0.0
+            }
+            transitionTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 110_000_000)
+                guard !Task.isCancelled, transitionGen == gen else { return }
+                var clearTx = Transaction()
+                clearTx.disablesAnimations = true
+                withTransaction(clearTx) {
+                    outgoingGhost = nil
+                    outgoingOffset = .zero
+                    ghostAboveCarrier = true
+                }
+                transitionTask = nil
+            }
+        }
+        .onDisappear {
+            transitionTask?.cancel()
+            transitionTask = nil
+        }
+    }
+
+    @ViewBuilder
+    private func ghostLayer(geo: GeometryProxy) -> some View {
+        if let ghost = outgoingGhost, outgoingOpacity > 0.001 {
+            let ghostAspect = SlideCarrierMetrics.resolvePhotoAspect(image: ghost.image, item: ghost.item)
+            let ghostMetrics = SlideCarrierMetrics.compute(containerSize: geo.size, aspect: ghostAspect)
+            let ghostEdgeStyle = FilmEdgeStyle.resolve(
+                stock: ghost.filmStock,
+                item: ghost.item,
+                captureISO: ghost.captureISO
+            )
+
+            Perforated35mmSlideCarrier(
+                metrics: ghostMetrics,
+                edgeStyle: ghostEdgeStyle,
+                frameNumber: ghost.item?.frameNumber ?? item.frameNumber,
+                frameCode: ghost.item?.frameCode,
+                captureDate: ghost.captureDate,
+                lightSpillIntensity: lightSpillIntensity,
+                shadowRadius: SlideCarrierMetrics.restingShadowRadius,
+                shadowOpacity: SlideCarrierMetrics.restingShadowOpacity,
+                shadowY: SlideCarrierMetrics.restingShadowY
+            ) {
+                ZStack {
+                    Color.black
+                    Image(nsImage: ghost.image)
+                        .resizable()
+                        .interpolation(.high)
+                        .aspectRatio(contentMode: .fit)
+                        .opacity(ghost.item?.flag == .rejected ? 0.45 : 1.0)
+                }
+            }
+            .offset(outgoingOffset)
+            .opacity(outgoingOpacity)
+            .allowsHitTesting(false)
+        }
+    }
+
+    // MARK: - Interruptible Constant-Light Crossfade & 1pt Seat State Machine
+
+    private func snapAllToNeutral(settled: Bool) {
+        var tx = Transaction()
+        tx.disablesAnimations = true
+        withTransaction(tx) {
+            outgoingGhost = nil
+            outgoingOpacity = 0.0
+            outgoingOffset = .zero
+            ghostAboveCarrier = true
+            carrierSeatOffset = 0
+            cullFlashColor = nil
+            cullFlashOpacity = 0.0
+            isTransitionSettled = settled
+        }
+    }
+
+    private func runSwitchAnimation(for event: FrameSwitchEvent) {
+        transitionGen &+= 1
+        let gen = transitionGen
+        transitionTask?.cancel()
+        transitionTask = nil
+
+        switch event.kind {
+        case .instant, .rapid:
+            snapAllToNeutral(settled: event.kind == .instant)
+
+        case .step(let dir):
+            runCarrierCrossfade(
+                gen: gen,
+                drift: reduceMotion ? .zero : CGSize(width: -CGFloat(dir) * BlixMotion.slideParallaxPt, height: 0),
+                flashColor: nil
+            )
+
+        case .cullPick:
+            runCarrierCrossfade(
+                gen: gen,
+                drift: reduceMotion ? .zero : CGSize(width: 0, height: -BlixMotion.cullExitPt),
+                flashColor: BlixTheme.pickEmerald
+            )
+
+        case .cullReject:
+            runCarrierCrossfade(
+                gen: gen,
+                drift: reduceMotion ? .zero : CGSize(width: 0, height: BlixMotion.cullExitPt),
+                flashColor: BlixTheme.safelightCrimson
+            )
+
+        case .tweezers(let sourceFrame):
+            if reduceMotion || sourceFrame.isEmpty || !hasValidTweezersDest {
+                runCarrierCrossfade(gen: gen, drift: .zero, flashColor: nil)
+            } else {
+                runTweezersReceiveSequence(gen: gen)
+            }
+        }
+    }
+
+    private func runCarrierCrossfade(gen: Int, drift: CGSize, flashColor: Color?) {
+        let duration = reduceMotion ? BlixMotion.reducedCrossfadeDuration : BlixMotion.slideCrossfadeDuration
+
+        var snapTx = Transaction()
+        snapTx.disablesAnimations = true
+        withTransaction(snapTx) {
+            ghostAboveCarrier = true
+            outgoingGhost = outgoingSlide
+            outgoingOpacity = outgoingSlide != nil ? 1.0 : 0.0
+            outgoingOffset = .zero
+            carrierSeatOffset = 0
+            cullFlashColor = flashColor
+            cullFlashOpacity = flashColor != nil ? 0.92 : 0.0
+            isTransitionSettled = false
+        }
+
+        withAnimation(.easeOut(duration: duration)) {
+            outgoingOpacity = 0.0
+            outgoingOffset = drift
+        }
+        if flashColor != nil {
+            withAnimation(.easeOut(duration: 0.10).delay(0.04)) {
+                cullFlashOpacity = 0.0
+            }
+        }
+
+        transitionTask = Task { @MainActor in
+            let sleepNs = UInt64(duration * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: sleepNs)
+            guard !Task.isCancelled, transitionGen == gen else { return }
+
+            var clearTx = Transaction()
+            clearTx.disablesAnimations = true
+            withTransaction(clearTx) {
+                outgoingGhost = nil
+                outgoingOffset = .zero
+                cullFlashColor = nil
+                cullFlashOpacity = 0.0
+                isTransitionSettled = true
+            }
+
+            if !reduceMotion {
+                await runSeat(gen: gen)
+            }
+            if transitionGen == gen {
+                transitionTask = nil
+            }
+        }
+    }
+
+    @MainActor
+    private func runSeat(gen: Int) async {
+        guard !Task.isCancelled, transitionGen == gen else { return }
+        withAnimation(BlixMotion.slideSeatDown) {
+            carrierSeatOffset = BlixMotion.slideSeatDepthPt
+        }
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        guard !Task.isCancelled, transitionGen == gen else { return }
+        withAnimation(BlixMotion.cueDrop) {
+            carrierSeatOffset = 0
+        }
+    }
+
+    /// Tier 3 Tweezers reception: keeps outgoing 35mm carrier 100% solid underneath during flight;
+    /// incoming reveal and 100ms edge cleanup happen atomically in `.onChange(of: isHiddenForTweezersFlight)`.
+    private func runTweezersReceiveSequence(gen: Int) {
+        var snapTx = Transaction()
+        snapTx.disablesAnimations = true
+        withTransaction(snapTx) {
+            isTransitionSettled = false
+            ghostAboveCarrier = false
+            outgoingGhost = outgoingSlide
+            outgoingOpacity = outgoingSlide != nil ? 1.0 : 0.0
+            outgoingOffset = .zero
+            carrierSeatOffset = 0
+            cullFlashColor = nil
+            cullFlashOpacity = 0.0
+        }
+    }
+
+    /// Tier 2 Rapid Browse closing landing: crisp 1pt mechanical seat confirmation.
+    private func runRapidSettleCueDrop() {
+        transitionGen &+= 1
+        let gen = transitionGen
+        transitionTask?.cancel()
+        transitionTask = nil
+
+        snapAllToNeutral(settled: true)
+        if !reduceMotion {
+            transitionTask = Task { @MainActor in
+                await runSeat(gen: gen)
+                if transitionGen == gen {
+                    transitionTask = nil
+                }
+            }
+        }
+    }
+
+    private func centerPhotoWindow(width: CGFloat, height: CGFloat) -> some View {
+        ZStack {
+            Color.black
+            if let displayImg = baseDisplayImage {
+                LightTableLoupeView(
+                    displayImage: displayImg,
+                    loupeSourceImage: loupeSourceImage,
+                    isTransitionSettled: isTransitionSettled,
+                    isRejected: item.flag == .rejected,
+                    isLoupeActive: isLoupeActive,
+                    magnification: magnification,
+                    castsLightboxShadow: true
+                )
+            } else {
+                ProgressView()
+            }
+        }
+        .frame(width: width, height: height)
+        .modifier(
+            OptionalMatchedGeometry(
+                id: "blix-grid-lightbox-\(item.url.path)",
+                namespace: gridLightboxNamespace,
+                isSource: true,
+                enabled: !reduceMotion
+            )
+        )
+        .modifier(
+            OptionalMatchedGeometry(
+                id: "blix-active-frame-\(item.url.path)",
+                namespace: workspaceTransitionNamespace,
+                isSource: true,
+                enabled: !reduceMotion
+            )
+        )
+    }
+}
+
+/// Crisp vector right-pointing 35mm film rebate index triangle (replaces misaligned Unicode `▸`).
+private struct RebateTriangle: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        path.move(to: CGPoint(x: rect.minX, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.midY))
+        path.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
+        path.closeSubpath()
+        return path
+    }
+}
+
+// MARK: - Tier 3 Filmstrip Tweezers 3-Phase Placement Overlay (§3.2 ③, 400ms)
+
+/// Crisp 400ms 3-phase physical placement from the clicked filmstrip thumbnail onto the lightbox glass
+/// under constant illumination (scale strictly `<= 1.0`, tilt `<= 1.0°`, rebate visible from frame 0,
+/// zero blur, zero tweezers tips):
+/// - Phase 1 (`0.00–0.15`, 60ms): Lift `-6pt`, tilt `0 → 1.0°`, shadow separation.
+/// - Phase 2 (`0.15–0.70`, 220ms): Quad Bezier carry `lift → ctrl → end`, scale `startScale → 1.0`, tilt `1.0° → 0°`.
+/// - Phase 3 (`0.70–1.00`, 120ms): Straight glass placement at `end`, `scale = 1.0`, `tilt = 0°`, shadow `24/14/0.52 → 10/4/0.35`.
+private struct TweezersFlightOverlay: View, Animatable {
+    var progress: CGFloat
+    let image: NSImage
+    let sourceFrame: CGRect
+    let destFrame: CGRect
+    let isLightTableLit: Bool
+    let isRejected: Bool
+    let item: FilmFrame?
+    let filmStock: CuratedFilmStock?
+    let captureDate: String?
+    let captureISO: Int?
+    let lightSpillIntensity: Double
+
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    private static func easeOut(_ u: CGFloat) -> CGFloat {
+        let x = max(0, min(1, u))
+        let inv = 1 - x
+        return 1 - inv * inv
+    }
+
+    private static func easeInOut(_ u: CGFloat) -> CGFloat {
+        let x = max(0, min(1, u))
+        return 0.5 - 0.5 * cos(x * .pi)
+    }
+
+    private struct Kinematics {
+        let cx: CGFloat
+        let cy: CGFloat
+        let carrierScale: CGFloat
+        let tiltDeg: Double
+        let shadowRadius: CGFloat
+        let shadowY: CGFloat
+        let shadowOpacity: Double
+    }
+
+    private func computeKinematics(t: CGFloat, destMetrics: SlideCarrierMetrics) -> Kinematics {
+        let refWidth = isLightTableLit ? destMetrics.photoW : destFrame.width
+        let startScale = max(0.06, min(0.6, sourceFrame.width / max(1, refWidth)))
+        let maxTilt = BlixMotion.tweezersMaxTiltDeg
+
+        let src = CGPoint(x: sourceFrame.midX, y: sourceFrame.midY)
+        let lift = CGPoint(x: src.x, y: src.y - 6)
+        let end = CGPoint(x: destFrame.midX, y: destFrame.midY)
+        let ctrl = CGPoint(x: lift.x * 0.4 + end.x * 0.6, y: min(lift.y, end.y) - 24)
+
+        let cx: CGFloat
+        let cy: CGFloat
+        let carrierScale: CGFloat
+        let tiltDeg: Double
+        let shadowRadius: CGFloat
+        let shadowY: CGFloat
+        let shadowOpacity: Double
+
+        if t < 0.15 {
+            // Phase 1 (0–60ms): Lift off filmstrip
+            let e = Self.easeOut(t / 0.15)
+            cx = src.x
+            cy = src.y - 6 * e
+            carrierScale = startScale
+            tiltDeg = maxTilt * Double(e)
+            shadowRadius = 4 + 8 * e
+            shadowY = 2 + 6 * e
+            shadowOpacity = 0.30 + 0.12 * Double(e)
+        } else if t < 0.70 {
+            // Phase 2 (60–280ms): Quad Bezier carry arc lift -> ctrl -> end, scale strictly <= 1.0, tilt -> 0
+            let e = Self.easeInOut((t - 0.15) / 0.55)
+            let inv = 1 - e
+            cx = inv * inv * lift.x + 2 * inv * e * ctrl.x + e * e * end.x
+            cy = inv * inv * lift.y + 2 * inv * e * ctrl.y + e * e * end.y
+            carrierScale = startScale + (1.0 - startScale) * e
+            tiltDeg = maxTilt * Double(1 - e)
+            shadowRadius = 12 + 12 * e
+            shadowY = 8 + 6 * e
+            shadowOpacity = 0.42 + 0.10 * Double(e)
+        } else {
+            // Phase 3 (280–400ms): Straight glass placement at exact resting geometry & shadow
+            let e = Self.easeOut((t - 0.70) / 0.30)
+            cx = end.x
+            cy = end.y
+            carrierScale = 1.0
+            tiltDeg = 0
+            shadowRadius = 24 - 14 * e
+            shadowY = 14 - 10 * e
+            shadowOpacity = 0.52 - 0.17 * Double(e)
+        }
+
+        return Kinematics(
+            cx: cx,
+            cy: cy,
+            carrierScale: carrierScale,
+            tiltDeg: tiltDeg,
+            shadowRadius: shadowRadius,
+            shadowY: shadowY,
+            shadowOpacity: shadowOpacity
+        )
+    }
+
+    var body: some View {
+        let t = max(0, min(1, progress))
+        let destMetrics = SlideCarrierMetrics.fromCarrierSize(destFrame.size)
+        let k = computeKinematics(t: t, destMetrics: destMetrics)
+        let edgeStyle = FilmEdgeStyle.resolve(stock: filmStock, item: item, captureISO: captureISO)
+        let spillFrac = t >= 0.70 ? Double(Self.easeOut((t - 0.70) / 0.30)) : 0.0
+        let shadowScaleComp = max(0.45, k.carrierScale)
+
+        Group {
+            if isLightTableLit {
+                Perforated35mmSlideCarrier(
+                    metrics: destMetrics,
+                    edgeStyle: edgeStyle,
+                    frameNumber: item?.frameNumber ?? 1,
+                    frameCode: item?.frameCode,
+                    captureDate: captureDate,
+                    lightSpillIntensity: lightSpillIntensity * spillFrac,
+                    shadowRadius: k.shadowRadius / shadowScaleComp,
+                    shadowOpacity: k.shadowOpacity,
+                    shadowY: k.shadowY / shadowScaleComp,
+                    rebateOpacity: 1.0
+                ) {
+                    ZStack {
+                        Color.black
+                        Image(nsImage: image)
+                            .resizable()
+                            .interpolation(.high)
+                            .aspectRatio(contentMode: .fit)
+                            .opacity(isRejected ? 0.45 : 1.0)
+                    }
+                }
+            } else {
+                ZStack {
+                    BlixTheme.obsidianBg
+                    Image(nsImage: image)
+                        .resizable()
+                        .interpolation(.high)
+                        .aspectRatio(contentMode: .fit)
+                        .opacity(isRejected ? 0.45 : 1.0)
+                }
+                .frame(width: max(1, destFrame.width), height: max(1, destFrame.height))
+                .clipShape(RoundedRectangle(cornerRadius: BlixTheme.radiusTight))
+                .overlay(
+                    RoundedRectangle(cornerRadius: BlixTheme.radiusTight)
+                        .stroke(
+                            Color.white.opacity(0.08 * (1.0 - spillFrac)),
+                            lineWidth: 0.75
+                        )
+                )
+                .shadow(
+                    color: .black.opacity(k.shadowOpacity),
+                    radius: k.shadowRadius / shadowScaleComp,
+                    y: k.shadowY / shadowScaleComp
+                )
+            }
+        }
+        .scaleEffect(k.carrierScale)
+        .rotationEffect(.degrees(k.tiltDeg))
+        .position(x: k.cx, y: k.cy)
+        .allowsHitTesting(false)
+    }
+}
+
+// MARK: - Machined Optical Loupe with Inertial Follow & Rotating Bezel (§3.4)
 
 private struct LightTableLoupeView: View {
-    let image: NSImage
+    let displayImage: NSImage
+    var loupeSourceImage: NSImage? = nil
+    var isTransitionSettled: Bool = true
     let isRejected: Bool
     let isLoupeActive: Bool
     let magnification: LoupeMagnification
-    let isLightTableLit: Bool
+    let castsLightboxShadow: Bool
+    var loupeDiameter: CGFloat = 236
     var syncedNormalizedPoint: Binding<CGPoint?>? = nil
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hoverPoint: CGPoint?
-
-    private let loupeDiameter: CGFloat = 236
+    @State private var hasPreviousPoint = false
 
     var body: some View {
         GeometryReader { geo in
             let containerSize = geo.size
-            let mountPad: CGFloat = isLightTableLit ? 12 : 0
-            let availableSize = CGSize(
-                width: max(1, containerSize.width - mountPad * 2),
-                height: max(1, containerSize.height - mountPad * 2)
-            )
-            let fittedSize = fittedImageSize(for: image.size, in: availableSize)
+            let fittedSize = fittedImageSize(for: displayImage.size, in: containerSize)
             let imageOrigin = CGPoint(
                 x: (containerSize.width - fittedSize.width) * 0.5,
                 y: (containerSize.height - fittedSize.height) * 0.5
@@ -1466,90 +3342,47 @@ private struct LightTableLoupeView: View {
             }()
 
             ZStack {
-                Image(nsImage: image)
+                // Base aperture ALWAYS renders the fast screen-res preview (<1ms upload, zero 182 MB main-thread hitch)
+                Image(nsImage: displayImage)
                     .resizable()
                     .interpolation(.high)
                     .aspectRatio(contentMode: .fit)
                     .frame(width: fittedSize.width, height: fittedSize.height)
-                    .padding(mountPad)
-                    .background(
-                        isLightTableLit
-                            ? RoundedRectangle(cornerRadius: 6)
-                                .fill(Color(red: 0.078, green: 0.078, blue: 0.090))
-                                .shadow(color: .black.opacity(0.38), radius: 14, y: 5)
-                            : nil
-                    )
                     .opacity(isRejected ? 0.45 : 1.0)
 
-                if isLoupeActive, let pt = activePoint, imageRect.insetBy(dx: -1, dy: -1).contains(pt) {
-                    let mag = magnification.factor
-                    let relX = max(0, min(fittedSize.width, pt.x - imageOrigin.x))
-                    let relY = max(0, min(fittedSize.height, pt.y - imageOrigin.y))
-                    let lensSize = loupeDiameter - 12
-
-                    ZStack {
-                        // Zoomed optical glass interior: zero-copy CGImage sub-rect crop for razor-sharp
-                        // 1:1 sensor detail at 2x/4x/8x without allocating massive full-image backing layers.
-                        ZStack {
-                            (isLightTableLit ? Color(red: 0.078, green: 0.078, blue: 0.090) : BlixTheme.obsidianBg)
-                            loupeLensContent(
-                                fittedSize: fittedSize,
-                                relX: relX,
-                                relY: relY,
-                                mag: mag,
-                                lensSize: lensSize
-                            )
-                            .opacity(isRejected ? 0.45 : 1.0)
-                        }
-                        .frame(width: lensSize, height: lensSize)
-                        .clipShape(Circle())
-                        .overlay(
-                            Circle()
-                                .stroke(
-                                    RadialGradient(
-                                        colors: [.clear, .black.opacity(0.24)],
-                                        center: .center,
-                                        startRadius: lensSize * 0.35,
-                                        endRadius: lensSize * 0.5
-                                    ),
-                                    lineWidth: 16
-                                )
-                                .clipShape(Circle())
-                        )
-
-                        // Matte anodized black-aluminum barrel ring
-                        Circle()
-                            .stroke(Color(red: 0.078, green: 0.078, blue: 0.090), lineWidth: 6.5)
-                            .frame(width: loupeDiameter - 6.5, height: loupeDiameter - 6.5)
-                            .overlay(
-                                Circle()
-                                    .stroke(Color.white.opacity(0.11), lineWidth: 0.75)
-                                    .frame(width: loupeDiameter, height: loupeDiameter)
-                            )
-                            .overlay(
-                                Circle()
-                                    .stroke(BlixTheme.safelightAmber.opacity(0.28), lineWidth: 0.75)
-                                    .frame(width: lensSize, height: lensSize)
-                            )
-
-                        // Bottom barrel magnification engraving
-                        Text(magnification.label)
-                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(BlixTheme.safelightAmber)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1.5)
-                            .background(Color(red: 0.078, green: 0.078, blue: 0.090), in: Capsule())
-                            .overlay(Capsule().stroke(Color.white.opacity(0.10), lineWidth: 0.75))
-                            .offset(y: loupeDiameter * 0.5 - 1)
+                // Optical Loupe crops 1:1 sensor pixels strictly from `loupeSourceImage` (45MP HQ when available)
+                if isLoupeActive,
+                   isTransitionSettled,
+                   let pt = activePoint,
+                   imageRect.insetBy(dx: -1, dy: -1).contains(pt) {
+                    InertialLoupeOverlay(
+                        point: pt,
+                        image: loupeSourceImage ?? displayImage,
+                        imageOrigin: imageOrigin,
+                        fittedSize: fittedSize,
+                        isRejected: isRejected,
+                        magnification: magnification,
+                        castsLightboxShadow: castsLightboxShadow,
+                        loupeDiameter: loupeDiameter,
+                        reduceMotion: reduceMotion
+                    )
+                    .animation(
+                        (!reduceMotion && hasPreviousPoint)
+                            ? .interactiveSpring(response: 0.055, dampingFraction: 0.95)
+                            : nil,
+                        value: pt
+                    )
+                    .onAppear {
+                        hasPreviousPoint = true
                     }
-                    .shadow(color: .black.opacity(0.65), radius: 14, y: 5)
-                    .position(pt)
-                    .allowsHitTesting(false)
+                    .onDisappear {
+                        hasPreviousPoint = false
+                    }
                 }
             }
             .frame(width: containerSize.width, height: containerSize.height)
-            .clipped()
             .contentShape(Rectangle())
+            .blixCursor(.crosshair, isEnabled: isLoupeActive)
             .onContinuousHover { phase in
                 switch phase {
                 case .active(let location):
@@ -1566,10 +3399,181 @@ private struct LightTableLoupeView: View {
                     }
                 case .ended:
                     hoverPoint = nil
+                    hasPreviousPoint = false
                     syncedNormalizedPoint?.wrappedValue = nil
                 }
             }
         }
+    }
+
+    private func fittedImageSize(for imgSize: CGSize, in container: CGSize) -> CGSize {
+        guard imgSize.width > 0, imgSize.height > 0, container.width > 0, container.height > 0 else {
+            return container
+        }
+        let scale = min(container.width / imgSize.width, container.height / imgSize.height)
+        return CGSize(width: imgSize.width * scale, height: imgSize.height * scale)
+    }
+}
+
+/// Animatable optical loupe lens + machined anodized metal barrel keeping pointer inertial follow lag
+/// (1–2 frames) 100% locked between the barrel position and the zero-copy `CGImage.cropping(to:)` glass interior.
+private struct InertialLoupeOverlay: View, Animatable {
+    var point: CGPoint
+    let image: NSImage
+    let imageOrigin: CGPoint
+    let fittedSize: CGSize
+    let isRejected: Bool
+    let magnification: LoupeMagnification
+    let castsLightboxShadow: Bool
+    let loupeDiameter: CGFloat
+    let reduceMotion: Bool
+
+    var animatableData: AnimatablePair<CGFloat, CGFloat> {
+        get { AnimatablePair(point.x, point.y) }
+        set { point = CGPoint(x: newValue.first, y: newValue.second) }
+    }
+
+    private var bezelRotationDegrees: Double {
+        switch magnification {
+        case .x2: return -34.0
+        case .x4: return 0.0
+        case .x8: return 34.0
+        }
+    }
+
+    private func markingAngleDegrees(for mag: LoupeMagnification) -> Double {
+        switch mag {
+        case .x2: return -34.0
+        case .x4: return 0.0
+        case .x8: return 34.0
+        }
+    }
+
+    var body: some View {
+        let mag = magnification.factor
+        let relX = max(0, min(fittedSize.width, point.x - imageOrigin.x))
+        let relY = max(0, min(fittedSize.height, point.y - imageOrigin.y))
+        let barrelWidth: CGFloat = max(13, min(16, loupeDiameter * 0.068))
+        let lensSize = max(64, loupeDiameter - barrelWidth * 2)
+        let textRadius = (loupeDiameter - barrelWidth) * 0.5
+
+        ZStack {
+            // Offset soft barrel shadow cast onto the illuminated film plane when backlight is ON
+            if castsLightboxShadow {
+                Circle()
+                    .fill(Color.black.opacity(0.36))
+                    .frame(width: loupeDiameter + 4, height: loupeDiameter + 4)
+                    .blur(radius: 14)
+                    .offset(x: 9, y: 13)
+            }
+
+            // Zoomed optical glass interior via zero-copy CGImage sub-rect crop
+            ZStack {
+                (castsLightboxShadow ? Color(white: 0.075) : BlixTheme.obsidianBg)
+
+                loupeLensContent(
+                    fittedSize: fittedSize,
+                    relX: relX,
+                    relY: relY,
+                    mag: mag,
+                    lensSize: lensSize
+                )
+                .opacity(isRejected ? 0.45 : 1.0)
+
+                // Delicate optical rim chromatic aberration hint along inner glass edge
+                Circle()
+                    .stroke(Color(red: 1.0, green: 0.35, blue: 0.25).opacity(0.22), lineWidth: 0.85)
+                    .frame(width: lensSize - 1, height: lensSize - 1)
+                    .offset(x: 0.6, y: -0.4)
+
+                Circle()
+                    .stroke(Color(red: 0.28, green: 0.72, blue: 1.0).opacity(0.22), lineWidth: 0.85)
+                    .frame(width: lensSize - 1, height: lensSize - 1)
+                    .offset(x: -0.6, y: 0.4)
+
+                // Subtle inner barrel wall shadow
+                Circle()
+                    .stroke(
+                        RadialGradient(
+                            colors: [.clear, .black.opacity(0.32)],
+                            center: .center,
+                            startRadius: lensSize * 0.36,
+                            endRadius: lensSize * 0.50
+                        ),
+                        lineWidth: 16
+                    )
+            }
+            .frame(width: lensSize, height: lensSize)
+            .clipShape(Circle())
+
+            // Machined anodized matte metal barrel (#1A1A1A)
+            Circle()
+                .stroke(Color(white: 0.102), lineWidth: barrelWidth)
+                .frame(width: loupeDiameter - barrelWidth, height: loupeDiameter - barrelWidth)
+                // Crisp outer hairline bevel
+                .overlay(
+                    Circle()
+                        .stroke(Color.white.opacity(0.11), lineWidth: 0.75)
+                        .frame(width: loupeDiameter, height: loupeDiameter)
+                )
+                // Crisp 1px inner rim highlight along glass/barrel junction
+                .overlay(
+                    Circle()
+                        .stroke(Color.white.opacity(0.22), lineWidth: 1.0)
+                        .frame(width: lensSize, height: lensSize)
+                )
+
+            // Rotating machined bezel markings (2× / 4× / 8×) + subtle radial knurl ticks
+            ZStack {
+                Canvas { ctx, size in
+                    let cx = size.width * 0.5
+                    let cy = size.height * 0.5
+                    let outerR = loupeDiameter * 0.5 - 1.2
+                    let innerR = outerR - 3.0
+                    var p = Path()
+                    for deg in stride(from: 0, to: 360, by: 15) {
+                        let rad = CGFloat(deg) * .pi / 180.0
+                        p.move(to: CGPoint(x: cx + cos(rad) * innerR, y: cy + sin(rad) * innerR))
+                        p.addLine(to: CGPoint(x: cx + cos(rad) * outerR, y: cy + sin(rad) * outerR))
+                    }
+                    ctx.stroke(p, with: .color(Color.white.opacity(0.09)), lineWidth: 0.75)
+                }
+                .frame(width: loupeDiameter, height: loupeDiameter)
+
+                ForEach(LoupeMagnification.allCases) { magStop in
+                    let angleDeg = markingAngleDegrees(for: magStop)
+                    let rad = angleDeg * .pi / 180.0
+                    let isSelected = (magStop == magnification)
+                    Text(magStop.label)
+                        .blixEngraving(size: 10, tracking: 0.3)
+                        .foregroundStyle(isSelected ? BlixTheme.paperIvory : BlixTheme.warmStone.opacity(0.65))
+                        .rotationEffect(.degrees(-angleDeg))
+                        .offset(
+                            x: CGFloat(sin(rad)) * textRadius,
+                            y: CGFloat(cos(rad)) * textRadius
+                        )
+                }
+            }
+            .rotationEffect(.degrees(bezelRotationDegrees))
+            .animation(
+                BlixMotion.resolve(BlixMotion.detent, reduceMotion: reduceMotion),
+                value: magnification
+            )
+
+            // Fixed 6-o'clock engraved index pip marking the active magnification stop
+            Rectangle()
+                .fill(BlixTheme.paperIvory.opacity(0.92))
+                .frame(width: 1.5, height: 4)
+                .offset(y: loupeDiameter * 0.5 - 2)
+        }
+        .shadow(
+            color: .black.opacity(castsLightboxShadow ? 0.42 : 0.65),
+            radius: castsLightboxShadow ? 6 : 14,
+            x: castsLightboxShadow ? 2 : 0,
+            y: castsLightboxShadow ? 4 : 5
+        )
+        .position(point)
+        .allowsHitTesting(false)
     }
 
     @ViewBuilder
@@ -1627,15 +3631,9 @@ private struct LightTableLoupeView: View {
                 )
         }
     }
-
-    private func fittedImageSize(for imgSize: CGSize, in container: CGSize) -> CGSize {
-        guard imgSize.width > 0, imgSize.height > 0, container.width > 0, container.height > 0 else {
-            return container
-        }
-        let scale = min(container.width / imgSize.width, container.height / imgSize.height)
-        return CGSize(width: imgSize.width * scale, height: imgSize.height * scale)
-    }
 }
+
+// MARK: - Loupe Scroll/Pinch Gesture Overlay
 
 /// Transparent pass-through overlay that captures trackpad pinch (`magnify`) and mouse wheel / vertical
 /// trackpad scroll events over the Light Table canvas to step Optical Loupe magnification without
@@ -1776,404 +3774,6 @@ private struct LoupeZoomGestureOverlay: NSViewRepresentable {
     }
 }
 
-// MARK: - Translucent 35mm Sprocket Bar & Continuous Film Transport
-
-private struct LightTableSprocketBar: View {
-    var holeWidth: CGFloat = 11
-    var holeHeight: CGFloat = 15
-    var spacing: CGFloat = 15
-    var cornerRadius: CGFloat = 3
-
-    var body: some View {
-        GeometryReader { geo in
-            let step = holeWidth + spacing
-            let count = max(1, Int(geo.size.width / step) + 2)
-            HStack(spacing: spacing) {
-                ForEach(0..<count, id: \.self) { _ in
-                    RoundedRectangle(cornerRadius: cornerRadius)
-                        .fill(
-                            LinearGradient(
-                                colors: [
-                                    Color(red: 0.81, green: 0.79, blue: 0.75),
-                                    Color(red: 0.72, green: 0.70, blue: 0.66)
-                                ],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
-                        )
-                        .frame(width: holeWidth, height: holeHeight)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: cornerRadius)
-                                .stroke(Color.black.opacity(0.55), lineWidth: 0.9)
-                        )
-                }
-            }
-            .frame(width: geo.size.width, height: geo.size.height, alignment: .leading)
-            .clipped()
-        }
-        .frame(height: holeHeight + 4)
-    }
-}
-
-private struct SingleSlideLightTableView: View {
-    let item: FilmFrame
-    let image: NSImage?
-    let filmStock: CuratedFilmStock?
-    let captureDate: String?
-    let captureISO: Int?
-    let isLoupeActive: Bool
-    let magnification: LoupeMagnification
-    let navigationDirection: Int
-    let transitionToken: Int
-
-    @State private var transportOffset: CGFloat = 0
-    @State private var lastTransitionTime: Date = .distantPast
-
-    private var frameNum: String {
-        String(format: "%02d", item.frameNumber)
-    }
-
-    private var edgeStyle: (primary: String, secondary: String, ink: Color) {
-        guard let stock = filmStock else {
-            return (
-                "BLIX SAFETY FILM",
-                item.rawRebateStamp(iso: captureISO),
-                Color(red: 0.90, green: 0.62, blue: 0.22).opacity(0.92)
-            )
-        }
-
-        let cleanModel = stripBrandPrefix(stock.name, brand: stock.brand).uppercased()
-        let isBW = stock.category == .blackAndWhite
-        let silverInk = Color(red: 0.84, green: 0.83, blue: 0.79).opacity(0.90)
-
-        switch stock.brand.lowercased() {
-        case "blix":
-            return (
-                "BLIX  \(cleanModel)",
-                "STANDARD  \(stock.code)",
-                Color(red: 0.90, green: 0.62, blue: 0.22).opacity(0.92)
-            )
-        case "kodak":
-            return (
-                "KODAK \(cleanModel)",
-                "SAFETY FILM  \(stock.code)",
-                isBW ? silverInk : Color(red: 0.93, green: 0.67, blue: 0.22).opacity(0.94)
-            )
-        case "fuji":
-            return (
-                "FUJIFILM  \(cleanModel)",
-                stock.code,
-                isBW ? silverInk : Color(red: 0.90, green: 0.72, blue: 0.28).opacity(0.92)
-            )
-        case "ilford":
-            return (
-                "ILFORD  \(cleanModel)",
-                "PAN  \(stock.code)",
-                silverInk
-            )
-        case "agfa":
-            return (
-                "AGFAPHOTO  \(cleanModel)",
-                stock.code,
-                isBW ? silverInk : Color(red: 0.88, green: 0.50, blue: 0.28).opacity(0.92)
-            )
-        case "polaroid":
-            return (
-                "POLAROID  \(cleanModel)",
-                stock.code,
-                Color(red: 0.85, green: 0.84, blue: 0.81).opacity(0.88)
-            )
-        case "rollei":
-            return (
-                "ROLLEI  \(cleanModel)",
-                stock.code,
-                silverInk
-            )
-        case "lomography":
-            return (
-                "LOMOGRAPHY  \(cleanModel)",
-                stock.code,
-                isBW ? silverInk : Color(red: 0.91, green: 0.60, blue: 0.26).opacity(0.92)
-            )
-        default:
-            return (
-                cleanModel,
-                stock.code,
-                Color(red: 0.90, green: 0.62, blue: 0.22).opacity(0.92)
-            )
-        }
-    }
-
-    private func stripBrandPrefix(_ name: String, brand: String) -> String {
-        let lowerName = name.lowercased()
-        let lowerBrand = brand.lowercased()
-        if lowerName.hasPrefix(lowerBrand + " ") {
-            return String(name.dropFirst(brand.count + 1))
-        }
-        return name
-    }
-
-    private var edgeInk: Color {
-        edgeStyle.ink
-    }
-
-    var body: some View {
-        GeometryReader { geo in
-            let padV: CGFloat = 14
-            let padH: CGFloat = 22
-            let rebateThickness: CGFloat = 44
-            let endBorder: CGFloat = 10
-
-            let imgAspect: CGFloat = {
-                if let img = image, img.size.width > 0, img.size.height > 0 {
-                    return img.size.width / img.size.height
-                }
-                return 1.5
-            }()
-            let isPortrait = imgAspect < 0.98
-
-            let maxImgW = max(160, geo.size.width - padH * 2 - (isPortrait ? rebateThickness * 2 : endBorder * 2))
-            let maxImgH = max(140, geo.size.height - padV * 2 - (isPortrait ? endBorder * 2 : rebateThickness * 2))
-
-            let fitScale = min(maxImgW / imgAspect, maxImgH)
-            let photoW = fitScale * imgAspect
-            let photoH = fitScale
-
-            ZStack {
-                Group {
-                    if isPortrait {
-                        portraitSlide(
-                            photoW: photoW,
-                            photoH: photoH,
-                            endBorder: endBorder,
-                            rebateWidth: rebateThickness
-                        )
-                    } else {
-                        landscapeSlide(
-                            photoW: photoW,
-                            photoH: photoH,
-                            sideBorder: endBorder
-                        )
-                    }
-                }
-                .background(Color(red: 0.055, green: 0.055, blue: 0.062))
-                .clipShape(RoundedRectangle(cornerRadius: 2))
-                .shadow(color: .black.opacity(0.45), radius: 18, y: 7)
-                .offset(x: transportOffset)
-                .onChange(of: transitionToken) { _, _ in
-                    let now = Date()
-                    let dt = now.timeIntervalSince(lastTransitionTime)
-                    lastTransitionTime = now
-                    if dt > 0.16 {
-                        transportOffset = CGFloat(navigationDirection) * 48
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                            transportOffset = 0
-                        }
-                    } else {
-                        transportOffset = 0
-                    }
-                }
-            }
-            .frame(width: geo.size.width, height: geo.size.height)
-            .clipped()
-        }
-    }
-
-    private func landscapeSlide(photoW: CGFloat, photoH: CGFloat, sideBorder: CGFloat) -> some View {
-        let totalW = photoW + sideBorder * 2
-        let holeCount = max(6, min(9, Int((totalW / 76.0).rounded())))
-
-        return VStack(spacing: 0) {
-            HStack {
-                Text(edgeStyle.primary)
-                    .font(.system(size: 9, weight: .bold, design: .monospaced))
-                    .tracking(1.4)
-                    .lineLimit(1)
-                Spacer()
-                Text(edgeStyle.secondary)
-                    .font(.system(size: 9, weight: .bold, design: .monospaced))
-                    .tracking(1.2)
-                    .lineLimit(1)
-            }
-            .foregroundStyle(edgeInk)
-            .padding(.horizontal, 14)
-            .padding(.top, 5)
-            .padding(.bottom, 4)
-
-            SingleFrameSprocketRow(count: holeCount, holeWidth: 14, holeHeight: 20, cornerRadius: 4, isVertical: false)
-                .padding(.horizontal, 14)
-                .padding(.bottom, 7)
-
-            photoWindow(width: photoW, height: photoH)
-                .padding(.horizontal, sideBorder)
-
-            SingleFrameSprocketRow(count: holeCount, holeWidth: 14, holeHeight: 20, cornerRadius: 4, isVertical: false)
-                .padding(.horizontal, 14)
-                .padding(.top, 7)
-                .padding(.bottom, 4)
-
-            HStack(spacing: 16) {
-                frameMarker(frameNum)
-                frameMarker(item.frameCode)
-                Spacer()
-                if let date = captureDate {
-                    QuartzDateStampView(dateString: date)
-                }
-            }
-            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-            .foregroundStyle(edgeInk)
-            .padding(.horizontal, 14)
-            .padding(.bottom, 5)
-        }
-        .frame(width: totalW)
-    }
-
-    private func portraitSlide(photoW: CGFloat, photoH: CGFloat, endBorder: CGFloat, rebateWidth: CGFloat) -> some View {
-        let totalH = photoH + endBorder * 2
-        let holeCount = max(6, min(9, Int((totalH / 76.0).rounded())))
-
-        return HStack(spacing: 0) {
-            // Left vertical edge: rotated lettering + vertical column of horizontal 35mm sprockets
-            HStack(spacing: 0) {
-                rotatedEdgeStrip(height: max(40, totalH - 24), angle: -90) {
-                    HStack {
-                        Text(edgeStyle.primary)
-                            .font(.system(size: 9, weight: .bold, design: .monospaced))
-                            .tracking(1.4)
-                            .lineLimit(1)
-                        Spacer()
-                        Text(edgeStyle.secondary)
-                            .font(.system(size: 9, weight: .bold, design: .monospaced))
-                            .tracking(1.2)
-                            .lineLimit(1)
-                    }
-                    .foregroundStyle(edgeInk)
-                }
-                .frame(width: 15, height: max(40, totalH - 24))
-                .padding(.leading, 4)
-
-                SingleFrameSprocketRow(count: holeCount, holeWidth: 20, holeHeight: 14, cornerRadius: 4, isVertical: true)
-                    .padding(.vertical, 14)
-                    .padding(.leading, 3)
-                    .padding(.trailing, 7)
-            }
-            .frame(width: rebateWidth, height: totalH)
-
-            photoWindow(width: photoW, height: photoH)
-                .padding(.vertical, endBorder)
-
-            // Right vertical edge: vertical column of sprockets + rotated frame numbers
-            HStack(spacing: 0) {
-                SingleFrameSprocketRow(count: holeCount, holeWidth: 20, holeHeight: 14, cornerRadius: 4, isVertical: true)
-                    .padding(.vertical, 14)
-                    .padding(.leading, 7)
-                    .padding(.trailing, 3)
-
-                rotatedEdgeStrip(height: max(40, totalH - 24), angle: 90) {
-                    HStack(spacing: 14) {
-                        frameMarker(frameNum)
-                        frameMarker(item.frameCode)
-                        Spacer()
-                        if let date = captureDate {
-                            QuartzDateStampView(dateString: date)
-                        }
-                    }
-                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                    .foregroundStyle(edgeInk)
-                }
-                .frame(width: 15, height: max(40, totalH - 24))
-                .padding(.trailing, 4)
-            }
-            .frame(width: rebateWidth, height: totalH)
-        }
-        .frame(height: totalH)
-    }
-
-    private func photoWindow(width: CGFloat, height: CGFloat) -> some View {
-        ZStack {
-            Color.black
-            if let img = image {
-                LightTableLoupeView(
-                    image: img,
-                    isRejected: item.flag == .rejected,
-                    isLoupeActive: isLoupeActive,
-                    magnification: magnification,
-                    isLightTableLit: false
-                )
-            } else {
-                ProgressView()
-            }
-        }
-        .frame(width: width, height: height)
-    }
-
-    private func frameMarker(_ label: String) -> some View {
-        HStack(spacing: 4) {
-            Text("▸")
-            Text(label)
-            RoundedRectangle(cornerRadius: 1)
-                .fill(edgeInk)
-                .frame(width: 7, height: 7)
-        }
-    }
-
-    private func rotatedEdgeStrip<Content: View>(height: CGFloat, angle: Double, @ViewBuilder content: () -> Content) -> some View {
-        content()
-            .frame(width: height, height: 15)
-            .rotationEffect(.degrees(angle))
-            .frame(width: 15, height: height)
-    }
-}
-
-private struct SingleFrameSprocketRow: View {
-    let count: Int
-    let holeWidth: CGFloat
-    let holeHeight: CGFloat
-    let cornerRadius: CGFloat
-    let isVertical: Bool
-
-    var body: some View {
-        if isVertical {
-            VStack(spacing: 0) {
-                ForEach(0..<count, id: \.self) { i in
-                    holeShape
-                    if i < count - 1 {
-                        Spacer(minLength: 4)
-                    }
-                }
-            }
-        } else {
-            HStack(spacing: 0) {
-                ForEach(0..<count, id: \.self) { i in
-                    holeShape
-                    if i < count - 1 {
-                        Spacer(minLength: 4)
-                    }
-                }
-            }
-        }
-    }
-
-    private var holeShape: some View {
-        RoundedRectangle(cornerRadius: cornerRadius)
-            .fill(
-                LinearGradient(
-                    colors: [
-                        Color(red: 0.82, green: 0.80, blue: 0.76),
-                        Color(red: 0.73, green: 0.71, blue: 0.67)
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-            )
-            .frame(width: holeWidth, height: holeHeight)
-            .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius)
-                    .stroke(Color.black.opacity(0.55), lineWidth: 1)
-            )
-    }
-}
-
 // MARK: - 90s Quartz Date Back 7-Segment LED Stamp
 
 private struct QuartzDateStampView: View {
@@ -2269,7 +3869,6 @@ private struct QuartzDateStampView: View {
         let midY = origin.y + halfH
         let botY = origin.y + h
 
-        // Slight italic slant like real quartz date back LEDs
         let xT0 = origin.x + slant
         let xT1 = origin.x + w + slant
         let xM0 = origin.x + slant * 0.5

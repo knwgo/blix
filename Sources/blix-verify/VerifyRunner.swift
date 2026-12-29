@@ -672,6 +672,8 @@ struct VerifyRunner {
                 return (0..<edgeSize).map { HalfFloat.toFloat(px[$0 * 4]) }
             }
 
+            var negEdgeHaloDark: Float = 0
+            var negEdgeHaloBright: Float = 0
             for clarVal: Float in [1.0, -1.0] {
                 var p = EditParameters()
                 p.clarity = clarVal
@@ -681,6 +683,10 @@ struct VerifyRunner {
                 let nearDark = row[60]
                 let nearBright = row[68]
                 let farBright = row[112]
+                if clarVal < 0 {
+                    negEdgeHaloDark = abs(nearDark - farDark)
+                    negEdgeHaloBright = abs(nearBright - farBright)
+                }
                 try check(abs(nearDark - farDark) < 0.035 && abs(nearBright - farBright) < 0.035,
                           "Clarity \(clarVal) must not create strong-edge halo (dark \(farDark) vs \(nearDark), bright \(farBright) vs \(nearBright))")
             }
@@ -750,6 +756,140 @@ struct VerifyRunner {
             let negStripeC = stripeContrast(try engine.render(source: stripeTex, params: clarNegParams, lut: nil))
             try check(posStripeC > baseStripeC * 1.25, "Clarity +1.0 boosts mid-frequency contrast (\(baseStripeC) -> \(posStripeC))")
             try check(negStripeC < baseStripeC * 0.65, "Clarity -1.0 meaningfully softens mid-frequency contrast (\(baseStripeC) -> \(negStripeC))")
+
+            // 8g-2. Negative Clarity (-1.0) full-RGB guided-filter regression checks:
+            // (1) Zero chroma-noise amplification on tinted dark rock crevice surrounded by bright snow
+            do {
+                let creviceTex = try XCTUnwrapCompat(engine.device.makeTexture(descriptor: edgeDesc))
+                var creviceBytes = [UInt16](repeating: 0, count: edgeSize * edgeSize * 4)
+                let snowF16 = HalfFloat.toBits(0.75)
+                let crevR = HalfFloat.toBits(0.05)
+                let crevG = HalfFloat.toBits(0.04)
+                let crevB = HalfFloat.toBits(0.08)
+                for y in 0..<edgeSize {
+                    for x in 0..<edgeSize {
+                        let inCrevice = (x >= 58 && x < 70 && y >= 32 && y < 96)
+                        let i = (y * edgeSize + x) * 4
+                        creviceBytes[i] = inCrevice ? crevR : snowF16
+                        creviceBytes[i + 1] = inCrevice ? crevG : snowF16
+                        creviceBytes[i + 2] = inCrevice ? crevB : snowF16
+                        creviceBytes[i + 3] = oneF16
+                    }
+                }
+                creviceBytes.withUnsafeBytes { ptr in
+                    creviceTex.replace(region: MTLRegionMake2D(0, 0, edgeSize, edgeSize), mipmapLevel: 0, withBytes: ptr.baseAddress!, bytesPerRow: edgeSize * 8)
+                }
+                let creviceBaseOut = try engine.render(source: creviceTex, params: EditParameters(), lut: nil)
+                let creviceNegOut = try engine.render(source: creviceTex, params: clarNegParams, lut: nil)
+                var crevBaseRow = [UInt16](repeating: 0, count: edgeSize * 4)
+                var crevNegRow = [UInt16](repeating: 0, count: edgeSize * 4)
+                creviceBaseOut.getBytes(&crevBaseRow, bytesPerRow: edgeSize * 8, from: MTLRegionMake2D(0, edgeSize / 2, edgeSize, 1), mipmapLevel: 0)
+                creviceNegOut.getBytes(&crevNegRow, bytesPerRow: edgeSize * 8, from: MTLRegionMake2D(0, edgeSize / 2, edgeSize, 1), mipmapLevel: 0)
+                func rgbAt(_ row: [UInt16], _ x: Int) -> (r: Float, g: Float, b: Float) {
+                    (HalfFloat.toFloat(row[x * 4]), HalfFloat.toFloat(row[x * 4 + 1]), HalfFloat.toFloat(row[x * 4 + 2]))
+                }
+                func pixelChroma(_ c: (r: Float, g: Float, b: Float)) -> Float {
+                    max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b))
+                }
+                func pixelLuma(_ c: (r: Float, g: Float, b: Float)) -> Float {
+                    0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
+                }
+                let baseCrevCenter = rgbAt(crevBaseRow, edgeSize / 2)
+                let negCrevCenter = rgbAt(crevNegRow, edgeSize / 2)
+                let baseCrevChroma = pixelChroma(baseCrevCenter)
+                var maxCrevRowChroma: Float = 0
+                for x in 16..<(edgeSize - 16) {
+                    maxCrevRowChroma = max(maxCrevRowChroma, pixelChroma(rgbAt(crevNegRow, x)))
+                }
+                try check(maxCrevRowChroma <= baseCrevChroma + 0.005,
+                          "Clarity -1.0 must not amplify chroma noise on tinted dark crevice in bright snow (baseChroma=\(baseCrevChroma), maxOutChroma=\(maxCrevRowChroma))")
+                try check(pixelLuma(negCrevCenter) > pixelLuma(baseCrevCenter) + 0.01,
+                          "Clarity -1.0 smoothly softens dark crevice luma upward toward surrounding snow (\(pixelLuma(baseCrevCenter)) -> \(pixelLuma(negCrevCenter)))")
+
+                // (2) Zero solarization / strict monotonicity on smooth ramp (0.01 -> 0.90 linear) embedded in bright 0.75 field,
+                // plus cohesive bright-highlight stripe softening (0.65 <-> 0.88 linear, not skipped by midMask)
+                let negClarRampTex = try XCTUnwrapCompat(engine.device.makeTexture(descriptor: edgeDesc))
+                var negClarRampBytes = [UInt16](repeating: 0, count: edgeSize * edgeSize * 4)
+                for y in 0..<edgeSize {
+                    let inBand = (y >= 56 && y < 72)
+                    for x in 0..<edgeSize {
+                        let t = Float(x) / Float(edgeSize - 1)
+                        let val = inBand ? HalfFloat.toBits(0.01 + t * 0.89) : snowF16
+                        let i = (y * edgeSize + x) * 4
+                        negClarRampBytes[i] = val; negClarRampBytes[i + 1] = val; negClarRampBytes[i + 2] = val; negClarRampBytes[i + 3] = oneF16
+                    }
+                }
+                negClarRampBytes.withUnsafeBytes { ptr in
+                    negClarRampTex.replace(region: MTLRegionMake2D(0, 0, edgeSize, edgeSize), mipmapLevel: 0, withBytes: ptr.baseAddress!, bytesPerRow: edgeSize * 8)
+                }
+                let negClarRampOut = try engine.render(source: negClarRampTex, params: clarNegParams, lut: nil)
+                let negClarRampRow = readRowLuma(negClarRampOut, y: edgeSize / 2)
+                var worstRampDrop: Float = 0
+                for x in 0..<(edgeSize - 1) {
+                    worstRampDrop = max(worstRampDrop, negClarRampRow[x] - negClarRampRow[x + 1])
+                }
+                try check(worstRampDrop <= 0.002,
+                          "Clarity -1.0 ramp (0.01->0.90) in bright 0.75 field must stay strictly monotonic without solarization ring (worstDrop=\(worstRampDrop))")
+
+                let hiStripeTex = try XCTUnwrapCompat(engine.device.makeTexture(descriptor: edgeDesc))
+                var hiStripeBytes = [UInt16](repeating: 0, count: edgeSize * edgeSize * 4)
+                let hiLoBar = HalfFloat.toBits(0.65)
+                let hiHiBar = HalfFloat.toBits(0.88)
+                for y in 0..<edgeSize {
+                    for x in 0..<edgeSize {
+                        let val = ((x / 6) % 2 == 0) ? hiLoBar : hiHiBar
+                        let i = (y * edgeSize + x) * 4
+                        hiStripeBytes[i] = val; hiStripeBytes[i + 1] = val; hiStripeBytes[i + 2] = val; hiStripeBytes[i + 3] = oneF16
+                    }
+                }
+                hiStripeBytes.withUnsafeBytes { ptr in
+                    hiStripeTex.replace(region: MTLRegionMake2D(0, 0, edgeSize, edgeSize), mipmapLevel: 0, withBytes: ptr.baseAddress!, bytesPerRow: edgeSize * 8)
+                }
+                let baseHiStripeC = stripeContrast(try engine.render(source: hiStripeTex, params: EditParameters(), lut: nil))
+                let negHiStripeC = stripeContrast(try engine.render(source: hiStripeTex, params: clarNegParams, lut: nil))
+                try check(negHiStripeC < baseHiStripeC * 0.72,
+                          "Clarity -1.0 softens bright highlight stripes (0.65<->0.88) cohesively without midMask drop-off (\(baseHiStripeC) -> \(negHiStripeC))")
+
+                // (3) High-contrast rock-on-snow fine texture (0.15 <-> 0.85 linear 4px stripes) ALSO softens meaningfully (< 0.80x)
+                let snowRockTex = try XCTUnwrapCompat(engine.device.makeTexture(descriptor: edgeDesc))
+                var snowRockBytes = [UInt16](repeating: 0, count: edgeSize * edgeSize * 4)
+                let rockLo = HalfFloat.toBits(0.15)
+                let snowHi = HalfFloat.toBits(0.85)
+                for y in 0..<edgeSize {
+                    for x in 0..<edgeSize {
+                        let val = ((x / 4) % 2 == 0) ? rockLo : snowHi
+                        let i = (y * edgeSize + x) * 4
+                        snowRockBytes[i] = val; snowRockBytes[i + 1] = val; snowRockBytes[i + 2] = val; snowRockBytes[i + 3] = oneF16
+                    }
+                }
+                snowRockBytes.withUnsafeBytes { ptr in
+                    snowRockTex.replace(region: MTLRegionMake2D(0, 0, edgeSize, edgeSize), mipmapLevel: 0, withBytes: ptr.baseAddress!, bytesPerRow: edgeSize * 8)
+                }
+                let baseSnowRockC = stripeContrast(try engine.render(source: snowRockTex, params: EditParameters(), lut: nil))
+                let negSnowRockC = stripeContrast(try engine.render(source: snowRockTex, params: clarNegParams, lut: nil))
+                try check(negSnowRockC < baseSnowRockC * 0.80,
+                          "Clarity -1.0 softens high-contrast rock-on-snow fine texture (0.15<->0.85) cohesively (< 0.80x: \(baseSnowRockC) -> \(negSnowRockC))")
+
+                // (4) Coexistence of negative clarity (-1.0) + scannerTone (0.60) using dual glowPool slots + softFinePool
+                var negScanParams = EditParameters()
+                negScanParams.clarity = -1.0
+                negScanParams.scannerTone = 0.60
+                let negScanCenter = try sampleCenter(try engine.render(source: creviceTex, params: negScanParams, lut: nil))
+                try check(!negScanCenter.0.isNaN && !negScanCenter.1.isNaN && !negScanCenter.2.isNaN
+                          && negScanCenter.0 > pixelLuma(negCrevCenter) + 0.02,
+                          "Clarity -1.0 + scannerTone 0.60 coexist cleanly across dual glow slots (center=\(negScanCenter))")
+
+                print(String(
+                    format: "       [Negative Clarity 2-Scale RGB] edgeHalo=(dark=%.4f, bright=%.4f) | midStripe=%.3fx | hiStripe=%.3fx | snowRock=%.3fx | creviceChroma=%.4f->%.4f luma=%.4f->%.4f | rampWorstDrop=%.5f",
+                    negEdgeHaloDark, negEdgeHaloBright,
+                    negStripeC / max(baseStripeC, 1e-6),
+                    negHiStripeC / max(baseHiStripeC, 1e-6),
+                    negSnowRockC / max(baseSnowRockC, 1e-6),
+                    baseCrevChroma, maxCrevRowChroma,
+                    pixelLuma(baseCrevCenter), pixelLuma(negCrevCenter),
+                    worstRampDrop
+                ))
+            }
 
             // 8i. Shadows +1.0 & Highlights -1.0 must not introduce 5px sparse-tap edge halos
             for (label, mod): (String, (inout EditParameters) -> Void) in [

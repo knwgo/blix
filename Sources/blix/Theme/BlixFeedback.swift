@@ -24,6 +24,16 @@ final class BlixFeedback {
         case trayAgitate
         /// Final fixed print edition stamp impression
         case editionStamp
+        /// Ultra-quiet mechanical dial/slider detent click (~10ms)
+        case dialDetent
+        /// Mechanical film loading lever ratchet sequence (~180ms)
+        case leverWind
+        /// Two-stage light mechanical slide push + seated cue-drop click (~90ms)
+        case slideDrop
+        /// Crisp rate-limited mechanical ratchet tick for rapid hold-arrow browsing (~20ms)
+        case filmAdvanceRatchet
+        /// Two-stage mechanical focal-plane shutter release (~70ms)
+        case shutterRelease
     }
 
     var soundEnabled: Bool = true {
@@ -34,7 +44,14 @@ final class BlixFeedback {
         }
     }
 
-    var hapticsEnabled: Bool = true
+    var hapticsEnabled: Bool = true {
+        didSet {
+            if !hapticsEnabled {
+                slideDropHapticWorkItem?.cancel()
+                slideDropHapticWorkItem = nil
+            }
+        }
+    }
 
     private let sampleRate: Double = 44_100
     private var engine: AVAudioEngine?
@@ -42,11 +59,32 @@ final class BlixFeedback {
     private var nextPlayerIndex: Int = 0
     private var buffers: [Event: AVAudioPCMBuffer] = [:]
     private var idlePauseWorkItem: DispatchWorkItem?
+    private var slideDropHapticWorkItem: DispatchWorkItem?
     private var lastTriggerTime: [Event: CFAbsoluteTime] = [:]
 
     private init() {}
 
     func play(_ event: Event) {
+        switch event {
+        case .dialDetent:
+            dialDetent(velocity: 0)
+            return
+        case .leverWind:
+            leverWind()
+            return
+        case .slideDrop:
+            slideDrop()
+            return
+        case .filmAdvanceRatchet:
+            filmAdvanceRatchet()
+            return
+        case .shutterRelease:
+            shutterRelease()
+            return
+        default:
+            break
+        }
+
         let now = CFAbsoluteTimeGetCurrent()
         let minInterval: CFAbsoluteTime = (event == .filmAdvance || event == .loupeClick) ? 0.055 : 0.035
         if let last = lastTriggerTime[event], now - last < minInterval {
@@ -58,7 +96,146 @@ final class BlixFeedback {
             performHaptic(for: event)
         }
         if soundEnabled {
-            playSound(for: event)
+            playSound(for: event, gain: 1.0)
+        }
+    }
+
+    /// Ultra-quiet ~10ms crisp mechanical click ("嗒") + `.alignment` haptic.
+    /// Rate-limited to <= 25/sec (40ms minimum spacing) with automatic gain attenuation
+    /// for high drag velocity or rapid arrival cadence.
+    func dialDetent(velocity: CGFloat = 0) {
+        let now = CFAbsoluteTimeGetCurrent()
+        let minInterval: CFAbsoluteTime = 0.040 // <= 25/sec hard ceiling
+        let dt: CFAbsoluteTime
+        if let last = lastTriggerTime[.dialDetent] {
+            dt = now - last
+            if dt < minInterval {
+                return
+            }
+        } else {
+            dt = 1.0
+        }
+        lastTriggerTime[.dialDetent] = now
+
+        // Attenuate volume when scrubbing rapidly or passing high drag velocity
+        let cadenceGain: Float
+        if dt < 0.160 {
+            let norm = Float((dt - minInterval) / (0.160 - minInterval))
+            cadenceGain = 0.36 + 0.64 * max(0, min(1, norm))
+        } else {
+            cadenceGain = 1.0
+        }
+
+        let absVelocity = abs(Double(velocity))
+        let velocityGain: Float
+        if absVelocity > 80.0 {
+            velocityGain = max(0.32, Float(1.0 / (1.0 + (absVelocity - 80.0) / 360.0)))
+        } else {
+            velocityGain = 1.0
+        }
+
+        let finalGain = max(0.24, min(1.0, cadenceGain * velocityGain))
+
+        if hapticsEnabled {
+            performHaptic(for: .dialDetent)
+        }
+        if soundEnabled {
+            playSound(for: .dialDetent, gain: finalGain)
+        }
+    }
+
+    /// ~180ms sequence of 4 crisp mechanical ratchet ticks + `.levelChange` haptic (film loading).
+    func leverWind() {
+        let now = CFAbsoluteTimeGetCurrent()
+        if let last = lastTriggerTime[.leverWind], now - last < 0.085 {
+            return
+        }
+        lastTriggerTime[.leverWind] = now
+
+        if hapticsEnabled {
+            performHaptic(for: .leverWind)
+        }
+        if soundEnabled {
+            playSound(for: .leverWind, gain: 1.0)
+        }
+    }
+
+    /// ~90ms two-stage light mechanical slide push + seated landing click ("咔—嗒").
+    /// Fires `.alignment` haptic at landing time (~46ms) for carousel single-step and tweezers cue-drop.
+    func slideDrop() {
+        let now = CFAbsoluteTimeGetCurrent()
+        if let last = lastTriggerTime[.slideDrop], now - last < 0.045 {
+            return
+        }
+        lastTriggerTime[.slideDrop] = now
+
+        slideDropHapticWorkItem?.cancel()
+        slideDropHapticWorkItem = nil
+
+        if soundEnabled {
+            playSound(for: .slideDrop, gain: 1.0)
+        }
+        if hapticsEnabled {
+            let item = DispatchWorkItem { [weak self] in
+                Task { @MainActor in
+                    guard let self, self.hapticsEnabled else { return }
+                    self.performHaptic(for: .slideDrop)
+                }
+            }
+            slideDropHapticWorkItem = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.046, execute: item)
+        }
+    }
+
+    /// Rate-limited crisp mechanical ratchet tick ("嗒嗒") for rapid hold-arrow browsing.
+    /// Hard-capped to <= 18/sec (55ms min spacing) with cadence gain attenuation so rapid browsing never clips/stacks.
+    func filmAdvanceRatchet() {
+        let now = CFAbsoluteTimeGetCurrent()
+        let minInterval: CFAbsoluteTime = 0.055 // <= 18/sec hard ceiling
+        let dt: CFAbsoluteTime
+        if let last = lastTriggerTime[.filmAdvanceRatchet] {
+            dt = now - last
+            if dt < minInterval {
+                return
+            }
+        } else {
+            dt = 1.0
+        }
+        lastTriggerTime[.filmAdvanceRatchet] = now
+
+        // Cancel any pending slide-drop landing haptic when rapid browse takes over
+        slideDropHapticWorkItem?.cancel()
+        slideDropHapticWorkItem = nil
+
+        let cadenceGain: Float
+        if dt < 0.140 {
+            let norm = Float((dt - minInterval) / (0.140 - minInterval))
+            cadenceGain = 0.56 + 0.34 * max(0, min(1, norm))
+        } else {
+            cadenceGain = 0.90
+        }
+
+        if hapticsEnabled {
+            performHaptic(for: .filmAdvanceRatchet)
+        }
+        if soundEnabled {
+            playSound(for: .filmAdvanceRatchet, gain: cadenceGain)
+        }
+    }
+
+    /// ~70ms two-stage mechanical focal-plane "ka-cha" ("咔—嚓") + `.generic` haptic (Print / 冲印).
+    func shutterRelease() {
+        let now = CFAbsoluteTimeGetCurrent()
+        if let last = lastTriggerTime[.shutterRelease], now - last < 0.060 {
+            return
+        }
+        lastTriggerTime[.shutterRelease] = now
+
+        if hapticsEnabled {
+            performHaptic(for: .shutterRelease)
+        }
+        if soundEnabled {
+            playSound(for: .shutterRelease, gain: 1.0)
         }
     }
 
@@ -67,11 +244,11 @@ final class BlixFeedback {
     private func performHaptic(for event: Event) {
         let pattern: NSHapticFeedbackManager.FeedbackPattern
         switch event {
-        case .filmAdvance, .loupeClick:
+        case .filmAdvance, .loupeClick, .dialDetent, .slideDrop, .filmAdvanceRatchet:
             pattern = .alignment
-        case .lightSwitch, .editionStamp:
+        case .lightSwitch, .editionStamp, .leverWind:
             pattern = .levelChange
-        case .stampMark, .trayDip, .trayAgitate:
+        case .stampMark, .trayDip, .trayAgitate, .shutterRelease:
             pattern = .generic
         }
         NSHapticFeedbackManager.defaultPerformer.perform(pattern, performanceTime: .now)
@@ -79,7 +256,7 @@ final class BlixFeedback {
 
     // MARK: - Audio Playback
 
-    private func playSound(for event: Event) {
+    private func playSound(for event: Event, gain: Float) {
         guard ensureEngineReady(), !players.isEmpty else { return }
         guard let buffer = buffer(for: event) else { return }
 
@@ -89,6 +266,7 @@ final class BlixFeedback {
         if player.isPlaying {
             player.stop()
         }
+        player.volume = max(0.0, min(1.0, gain))
         player.scheduleBuffer(buffer, at: nil, options: [], completionHandler: nil)
         player.play()
         scheduleIdlePause()
@@ -111,7 +289,7 @@ final class BlixFeedback {
             return false
         }
 
-        let playerPool = [AVAudioPlayerNode(), AVAudioPlayerNode()]
+        let playerPool = [AVAudioPlayerNode(), AVAudioPlayerNode(), AVAudioPlayerNode()]
         for node in playerPool {
             newEngine.attach(node)
             newEngine.connect(node, to: newEngine.mainMixerNode, format: format)
@@ -173,6 +351,11 @@ final class BlixFeedback {
         case .trayDip: duration = 0.220
         case .trayAgitate: duration = 0.280
         case .editionStamp: duration = 0.082
+        case .dialDetent: duration = 0.010
+        case .leverWind: duration = 0.180
+        case .slideDrop: duration = 0.092
+        case .filmAdvanceRatchet: duration = 0.020
+        case .shutterRelease: duration = 0.072
         }
 
         let frameCount = AVAudioFrameCount(duration * sampleRate)
@@ -191,6 +374,11 @@ final class BlixFeedback {
             case .trayDip: return 0x9C01_E855
             case .trayAgitate: return 0x3E7B_C211
             case .editionStamp: return 0x5A2F_77D3
+            case .dialDetent: return 0x2A9F_6C41
+            case .leverWind: return 0x6E4D_B907
+            case .slideDrop: return 0x4C81_E2D9
+            case .filmAdvanceRatchet: return 0x91B3_5F2D
+            case .shutterRelease: return 0xD17C_38A5
             }
         }()
 
@@ -286,6 +474,133 @@ final class BlixFeedback {
                 lp1 += 0.16 * (rawN - lp1)
                 let paperTouch = lp1 * Float(exp(-t * 240.0)) * 0.32
                 sample = (thud + paperTouch) * 0.30
+
+            case .dialDetent:
+                // ~10ms ultra-quiet precision ball-bearing dial detent ("嗒")
+                let attack = Float(min(1.0, t / 0.00045))
+                let envTick = Float(exp(-t * 720.0)) * attack
+                let envBody = Float(exp(-t * 420.0)) * attack
+                let clickTone = (Float(sin(twoPi * 2180.0 * t)) * 0.58 + Float(sin(twoPi * 4120.0 * t)) * 0.22) * envTick
+                let housing = Float(sin(twoPi * 520.0 * t)) * envBody * 0.34
+                let rawN = nextNoise()
+                lp1 += 0.42 * (rawN - lp1)
+                let transient = (rawN - lp1) * Float(exp(-t * 1150.0)) * 0.28
+                sample = (clickTone + housing + transient) * 0.11
+
+            case .leverWind:
+                // ~180ms 4-tooth mechanical film-advance ratchet sequence
+                let pawlTimes: [Double] = [0.000, 0.042, 0.086, 0.132]
+                let pawlGains: [Float] = [0.78, 0.92, 1.00, 0.86]
+                var acc: Float = 0
+                let rawN = nextNoise()
+                lp1 += 0.34 * (rawN - lp1)
+                let crispNoise = rawN - lp1
+
+                for idx in 0..<pawlTimes.count {
+                    let dt = t - pawlTimes[idx]
+                    if dt >= 0 && dt < 0.045 {
+                        let toothPitch = 1.0 + Double(idx) * 0.045
+                        let envFast = Float(exp(-dt * 440.0))
+                        let envMed = Float(exp(-dt * 195.0))
+                        let pawl = (Float(sin(twoPi * 1720.0 * toothPitch * dt)) * 0.52
+                                    + Float(sin(twoPi * 3340.0 * toothPitch * dt)) * 0.22) * envFast
+                        let brassBody = Float(sin(twoPi * 305.0 * dt)) * envMed * 0.42
+                        let ratchetSnap = crispNoise * Float(exp(-dt * 620.0)) * 0.36
+                        acc += (pawl + brassBody + ratchetSnap) * pawlGains[idx]
+                    }
+                }
+                // Subtle mechanical spring settle at end of wind stroke
+                let gearBed = lp1 * Float(sin(progress * Double.pi)) * 0.06
+                sample = (acc + gearBed) * 0.20
+
+            case .slideDrop:
+                // ~92ms two-stage light mechanical slide push ("咔") + damped cue-lever landing ("嗒")
+                let rawN = nextNoise()
+                lp1 += 0.28 * (rawN - lp1)
+                lp2 += 0.12 * (rawN - lp2)
+                let hiNoise = rawN - lp1
+
+                // Stage 1 ("咔", t = 0ms): light carousel slide push / gate lift release
+                let attack1 = Float(min(1.0, t / 0.0007))
+                let env1Fast = Float(exp(-t * 480.0)) * attack1
+                let env1Body = Float(exp(-t * 230.0)) * attack1
+                let pushClick = (Float(sin(twoPi * 1360.0 * t)) * 0.44
+                                 + Float(sin(twoPi * 2680.0 * t)) * 0.20) * env1Fast
+                let pushBody = Float(sin(twoPi * 350.0 * t)) * env1Body * 0.36
+                let pushSnap = hiNoise * Float(exp(-t * 680.0)) * 0.26
+
+                // Whisper-quiet damped slide-rail glide between push and drop (14..44ms)
+                let glideGate: Float = (t >= 0.014 && t <= 0.044)
+                    ? Float(sin(((t - 0.014) / 0.030) * Double.pi))
+                    : 0.0
+                let railGlide = lp2 * glideGate * 0.08
+
+                // Stage 2 ("嗒", t = 46ms): damped cue-lever landing seat in gate
+                let t2 = t - 0.046
+                var landStage: Float = 0
+                if t2 >= 0 {
+                    let attack2 = Float(min(1.0, t2 / 0.0008))
+                    let env2Fast = Float(exp(-t2 * 380.0)) * attack2
+                    let env2Body = Float(exp(-t2 * 155.0)) * attack2
+                    let seatFreq = 380.0 - 120.0 * min(1.0, t2 / 0.018)
+                    phase1 += twoPi * seatFreq * invSR
+                    let seatBody = Float(sin(phase1)) * env2Body * 0.56
+                    let seatTap = (Float(sin(twoPi * 1140.0 * t2)) * 0.36
+                                   + Float(sin(twoPi * 2240.0 * t2)) * 0.14) * env2Fast
+                    let seatTouch = (lp1 * 0.24 + hiNoise * 0.18) * Float(exp(-t2 * 440.0))
+                    landStage = (seatBody + seatTap + seatTouch) * 0.95
+                }
+
+                sample = (pushClick + pushBody + pushSnap + railGlide + landStage) * 0.19
+
+            case .filmAdvanceRatchet:
+                // ~20ms crisp single mechanical ratchet tooth ("嗒") for rapid hold-arrow browsing
+                let attack = Float(min(1.0, t / 0.0005))
+                let envFast = Float(exp(-t * 520.0)) * attack
+                let envBody = Float(exp(-t * 250.0)) * attack
+                let tooth = (Float(sin(twoPi * 1680.0 * t)) * 0.48
+                             + Float(sin(twoPi * 3260.0 * t)) * 0.20) * envFast
+                let brassBody = Float(sin(twoPi * 310.0 * t)) * envBody * 0.42
+                let rawN = nextNoise()
+                lp1 += 0.34 * (rawN - lp1)
+                let snap = (rawN - lp1) * Float(exp(-t * 720.0)) * 0.30
+                sample = (tooth + brassBody + snap) * 0.16
+
+            case .shutterRelease:
+                // ~72ms two-stage focal-plane shutter release ("咔—嚓")
+                let rawN = nextNoise()
+                lp1 += 0.32 * (rawN - lp1)
+                lp2 += 0.14 * (rawN - lp2)
+                let hiNoise = rawN - lp1
+
+                // Stage 1 ("咔", t = 0ms): opening curtain latch & chassis impulse
+                let env1Fast = Float(exp(-t * 520.0))
+                let env1Body = Float(exp(-t * 170.0))
+                let latch1 = (Float(sin(twoPi * 1440.0 * t)) * 0.50
+                              + Float(sin(twoPi * 2960.0 * t)) * 0.25) * env1Fast
+                let body1 = Float(sin(twoPi * 235.0 * t)) * env1Body * 0.52
+                let snap1 = hiNoise * Float(exp(-t * 680.0)) * 0.42
+
+                // Curtain transit micro-swish between stage 1 and stage 2 (10..30ms)
+                let curtainGate: Float = (t >= 0.008 && t <= 0.032)
+                    ? Float(sin(((t - 0.008) / 0.024) * Double.pi))
+                    : 0.0
+                let curtainSwish = lp1 * curtainGate * 0.16
+
+                // Stage 2 ("嚓", t = 28ms): closing curtain mechanical stop
+                let t2 = t - 0.028
+                var stage2: Float = 0
+                if t2 >= 0 {
+                    let env2Fast = Float(exp(-t2 * 410.0))
+                    let env2Body = Float(exp(-t2 * 135.0))
+                    let stopClick = (Float(sin(twoPi * 1180.0 * t2)) * 0.48
+                                     + Float(sin(twoPi * 2420.0 * t2)) * 0.24) * env2Fast
+                    let stopThud = Float(sin(twoPi * 190.0 * t2)) * env2Body * 0.62
+                    let stopSnap = (hiNoise * 0.35 + lp2 * 0.25) * Float(exp(-t2 * 520.0))
+                    stage2 = (stopClick + stopThud + stopSnap) * 0.92
+                }
+
+                sample = (latch1 + body1 + snap1 + curtainSwish + stage2) * 0.28
             }
 
             // Smooth 2ms tail fade-out to guarantee zero boundary clicks

@@ -1,17 +1,6 @@
 import SwiftUI
 import BlixCore
 
-private struct ClippingTriangle: Shape {
-    func path(in rect: CGRect) -> Path {
-        var path = Path()
-        path.move(to: CGPoint(x: rect.midX, y: rect.minY))
-        path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
-        path.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
-        path.closeSubpath()
-        return path
-    }
-}
-
 struct HistogramView: View {
     let data: HistogramData?
     @ObservedObject var settings: AppSettings
@@ -25,10 +14,12 @@ struct HistogramView: View {
     @State private var isHoveringShadow = false
     @State private var isHoveringHighlight = false
 
-    private static let shadowCobalt = Color(red: 0.24, green: 0.56, blue: 0.98)
     private static let curveRed = Color(red: 0.94, green: 0.38, blue: 0.36)
     private static let curveGreen = Color(red: 0.34, green: 0.84, blue: 0.52)
     private static let curveBlue = Color(red: 0.40, green: 0.66, blue: 0.98)
+    private static let traceRed = Color(red: 0.80, green: 0.37, blue: 0.35)
+    private static let traceGreen = Color(red: 0.35, green: 0.70, blue: 0.49)
+    private static let traceBlue = Color(red: 0.39, green: 0.58, blue: 0.83)
     private static let channelYellow = Color(red: 0.95, green: 0.80, blue: 0.30)
     private static let channelMagenta = Color(red: 0.88, green: 0.42, blue: 0.82)
     private static let channelCyan = Color(red: 0.30, green: 0.82, blue: 0.88)
@@ -38,7 +29,8 @@ struct HistogramView: View {
         let monochrome = isMonochrome(hist)
 
         ZStack(alignment: .top) {
-            RoundedRectangle(cornerRadius: 8)
+            // Recessed matte metering window well (zero gradients)
+            RoundedRectangle(cornerRadius: BlixTheme.radiusControl)
                 .fill(BlixTheme.recessBg)
 
             Canvas { ctx, size in
@@ -51,22 +43,39 @@ struct HistogramView: View {
                     height: max(1, size.height - topHeadroom)
                 )
 
-                // Quarter vertical guides + subtle mid-height horizontal guide
-                var grid = Path()
-                for i in 1...3 {
+                // Zone-System vertical guides (Zones II.5 / V / VII.5) + subtle mid-height guide
+                var minorGrid = Path()
+                for i in [1, 3] {
                     let x = plotRect.minX + plotRect.width * CGFloat(i) / 4.0
-                    grid.move(to: CGPoint(x: x, y: 0))
-                    grid.addLine(to: CGPoint(x: x, y: size.height))
+                    minorGrid.move(to: CGPoint(x: x, y: 0))
+                    minorGrid.addLine(to: CGPoint(x: x, y: size.height))
                 }
                 let midY = plotRect.minY + plotRect.height * 0.5
-                grid.move(to: CGPoint(x: 0, y: midY))
-                grid.addLine(to: CGPoint(x: size.width, y: midY))
-                ctx.stroke(grid, with: .color(.white.opacity(0.04)), lineWidth: 0.75)
+                minorGrid.move(to: CGPoint(x: 0, y: midY))
+                minorGrid.addLine(to: CGPoint(x: size.width, y: midY))
+                ctx.stroke(minorGrid, with: .color(.white.opacity(0.045)), lineWidth: 0.75)
+
+                // Center Zone V reference rule
+                var centerRule = Path()
+                let midX = plotRect.minX + plotRect.width * 0.5
+                centerRule.move(to: CGPoint(x: midX, y: 0))
+                centerRule.addLine(to: CGPoint(x: midX, y: size.height))
+                ctx.stroke(centerRule, with: .color(.white.opacity(0.075)), lineWidth: 0.75)
+
+                // Fine Zone-System registration ticks along densitometer baseline
+                var zoneTicks = Path()
+                for i in 1...7 {
+                    let x = plotRect.minX + plotRect.width * CGFloat(i) / 8.0
+                    let tickH: CGFloat = (i % 2 == 0) ? 4.0 : 2.5
+                    zoneTicks.move(to: CGPoint(x: x, y: size.height))
+                    zoneTicks.addLine(to: CGPoint(x: x, y: size.height - tickH))
+                }
+                ctx.stroke(zoneTicks, with: .color(.white.opacity(0.09)), lineWidth: 0.75)
 
                 if monochrome {
                     drawChannel(
                         hist.luma,
-                        color: BlixTheme.paperIvory.opacity(0.18),
+                        color: BlixTheme.paperIvory.opacity(0.16),
                         strokeColor: BlixTheme.paperIvory.opacity(0.76),
                         lineWidth: 1.0,
                         in: ctx,
@@ -75,87 +84,92 @@ struct HistogramView: View {
                 } else {
                     drawChannel(
                         hist.luma,
-                        color: BlixTheme.paperIvory.opacity(0.11),
-                        strokeColor: BlixTheme.paperIvory.opacity(0.42),
-                        lineWidth: 0.85,
+                        color: BlixTheme.paperIvory.opacity(0.09),
+                        strokeColor: BlixTheme.paperIvory.opacity(0.38),
+                        lineWidth: 0.8,
                         in: ctx,
                         plotRect: plotRect
                     )
                     drawChannel(
                         hist.blue,
-                        color: Color(red: 0.34, green: 0.60, blue: 0.95).opacity(0.18),
-                        strokeColor: Self.curveBlue.opacity(0.76),
-                        lineWidth: 1.0,
+                        color: Self.traceBlue.opacity(0.16),
+                        strokeColor: Self.traceBlue.opacity(0.74),
+                        lineWidth: 0.95,
                         in: ctx,
                         plotRect: plotRect
                     )
                     drawChannel(
                         hist.green,
-                        color: Color(red: 0.30, green: 0.80, blue: 0.48).opacity(0.16),
-                        strokeColor: Self.curveGreen.opacity(0.74),
-                        lineWidth: 1.0,
+                        color: Self.traceGreen.opacity(0.14),
+                        strokeColor: Self.traceGreen.opacity(0.72),
+                        lineWidth: 0.95,
                         in: ctx,
                         plotRect: plotRect
                     )
                     drawChannel(
                         hist.red,
-                        color: Color(red: 0.92, green: 0.34, blue: 0.32).opacity(0.18),
-                        strokeColor: Self.curveRed.opacity(0.78),
-                        lineWidth: 1.0,
+                        color: Self.traceRed.opacity(0.16),
+                        strokeColor: Self.traceRed.opacity(0.76),
+                        lineWidth: 0.95,
                         in: ctx,
                         plotRect: plotRect
                     )
                 }
             }
-            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .clipShape(RoundedRectangle(cornerRadius: BlixTheme.radiusControl))
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(settings.t(.histogram))
 
-            // Interactive Shadow & Highlight Clipping Warning Triangles
+            // Top-left & top-right recessed Optical Meter Clipping LEDs (§2.7)
             HStack {
-                clippingIndicatorButton(
-                    isClipped: hist.shadowClipped,
-                    triangleColor: shadowIndicatorColor(hist),
-                    glowColor: hist.shadowClipped ? BlixTheme.paperIvory.opacity(0.45) : .clear,
-                    isOverlayLocked: isShadowOverlayOn,
-                    overlayAccent: Self.shadowCobalt,
-                    isHovering: isHoveringShadow,
-                    badgeAlignment: .topLeading,
+                MeterLED(
+                    isLit: hist.shadowClipped,
+                    color: BlixTheme.shadowCobalt,
+                    isLocked: isShadowOverlayOn,
                     tooltip: shadowTooltip(hist),
-                    accessibilityLabel: shadowTooltip(hist),
-                    onTap: { onToggleShadowOverlay?() },
-                    onHover: { hovering in
+                    accessibilityLabel: "\(settings.t(.meterLedShadowLabel)) · \(shadowTooltip(hist))",
+                    onHoverChanged: { hovering in
                         isHoveringShadow = hovering
                         onHoverShadow?(hovering)
+                    },
+                    onTap: {
+                        onToggleShadowOverlay?()
                     }
                 )
 
                 Spacer()
 
-                let hiColor = highlightIndicatorColor(hist)
-                clippingIndicatorButton(
-                    isClipped: hist.highlightClipped,
-                    triangleColor: hiColor,
-                    glowColor: hist.highlightClipped ? hiColor.opacity(0.50) : .clear,
-                    isOverlayLocked: isHighlightOverlayOn,
-                    overlayAccent: BlixTheme.safelightCrimson,
-                    isHovering: isHoveringHighlight,
-                    badgeAlignment: .topTrailing,
+                MeterLED(
+                    isLit: hist.highlightClipped,
+                    color: highlightIndicatorColor(hist),
+                    isLocked: isHighlightOverlayOn,
                     tooltip: highlightTooltip(hist),
-                    accessibilityLabel: highlightTooltip(hist),
-                    onTap: { onToggleHighlightOverlay?() },
-                    onHover: { hovering in
+                    accessibilityLabel: "\(settings.t(.meterLedHighlightLabel)) · \(highlightTooltip(hist))",
+                    onHoverChanged: { hovering in
                         isHoveringHighlight = hovering
                         onHoverHighlight?(hovering)
+                    },
+                    onTap: {
+                        onToggleHighlightOverlay?()
                     }
                 )
             }
             .padding(.horizontal, 2)
+            .padding(.top, 1)
         }
         .frame(height: 64)
+        // Crisp 1px top glass highlight inside the recessed metering window
+        .overlay(alignment: .top) {
+            Rectangle()
+                .fill(Color.white.opacity(0.08))
+                .frame(height: 1)
+                .padding(.horizontal, 1)
+                .allowsHitTesting(false)
+        }
         .overlay(
-            RoundedRectangle(cornerRadius: 8)
-                .stroke(Color.white.opacity(0.05), lineWidth: 0.75)
+            RoundedRectangle(cornerRadius: BlixTheme.radiusControl)
+                .stroke(BlixTheme.hairline, lineWidth: 1)
+                .allowsHitTesting(false)
         )
         .onDisappear {
             if isHoveringShadow {
@@ -169,77 +183,12 @@ struct HistogramView: View {
         }
     }
 
-    // MARK: - Interactive Clipping Indicator
-
-    @ViewBuilder
-    private func clippingIndicatorButton(
-        isClipped: Bool,
-        triangleColor: Color,
-        glowColor: Color,
-        isOverlayLocked: Bool,
-        overlayAccent: Color,
-        isHovering: Bool,
-        badgeAlignment: Alignment,
-        tooltip: String,
-        accessibilityLabel: String,
-        onTap: @escaping () -> Void,
-        onHover: @escaping (Bool) -> Void
-    ) -> some View {
-        Button(action: onTap) {
-            ZStack(alignment: badgeAlignment) {
-                Color.clear
-                    .frame(width: 20, height: 20)
-
-                ZStack {
-                    RoundedRectangle(cornerRadius: 3.5)
-                        .fill(
-                            isOverlayLocked
-                                ? overlayAccent.opacity(isHovering ? 0.28 : 0.20)
-                                : (isHovering ? Color.white.opacity(0.07) : Color.clear)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 3.5)
-                                .stroke(
-                                    isOverlayLocked
-                                        ? overlayAccent.opacity(0.85)
-                                        : (isHovering ? Color.white.opacity(0.14) : Color.clear),
-                                    lineWidth: 0.75
-                                )
-                        )
-                        .frame(width: 15, height: 12)
-
-                    ClippingTriangle()
-                        .fill(
-                            isClipped
-                                ? triangleColor
-                                : (isOverlayLocked
-                                    ? overlayAccent.opacity(0.85)
-                                    : Color.white.opacity(isHovering ? 0.34 : 0.14))
-                        )
-                        .frame(width: 8.5, height: 7.0)
-                        .shadow(color: glowColor, radius: 2.5)
-                }
-                .padding(.top, 2)
-                .padding(.horizontal, 2)
-            }
-            .frame(width: 20, height: 20)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .onHover(perform: onHover)
-        .help(tooltip)
-        .accessibilityLabel(accessibilityLabel)
-        .accessibilityAddTraits(isOverlayLocked ? .isSelected : [])
-    }
-
-    // MARK: - Channel Colors & Copy
-
-    private func shadowIndicatorColor(_ hist: HistogramData) -> Color {
-        hist.shadowClipped ? BlixTheme.paperIvory : Color.white.opacity(0.14)
-    }
+    // MARK: - Channel Colors & Copy (Additive R/G/B/Y/C/M/White Preservation)
 
     private func highlightIndicatorColor(_ hist: HistogramData) -> Color {
-        guard hist.highlightClipped else { return Color.white.opacity(0.14) }
+        guard hist.highlightClipped else {
+            return BlixTheme.safelightCrimson
+        }
         if hist.highlightAllChannelsClipped {
             return BlixTheme.paperIvory
         }

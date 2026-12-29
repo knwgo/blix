@@ -1,6 +1,16 @@
 import SwiftUI
 import AppKit
 
+enum BlixWindowID {
+    static let settings = "settings"
+    static let about = "about"
+}
+
+extension Notification.Name {
+    static let blixOpenSettingsWindow = Notification.Name("com.blix.openSettingsWindow")
+    static let blixOpenAboutWindow = Notification.Name("com.blix.openAboutWindow")
+}
+
 enum AppResources {
     static let bundle: Bundle? = {
         let bundleName = "blix_blix.bundle"
@@ -57,6 +67,7 @@ struct BlixApp: App {
     @NSApplicationDelegateAdaptor(BlixAppDelegate.self) var appDelegate
     @StateObject private var settings: AppSettings
     @StateObject private var viewModel: EditorViewModel
+    @Environment(\.openWindow) private var openWindow
 
     init() {
         let appSettings = AppSettings()
@@ -69,6 +80,12 @@ struct BlixApp: App {
             MainView(viewModel: viewModel, settings: settings)
                 .preferredColorScheme(.dark)
                 .onAppear {
+                    viewModel.openSettingsHandler = {
+                        openWindow(id: BlixWindowID.settings)
+                    }
+                    viewModel.openAboutHandler = {
+                        openWindow(id: BlixWindowID.about)
+                    }
                     let args = CommandLine.arguments.dropFirst()
                     if let path = args.first(where: { !$0.hasPrefix("-") }) {
                         viewModel.handleCLIArgument(path: path)
@@ -76,9 +93,21 @@ struct BlixApp: App {
                         viewModel.restoreLastSessionIfNeeded()
                     }
                 }
+                .onReceive(NotificationCenter.default.publisher(for: .blixOpenSettingsWindow)) { _ in
+                    openWindow(id: BlixWindowID.settings)
+                }
+                .onReceive(NotificationCenter.default.publisher(for: .blixOpenAboutWindow)) { _ in
+                    openWindow(id: BlixWindowID.about)
+                }
         }
         .windowStyle(.hiddenTitleBar)
         .commands {
+            CommandGroup(replacing: .appInfo) {
+                Button(settings.t(.aboutTitle)) {
+                    openWindow(id: BlixWindowID.about)
+                }
+            }
+
             CommandGroup(replacing: .newItem) {
                 Button(settings.t(.openRAW)) {
                     viewModel.openRAWFilesDialog()
@@ -101,9 +130,21 @@ struct BlixApp: App {
 
             CommandGroup(replacing: .appSettings) {
                 Button(settings.t(.settings)) {
-                    viewModel.showSettingsSheet = true
+                    openWindow(id: BlixWindowID.settings)
                 }
                 .keyboardShortcut(",", modifiers: .command)
+            }
+
+            CommandGroup(replacing: .undoRedo) {
+                Button(settings.t(.undoAction)) {
+                    performUndoCommand()
+                }
+                .keyboardShortcut("z", modifiers: .command)
+
+                Button(settings.t(.redoAction)) {
+                    performRedoCommand()
+                }
+                .keyboardShortcut("z", modifiers: [.command, .shift])
             }
 
             CommandMenu(settings.t(.menuWorkspace)) {
@@ -186,5 +227,67 @@ struct BlixApp: App {
                 .disabled(viewModel.selectedItemURL == nil)
             }
         }
+
+        Window(settings.t(.settingsTitle), id: BlixWindowID.settings) {
+            SettingsView(settings: settings, viewModel: viewModel)
+                .preferredColorScheme(.dark)
+        }
+        .windowResizability(.contentSize)
+        .defaultPosition(.center)
+
+        Window(settings.t(.aboutTitle), id: BlixWindowID.about) {
+            AboutView(settings: settings)
+                .preferredColorScheme(.dark)
+        }
+        .windowResizability(.contentSize)
+        .defaultPosition(.center)
+    }
+
+    @MainActor
+    private var isKeyWindowAuxiliaryOrSheet: Bool {
+        guard let keyWindow = NSApp.keyWindow else { return false }
+        if keyWindow.sheetParent != nil || keyWindow.attachedSheet != nil {
+            return true
+        }
+        let identifier = keyWindow.identifier?.rawValue ?? ""
+        return identifier.hasPrefix(BlixWindowID.settings) || identifier.hasPrefix(BlixWindowID.about)
+    }
+
+    @MainActor
+    private func performUndoCommand() {
+        if let textView = NSApp.keyWindow?.firstResponder as? NSTextView {
+            if !NSApp.sendAction(Selector(("undo:")), to: nil, from: nil) {
+                textView.undoManager?.undo()
+            }
+            return
+        }
+        if viewModel.workspaceMode == .darkroom,
+           !isKeyWindowAuxiliaryOrSheet,
+           !viewModel.showExportSheet,
+           !viewModel.showRejectReviewSheet,
+           viewModel.canUndoDarkroomEdit {
+            viewModel.undoDarkroomEdit()
+            return
+        }
+        NSApp.sendAction(Selector(("undo:")), to: nil, from: nil)
+    }
+
+    @MainActor
+    private func performRedoCommand() {
+        if let textView = NSApp.keyWindow?.firstResponder as? NSTextView {
+            if !NSApp.sendAction(Selector(("redo:")), to: nil, from: nil) {
+                textView.undoManager?.redo()
+            }
+            return
+        }
+        if viewModel.workspaceMode == .darkroom,
+           !isKeyWindowAuxiliaryOrSheet,
+           !viewModel.showExportSheet,
+           !viewModel.showRejectReviewSheet,
+           viewModel.canRedoDarkroomEdit {
+            viewModel.redoDarkroomEdit()
+            return
+        }
+        NSApp.sendAction(Selector(("redo:")), to: nil, from: nil)
     }
 }

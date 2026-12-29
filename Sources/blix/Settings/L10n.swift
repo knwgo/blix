@@ -66,11 +66,64 @@ enum L10n {
         case activeRollsTitle, addRoll, rescanRoll, renameRoll, finishRoll, rollOffline, rollOfflineHint, renameRollPrompt
         case cleanRejectedBtn, rejectReviewTitle, rejectReviewNotice, rescuePhoto, moveToTrashAction, confirmTrashTitle, confirmTrashBtn, allRejectedRescued, toggleSidebar
         case notice, ok, decodingRAW, noRAWsFoundInDrop
+
+        // Undo / Redo (P0-3)
+        case undoAction, redoAction, undoDarkroomTooltip, redoDarkroomTooltip
+
+        // Print Bench (§3.6)
+        case printBenchTitle, printAdvancedSection, printChangeBtn, printDevelopsInTrayHint
+        case printPreviewLabel, printPreviewMatNote, printAction
+        case numberedPrintToggle, numberedPrintSubtitle
+        case printAskEveryTimeShort, printResOriginalShort
+
+        // Empty State (§3.9)
+        case emptyLoadFirstRollBtn, emptyCameraBackSubtitle, emptyCameraBackBadge
+
+        // About Film Box Data Sheet (§3.9)
+        case aboutTitle, aboutLotLabel, aboutExpBadge, aboutIsoLabel
+        case aboutEngineSubtitle, aboutDesignPrinciple
+        case aboutProcessLabel, aboutEngineLabel, aboutFormatLabel, aboutFooterNote
+
+        // Rolls Sidebar Metadata (§3.8)
+        case rollFrameCountFmt, rollPickedCountFmt, rollRejectedCountFmt, rollCanisterProgressLabel
+
+        // Frame Counter & Culling (§2.3, §3.2, §3.4)
+        case cullPickedLabel, cullRejectedLabel, frameCounterFormat, frameCounterAccessibility
+
+        // ASA Grain Dial (§2.2, §3.5)
+        case grainDialOff, grainDialLabel, grainDialAccessibility
+
+        // Compact Toolbar, Darkroom Instruments & Accessibility Labels (P0-1, §2, §3)
+        case toolbarSearchToggle, toolbarRatingFilter, toolbarViewModeToggle, toolbarGridSizeLabel
+        case loadedFilmWindowLabel, loadedFilmEmptyLabel
+        case easelTopBladeLabel, easelBottomBladeLabel, easelLeftBladeLabel, easelRightBladeLabel, easelCropRegionLabel
+        case meterLedShadowLabel, meterLedHighlightLabel, meterLedShadowTooltip, meterLedHighlightTooltip
+        case shutterPrintTooltip
+        case modeDialWorkspaceLabel, modeDialInspectorLabel, slideMountLabel
     }
 
     static func text(_ key: Key, lang: AppLanguage) -> String {
         let pair = translations[key] ?? ("", "")
         return lang == .zhHans ? pair.0 : pair.1
+    }
+
+    static func formatFrameCount(_ count: Int, lang: AppLanguage) -> String {
+        if lang == .en && count == 1 {
+            return "1 frame"
+        }
+        return String(format: text(.rollFrameCountFmt, lang: lang), count)
+    }
+
+    static func formatPickedCount(_ count: Int, lang: AppLanguage) -> String {
+        String(format: text(.rollPickedCountFmt, lang: lang), count)
+    }
+
+    static func formatRejectedCount(_ count: Int, lang: AppLanguage) -> String {
+        String(format: text(.rollRejectedCountFmt, lang: lang), count)
+    }
+
+    static func formatFramePosition(current: Int, total: Int, lang: AppLanguage) -> String {
+        String(format: text(.frameCounterFormat, lang: lang), current, total)
     }
 
     private static let translations: [Key: (String, String)] = [
@@ -415,6 +468,95 @@ enum L10n {
         .noRAWsFoundInDrop: (
             "未发现支持的 RAW 照片（支持 NEF / ARW / CR2 / CR3 / RAF / DNG 等）。",
             "No supported RAW photos found (NEF / ARW / CR2 / CR3 / RAF / DNG)."
-        )
+        ),
+
+        // Undo / Redo (P0-3)
+        .undoAction: ("撤销", "Undo"),
+        .redoAction: ("重做", "Redo"),
+        .undoDarkroomTooltip: ("撤销暗房调整 (⌘Z)", "Undo Darkroom Edit (⌘Z)"),
+        .redoDarkroomTooltip: ("重做暗房调整 (⇧⌘Z)", "Redo Darkroom Edit (⇧⌘Z)"),
+
+        // Print Bench (§3.6)
+        .printBenchTitle: ("冲印台", "Print Bench"),
+        .printAdvancedSection: ("高级", "Advanced"),
+        .printChangeBtn: ("更改…", "Change…"),
+        .printDevelopsInTrayHint: ("在冲洗盘中显影", "Develops in chemical tray"),
+        .printPreviewLabel: ("相纸预览", "Print Preview"),
+        .printPreviewMatNote: ("不写入导出文件", "Preview mat only"),
+        .printAction: ("冲印", "Print"),
+        .numberedPrintToggle: ("编号相纸", "Numbered Print"),
+        .numberedPrintSubtitle: (
+            "在导出元数据与显影盘落印中标注独立递增编号",
+            "Stamps an archival sequential edition number on this print"
+        ),
+        .printAskEveryTimeShort: ("每次询问", "Ask"),
+        .printResOriginalShort: ("原尺寸", "Original"),
+
+        // Empty State (§3.9)
+        .emptyLoadFirstRollBtn: ("装入第一卷胶片", "Load Your First Roll"),
+        .emptyCameraBackSubtitle: (
+            "打开包含 RAW 或照片的文件夹，开始在 5000K 灯箱上挑片与暗房冲洗",
+            "Open a folder of RAW or photo files to cull on the 5000K light table and develop in the darkroom"
+        ),
+        .emptyCameraBackBadge: ("空片仓 · 35MM", "EMPTY CHAMBER · 35MM"),
+
+        // About Film Box Data Sheet (§3.9)
+        .aboutTitle: ("关于 Blix", "About Blix"),
+        .aboutLotLabel: ("批号", "LOT"),
+        .aboutExpBadge: ("36 EXP", "36 EXP"),
+        .aboutIsoLabel: ("感光度", "ISO"),
+        .aboutEngineSubtitle: ("彩色与黑白暗房引擎", "Color & B&W Darkroom Engine"),
+        .aboutDesignPrinciple: ("设计原则：扁平机身，机械灵魂", "Flat Body, Mechanical Soul"),
+        .aboutProcessLabel: ("冲洗工艺", "PROCESS"),
+        .aboutEngineLabel: ("核心引擎", "ENGINE"),
+        .aboutFormatLabel: ("片幅规格", "FORMAT"),
+        .aboutFooterNote: (
+            "纯本地 GPU 冲洗 · 零云端上传 · 原片无损",
+            "Local GPU Darkroom · Zero Cloud · Non-Destructive"
+        ),
+
+        // Rolls Sidebar Metadata (§3.8)
+        .rollFrameCountFmt: ("%d 张", "%d frames"),
+        .rollPickedCountFmt: ("%d 精选", "%d picked"),
+        .rollRejectedCountFmt: ("%d 废片", "%d rejected"),
+        .rollCanisterProgressLabel: ("精选进度", "Picked Progress"),
+
+        // Frame Counter & Culling (§2.3, §3.2, §3.4)
+        .cullPickedLabel: ("精选", "Picked"),
+        .cullRejectedLabel: ("废片", "Rejected"),
+        .frameCounterFormat: ("第 %d / %d 帧", "Frame %d of %d"),
+        .frameCounterAccessibility: ("当前第 %d 帧，共 %d 帧", "Frame %d of %d"),
+
+        // ASA Grain Dial (§2.2, §3.5)
+        .grainDialOff: ("关闭", "OFF"),
+        .grainDialLabel: ("经典颗粒", "Grain ISO"),
+        .grainDialAccessibility: ("颗粒感光度拨盘", "Grain ISO Detent Dial"),
+
+        // Compact Toolbar, Darkroom Instruments & Accessibility Labels (P0-1, §2, §3)
+        .toolbarSearchToggle: ("搜索文件名", "Search Filename"),
+        .toolbarRatingFilter: ("按星级筛选", "Filter by Star Rating"),
+        .toolbarViewModeToggle: ("切换灯箱与网格视图", "Switch Light Table and Grid View"),
+        .toolbarGridSizeLabel: ("网格缩略图尺寸", "Grid Thumbnail Size"),
+        .loadedFilmWindowLabel: ("当前装载胶卷", "Loaded Film Stock"),
+        .loadedFilmEmptyLabel: ("未装入胶卷", "No Film Loaded"),
+        .easelTopBladeLabel: ("放大机上遮边条", "Top Easel Crop Blade"),
+        .easelBottomBladeLabel: ("放大机下遮边条", "Bottom Easel Crop Blade"),
+        .easelLeftBladeLabel: ("放大机左遮边条", "Left Easel Crop Blade"),
+        .easelRightBladeLabel: ("放大机右遮边条", "Right Easel Crop Blade"),
+        .easelCropRegionLabel: ("相纸夹取景区域", "Easel Crop Frame"),
+        .meterLedShadowLabel: ("阴影死黑测光指示灯", "Shadow Clipping Meter LED"),
+        .meterLedHighlightLabel: ("高光死白测光指示灯", "Highlight Clipping Meter LED"),
+        .meterLedShadowTooltip: (
+            "阴影死黑警告 · 悬停预览，点击或按 J 锁定画布提示",
+            "Shadow Clipping LED · Hover to peek, click or press J to lock overlay"
+        ),
+        .meterLedHighlightTooltip: (
+            "高光死白警告 · 悬停预览，点击或按 J 锁定画布提示",
+            "Highlight Clipping LED · Hover to peek, click or press J to lock overlay"
+        ),
+        .shutterPrintTooltip: ("按下快门进入暗房冲印 (⇧⌘E)", "Release shutter to print (⇧⌘E)"),
+        .modeDialWorkspaceLabel: ("工作区模式转盘", "Workspace Mode Dial"),
+        .modeDialInspectorLabel: ("暗房参数页签转盘", "Darkroom Stage Mode Dial"),
+        .slideMountLabel: ("35mm 幻灯片框", "35mm Slide Mount")
     ]
 }

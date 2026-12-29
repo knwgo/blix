@@ -2,6 +2,153 @@ import SwiftUI
 import AppKit
 import BlixCore
 
+// MARK: - Enlarger Masking Easel Frame (§3.5, P0-2 Zero Layout Shift)
+
+/// 4-blade flat matte graphite enlarger masking easel wrapping the Darkroom canvas.
+/// Maintains an IDENTICAL constant blade thickness (`12pt`) in both viewing and cropping modes
+/// so entering/exiting Crop causes 0.0pt layout shift on the canvas, filmstrip, and bottom bar.
+struct EaselFrame<Content: View>: View {
+    let isCropping: Bool
+    @ViewBuilder let content: () -> Content
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private static var bladeThickness: CGFloat { 12 }
+
+    init(isCropping: Bool, @ViewBuilder content: @escaping () -> Content) {
+        self.isCropping = isCropping
+        self.content = content
+    }
+
+    var body: some View {
+        let t = Self.bladeThickness
+
+        ZStack {
+            // Pure flat darkroom surround (#0A0A0A) visible when viewing (zero masking blades/ticks)
+            BlixTheme.obsidianBg
+
+            // Enlarger masking blades, corner miter joints & millimeter ruler ticks — shown ONLY in Crop mode
+            Canvas { ctx, size in
+                let w = size.width
+                let h = size.height
+                guard w > t * 2, h > t * 2 else { return }
+
+                let innerRect = CGRect(x: t, y: t, width: w - t * 2, height: h - t * 2)
+
+                // Flat matte graphite masking blades surround (#181818) with dark light-trap aperture
+                ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(BlixTheme.cardBg))
+                ctx.fill(Path(innerRect), with: .color(BlixTheme.obsidianBg))
+
+                // Subtle 4-blade mechanical overlap joints at the 4 corners
+                var joints = Path()
+                // Top-left & top-right blade overlaps
+                joints.move(to: CGPoint(x: t, y: 0))
+                joints.addLine(to: CGPoint(x: t, y: t))
+                joints.move(to: CGPoint(x: w - t, y: 0))
+                joints.addLine(to: CGPoint(x: w - t, y: t))
+                // Bottom-left & bottom-right blade overlaps
+                joints.move(to: CGPoint(x: t, y: h - t))
+                joints.addLine(to: CGPoint(x: t, y: h))
+                joints.move(to: CGPoint(x: w - t, y: h - t))
+                joints.addLine(to: CGPoint(x: w - t, y: h))
+                // Horizontal blade seam lines
+                joints.move(to: CGPoint(x: 0, y: t))
+                joints.addLine(to: CGPoint(x: t, y: t))
+                joints.move(to: CGPoint(x: w - t, y: t))
+                joints.addLine(to: CGPoint(x: w, y: t))
+                joints.move(to: CGPoint(x: 0, y: h - t))
+                joints.addLine(to: CGPoint(x: t, y: h - t))
+                joints.move(to: CGPoint(x: w - t, y: h - t))
+                joints.addLine(to: CGPoint(x: w, y: h - t))
+                ctx.stroke(joints, with: .color(BlixTheme.hairline), lineWidth: 0.75)
+
+                // Engraved millimeter ticks facing the image along all 4 blades
+                let stepPt: CGFloat = 6.0
+                let minorColor = BlixTheme.warmStone.opacity(0.45)
+                let majorColor = BlixTheme.silverInk.opacity(0.65)
+
+                var minorTicks = Path()
+                var majorTicks = Path()
+
+                // Horizontal blades (top & bottom), centered from midpoint outward for symmetric registration
+                let midX = innerRect.midX
+                let halfCountX = Int(floor((innerRect.width * 0.5 - 4) / stepPt))
+                if halfCountX >= 0 {
+                    for k in -halfCountX...halfCountX {
+                        let x = midX + CGFloat(k) * stepPt
+                        let absK = abs(k)
+                        let isCm = (absK % 10 == 0)
+                        let isHalfCm = (absK % 5 == 0)
+                        let tickLen: CGFloat = isCm ? 6.0 : (isHalfCm ? 4.25 : 2.5)
+                        let targetIsMajor = isCm || isHalfCm
+
+                        if targetIsMajor {
+                            majorTicks.move(to: CGPoint(x: x, y: innerRect.minY))
+                            majorTicks.addLine(to: CGPoint(x: x, y: innerRect.minY - tickLen))
+                            majorTicks.move(to: CGPoint(x: x, y: innerRect.maxY))
+                            majorTicks.addLine(to: CGPoint(x: x, y: innerRect.maxY + tickLen))
+                        } else {
+                            minorTicks.move(to: CGPoint(x: x, y: innerRect.minY))
+                            minorTicks.addLine(to: CGPoint(x: x, y: innerRect.minY - tickLen))
+                            minorTicks.move(to: CGPoint(x: x, y: innerRect.maxY))
+                            minorTicks.addLine(to: CGPoint(x: x, y: innerRect.maxY + tickLen))
+                        }
+                    }
+                }
+
+                // Vertical blades (left & right), centered from midpoint outward
+                let midY = innerRect.midY
+                let halfCountY = Int(floor((innerRect.height * 0.5 - 4) / stepPt))
+                if halfCountY >= 0 {
+                    for k in -halfCountY...halfCountY {
+                        let y = midY + CGFloat(k) * stepPt
+                        let absK = abs(k)
+                        let isCm = (absK % 10 == 0)
+                        let isHalfCm = (absK % 5 == 0)
+                        let tickLen: CGFloat = isCm ? 6.0 : (isHalfCm ? 4.25 : 2.5)
+                        let targetIsMajor = isCm || isHalfCm
+
+                        if targetIsMajor {
+                            majorTicks.move(to: CGPoint(x: innerRect.minX, y: y))
+                            majorTicks.addLine(to: CGPoint(x: innerRect.minX - tickLen, y: y))
+                            majorTicks.move(to: CGPoint(x: innerRect.maxX, y: y))
+                            majorTicks.addLine(to: CGPoint(x: innerRect.maxX + tickLen, y: y))
+                        } else {
+                            minorTicks.move(to: CGPoint(x: innerRect.minX, y: y))
+                            minorTicks.addLine(to: CGPoint(x: innerRect.minX - tickLen, y: y))
+                            minorTicks.move(to: CGPoint(x: innerRect.maxX, y: y))
+                            minorTicks.addLine(to: CGPoint(x: innerRect.maxX + tickLen, y: y))
+                        }
+                    }
+                }
+
+                ctx.stroke(minorTicks, with: .color(minorColor), lineWidth: 0.7)
+                ctx.stroke(majorTicks, with: .color(majorColor), lineWidth: 0.85)
+            }
+            .opacity(isCropping ? 1.0 : 0.0)
+            .allowsHitTesting(false)
+
+            // Constant-inset image aperture: identical 12pt geometry in both modes -> 0.0px layout shift (P0-2)
+            content()
+                .padding(t)
+
+            // Inner blade rim highlight & outer easel hairline — shown ONLY in Crop mode (paperIvory, never vermilion)
+            ZStack {
+                Rectangle()
+                    .inset(by: t - 0.5)
+                    .stroke(BlixTheme.paperIvory.opacity(0.35), lineWidth: 1)
+
+                Rectangle()
+                    .stroke(BlixTheme.hairline, lineWidth: 1)
+            }
+            .opacity(isCropping ? 1.0 : 0.0)
+            .allowsHitTesting(false)
+        }
+        .animation(BlixMotion.resolve(BlixMotion.panel, reduceMotion: reduceMotion), value: isCropping)
+    }
+}
+
+// MARK: - Interactive Enlarger Masking Blades & Viewfinder Brightline Crop Overlay
+
 struct CropOverlayView: View {
     @Binding var cropRect: CGRect
     let aspectRatio: CropAspectRatio
@@ -13,6 +160,7 @@ struct CropOverlayView: View {
     let onCommit: () -> Void
     let onCancel: () -> Void
 
+    @AppStorage("blix.settings.language") private var languageRaw: String = ""
     @State private var dragStartCrop: CGRect?
     @State private var activeHandle: Handle?
 
@@ -20,6 +168,18 @@ struct CropOverlayView: View {
         case move
         case topLeft, topRight, bottomLeft, bottomRight
         case top, bottom, left, right
+    }
+
+    private var currentLanguage: AppLanguage {
+        if let parsed = AppLanguage(rawValue: languageRaw) {
+            return parsed
+        }
+        let sys = Locale.preferredLanguages.first ?? "en"
+        return sys.hasPrefix("zh") ? .zhHans : .en
+    }
+
+    private func t(_ key: L10n.Key) -> String {
+        L10n.text(key, lang: currentLanguage)
     }
 
     private var rotatedSourceSize: (w: Int, h: Int) {
@@ -49,7 +209,7 @@ struct CropOverlayView: View {
         let sz = rotatedSourceSize
         let pw = max(1, Int((CGFloat(sz.w) * cropRect.width).rounded()))
         let ph = max(1, Int((CGFloat(sz.h) * cropRect.height).rounded()))
-        return "\(pw) × \(ph) px"
+        return "\(pw) × \(ph) PX"
     }
 
     var body: some View {
@@ -63,15 +223,15 @@ struct CropOverlayView: View {
             )
 
             ZStack {
-                // Dimmed area outside crop
+                // Matte enlarger masking blades closing over the masked outer area (flat, zero gradients)
                 Path { path in
                     path.addRect(imgRect)
                     path.addRect(box)
                 }
-                .fill(Color.black.opacity(0.58), style: FillStyle(eoFill: true))
+                .fill(BlixTheme.obsidianBg.opacity(0.74), style: FillStyle(eoFill: true))
                 .allowsHitTesting(false)
 
-                // Crop interior: move gesture + rule-of-thirds / straighten sub-grid
+                // Viewfinder brightline aperture interior: drag-to-pan + brightline composition guides
                 ZStack {
                     Color.clear
                         .contentShape(Rectangle())
@@ -88,10 +248,10 @@ struct CropOverlayView: View {
                                 p.addLine(to: CGPoint(x: box.width, y: fy))
                             }
                         }
-                        .stroke(Color.white.opacity(0.22), lineWidth: 0.5)
+                        .stroke(BlixTheme.paperIvory.opacity(0.18), lineWidth: 0.5)
                     }
 
-                    // 3x3 Rule-of-thirds nine-grid
+                    // 3x3 Rule-of-thirds viewfinder composition lines
                     Path { p in
                         for i in 1...2 {
                             let fx = box.width * CGFloat(i) / 3.0
@@ -102,13 +262,43 @@ struct CropOverlayView: View {
                             p.addLine(to: CGPoint(x: box.width, y: fy))
                         }
                     }
-                    .stroke(Color.white.opacity(isStraightening ? 0.65 : 0.45), lineWidth: isStraightening ? 1.0 : 0.75)
+                    .stroke(
+                        BlixTheme.paperIvory.opacity(isStraightening ? 0.58 : (activeHandle != nil ? 0.44 : 0.30)),
+                        lineWidth: isStraightening ? 1.0 : 0.75
+                    )
 
+                    // Rangefinder brightline center registration ticks (subtle crosshair gap)
+                    if box.width > 64 && box.height > 64 {
+                        Path { p in
+                            let cx = box.width * 0.5
+                            let cy = box.height * 0.5
+                            let gap: CGFloat = 3.5
+                            let arm: CGFloat = 7.0
+                            p.move(to: CGPoint(x: cx - gap - arm, y: cy))
+                            p.addLine(to: CGPoint(x: cx - gap, y: cy))
+                            p.move(to: CGPoint(x: cx + gap, y: cy))
+                            p.addLine(to: CGPoint(x: cx + gap + arm, y: cy))
+                            p.move(to: CGPoint(x: cx, y: cy - gap - arm))
+                            p.addLine(to: CGPoint(x: cx, y: cy - gap))
+                            p.move(to: CGPoint(x: cx, y: cy + gap))
+                            p.addLine(to: CGPoint(x: cx, y: cy + gap + arm))
+                        }
+                        .stroke(
+                            BlixTheme.paperIvory.opacity(activeHandle != nil ? 0.52 : 0.28),
+                            lineWidth: 0.85
+                        )
+                    }
+
+                    // Outer dark shadow hairline + crisp viewfinder brightline frame border
                     Rectangle()
-                        .stroke(Color.white.opacity(0.92), lineWidth: 1.25)
+                        .stroke(Color.black.opacity(0.55), lineWidth: 2.25)
+                    Rectangle()
+                        .stroke(BlixTheme.paperIvory.opacity(0.92), lineWidth: 1.0)
                 }
                 .frame(width: max(1, box.width), height: max(1, box.height))
                 .position(x: box.midX, y: box.midY)
+                .blixCursor(activeHandle == .move ? .closedHand : .openHand)
+                .accessibilityLabel(t(.easelCropRegionLabel))
                 .gesture(
                     DragGesture(minimumDistance: 1)
                         .onChanged { value in
@@ -129,40 +319,69 @@ struct CropOverlayView: View {
                         }
                 )
 
-                // 4 Edge Handles
-                edgeHandle(at: CGPoint(x: box.midX, y: box.minY), horizontal: true, handle: .top, imgRect: imgRect)
-                edgeHandle(at: CGPoint(x: box.midX, y: box.maxY), horizontal: true, handle: .bottom, imgRect: imgRect)
-                edgeHandle(at: CGPoint(x: box.minX, y: box.midY), horizontal: false, handle: .left, imgRect: imgRect)
-                edgeHandle(at: CGPoint(x: box.maxX, y: box.midY), horizontal: false, handle: .right, imgRect: imgRect)
+                // 4 Draggable Enlarger Masking Blade Edges (full-edge hit target + machined grip bar)
+                edgeHandle(
+                    at: CGPoint(x: box.midX, y: box.minY),
+                    spanLength: max(28, box.width - 32),
+                    horizontal: true,
+                    handle: .top,
+                    accessibilityLabel: t(.easelTopBladeLabel),
+                    imgRect: imgRect
+                )
+                edgeHandle(
+                    at: CGPoint(x: box.midX, y: box.maxY),
+                    spanLength: max(28, box.width - 32),
+                    horizontal: true,
+                    handle: .bottom,
+                    accessibilityLabel: t(.easelBottomBladeLabel),
+                    imgRect: imgRect
+                )
+                edgeHandle(
+                    at: CGPoint(x: box.minX, y: box.midY),
+                    spanLength: max(28, box.height - 32),
+                    horizontal: false,
+                    handle: .left,
+                    accessibilityLabel: t(.easelLeftBladeLabel),
+                    imgRect: imgRect
+                )
+                edgeHandle(
+                    at: CGPoint(x: box.maxX, y: box.midY),
+                    spanLength: max(28, box.height - 32),
+                    horizontal: false,
+                    handle: .right,
+                    accessibilityLabel: t(.easelRightBladeLabel),
+                    imgRect: imgRect
+                )
 
-                // 4 Corner L-Bracket Handles
+                // 4 Viewfinder Brightline Corner L-Bracket Handles
                 cornerHandle(at: CGPoint(x: box.minX, y: box.minY), handle: .topLeft, imgRect: imgRect)
                 cornerHandle(at: CGPoint(x: box.maxX, y: box.minY), handle: .topRight, imgRect: imgRect)
                 cornerHandle(at: CGPoint(x: box.minX, y: box.maxY), handle: .bottomLeft, imgRect: imgRect)
                 cornerHandle(at: CGPoint(x: box.maxX, y: box.maxY), handle: .bottomRight, imgRect: imgRect)
 
-                // Live pixel dimensions pill while dragging
+                // Live engraved pixel dimensions HUD badge while dragging
                 if activeHandle != nil {
                     Text(pixelDimensionsText)
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .blixEngraving(size: 11, tracking: 0.4)
+                        .contentTransition(.numericText())
                         .foregroundStyle(BlixTheme.paperIvory)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(BlixTheme.obsidianBg.opacity(0.84), in: Capsule())
-                        .overlay(Capsule().stroke(BlixTheme.hairline, lineWidth: 1))
+                        .padding(.horizontal, 8)
+                        .frame(height: 22, alignment: .center)
+                        .background(
+                            BlixTheme.obsidianBg.opacity(0.92),
+                            in: RoundedRectangle(cornerRadius: BlixTheme.radiusControl)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: BlixTheme.radiusControl)
+                                .stroke(BlixTheme.strongBorder, lineWidth: 0.75)
+                        )
                         .position(x: box.midX, y: min(imgRect.maxY - 18, box.maxY + 20))
                         .allowsHitTesting(false)
                 }
 
-                // Angle badge if straightening inside crop mode
+                // Angle HUD badge if straightening inside crop mode
                 if isStraightening {
-                    Text(String(format: "%+.1f°", straightenDegrees))
-                        .font(.system(size: 12, weight: .bold, design: .monospaced))
-                        .foregroundStyle(BlixTheme.safelightAmber)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(BlixTheme.obsidianBg.opacity(0.86), in: Capsule())
-                        .overlay(Capsule().stroke(BlixTheme.safelightAmber.opacity(0.45), lineWidth: 1))
+                    StraightenAngleBadge(degrees: straightenDegrees)
                         .position(x: imgRect.midX, y: imgRect.minY + 24)
                         .allowsHitTesting(false)
                 }
@@ -176,7 +395,7 @@ struct CropOverlayView: View {
         }
     }
 
-    // MARK: - Handles
+    // MARK: - Handles (Brightline Corner Brackets & Flat Blade Edge Grips)
 
     @ViewBuilder
     private func cornerHandle(at point: CGPoint, handle: Handle, imgRect: CGRect) -> some View {
@@ -185,18 +404,31 @@ struct CropOverlayView: View {
         let isTop = (handle == .topLeft || handle == .topRight)
         let sx: CGFloat = isLeft ? 1 : -1
         let sy: CGFloat = isTop ? 1 : -1
+        let isActive = (activeHandle == handle)
 
         ZStack {
+            // Crisp dark backing stroke for contrast on bright highlights
             Path { p in
                 p.move(to: CGPoint(x: 14 + sx * arm, y: 14))
                 p.addLine(to: CGPoint(x: 14, y: 14))
                 p.addLine(to: CGPoint(x: 14, y: 14 + sy * arm))
             }
-            .stroke(Color.white, style: StrokeStyle(lineWidth: 2.75, lineCap: .square, lineJoin: .miter))
-            .shadow(color: .black.opacity(0.75), radius: 1.5)
+            .stroke(Color.black.opacity(0.75), style: StrokeStyle(lineWidth: 4.0, lineCap: .square, lineJoin: .miter))
+
+            // Flat sharp brightline L-bracket
+            Path { p in
+                p.move(to: CGPoint(x: 14 + sx * arm, y: 14))
+                p.addLine(to: CGPoint(x: 14, y: 14))
+                p.addLine(to: CGPoint(x: 14, y: 14 + sy * arm))
+            }
+            .stroke(
+                isActive ? BlixTheme.paperBright : BlixTheme.paperIvory,
+                style: StrokeStyle(lineWidth: 2.25, lineCap: .square, lineJoin: .miter)
+            )
         }
         .frame(width: 28, height: 28)
         .contentShape(Rectangle())
+        .blixCursor(.crosshair)
         .position(point)
         .gesture(
             DragGesture(minimumDistance: 0)
@@ -216,15 +448,34 @@ struct CropOverlayView: View {
     }
 
     @ViewBuilder
-    private func edgeHandle(at point: CGPoint, horizontal: Bool, handle: Handle, imgRect: CGRect) -> some View {
+    private func edgeHandle(
+        at point: CGPoint,
+        spanLength: CGFloat,
+        horizontal: Bool,
+        handle: Handle,
+        accessibilityLabel: String,
+        imgRect: CGRect
+    ) -> some View {
+        let isActive = (activeHandle == handle)
+        let gripW: CGFloat = horizontal ? 24 : 3
+        let gripH: CGFloat = horizontal ? 3 : 24
+        let hitW: CGFloat = horizontal ? spanLength : 20
+        let hitH: CGFloat = horizontal ? 20 : spanLength
+
         ZStack {
-            Capsule()
-                .fill(Color.white)
-                .frame(width: horizontal ? 22 : 3.5, height: horizontal ? 3.5 : 22)
-                .shadow(color: .black.opacity(0.75), radius: 1.5)
+            // Flat machined blade grip bar (zero rounded capsule pill / glow)
+            Rectangle()
+                .fill(isActive ? BlixTheme.paperBright : BlixTheme.paperIvory)
+                .frame(width: gripW, height: gripH)
+                .overlay(
+                    Rectangle()
+                        .stroke(Color.black.opacity(0.70), lineWidth: 0.75)
+                )
         }
-        .frame(width: 28, height: 28)
+        .frame(width: hitW, height: hitH)
         .contentShape(Rectangle())
+        .blixCursor(horizontal ? .resizeUpDown : .resizeLeftRight)
+        .accessibilityLabel(accessibilityLabel)
         .position(point)
         .gesture(
             DragGesture(minimumDistance: 0)
@@ -243,7 +494,7 @@ struct CropOverlayView: View {
         )
     }
 
-    // MARK: - Resize Math
+    // MARK: - Resize Math (100% Preserved)
 
     private func targetAspectRatio() -> Double? {
         switch aspectRatio {
@@ -410,7 +661,7 @@ struct StraightenGridOverlay: View {
                         p.addLine(to: CGPoint(x: rect.maxX, y: fy))
                     }
                 }
-                .stroke(Color.white.opacity(0.22), lineWidth: 0.5)
+                .stroke(BlixTheme.paperIvory.opacity(0.20), lineWidth: 0.5)
 
                 // 3x3 primary nine-grid lines
                 Path { p in
@@ -423,10 +674,10 @@ struct StraightenGridOverlay: View {
                         p.addLine(to: CGPoint(x: rect.maxX, y: fy))
                     }
                 }
-                .stroke(Color.white.opacity(0.68), lineWidth: 1.0)
+                .stroke(BlixTheme.paperIvory.opacity(0.68), lineWidth: 1.0)
                 .shadow(color: .black.opacity(0.65), radius: 1.5)
 
-                // Center crosshair
+                // Center viewfinder reticle (neutral paperIvory — Red Dot reserved for dial needle)
                 Path { p in
                     let cx = rect.midX
                     let cy = rect.midY
@@ -435,21 +686,41 @@ struct StraightenGridOverlay: View {
                     p.move(to: CGPoint(x: cx, y: cy - 12))
                     p.addLine(to: CGPoint(x: cx, y: cy + 12))
                 }
-                .stroke(BlixTheme.safelightAmber.opacity(0.88), lineWidth: 1.2)
+                .stroke(BlixTheme.paperIvory.opacity(0.92), lineWidth: 1.2)
                 .shadow(color: .black.opacity(0.6), radius: 1)
 
-                // Angle pill
-                Text(String(format: "%+.1f°", degrees))
-                    .font(.system(size: 12, weight: .bold, design: .monospaced))
-                    .foregroundStyle(BlixTheme.safelightAmber)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background(BlixTheme.obsidianBg.opacity(0.86), in: Capsule())
-                    .overlay(Capsule().stroke(BlixTheme.safelightAmber.opacity(0.45), lineWidth: 1))
+                // Angle HUD badge
+                StraightenAngleBadge(degrees: degrees)
                     .position(x: rect.midX, y: rect.minY + 24)
             }
         }
         .allowsHitTesting(false)
+    }
+}
+
+private struct StraightenAngleBadge: View {
+    let degrees: Float
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 6) {
+            Rectangle()
+                .fill(BlixTheme.paperIvory)
+                .frame(width: 2, height: 8)
+            Text(String(format: "%+.1f°", degrees))
+                .blixEngraving(size: 11, tracking: 0.4)
+                .contentTransition(.numericText(value: Double(degrees)))
+                .foregroundStyle(BlixTheme.paperIvory)
+        }
+        .padding(.horizontal, 9)
+        .frame(height: 22, alignment: .center)
+        .background(
+            BlixTheme.obsidianBg.opacity(0.92),
+            in: RoundedRectangle(cornerRadius: BlixTheme.radiusControl)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: BlixTheme.radiusControl)
+                .stroke(BlixTheme.strongBorder, lineWidth: 0.75)
+        )
     }
 }
 

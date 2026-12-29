@@ -35,6 +35,7 @@ public enum ShaderSource {
         float4 loupe1;              // active (0/1), drawableW, drawableH, 0
         float4 shadowThresholds;    // xyz: active-gamut shadow crush thresholds, w: 0
         float4 highlightThresholds; // xyz: active-gamut highlight clip thresholds, w: 0
+        float4 transition0;         // x: brightness, y: blurPx, z: safelightRed, w: photoOpacity
     };
 
     struct HistogramUniforms {
@@ -1433,10 +1434,72 @@ public enum ShaderSource {
         abTex.write(float4(a, b, aP, bP), gid);
     }
 
+    kernel void clarity_soft_prepare(
+        texture2d<float, access::sample> srcTex [[texture(0)]],
+        texture2d<float, access::write> dstTex [[texture(1)]],
+        constant float4& params [[buffer(0)]], // x: w, y: h
+        uint2 gid [[thread_position_in_grid]]
+    ) {
+        uint w = uint(params.x);
+        uint h = uint(params.y);
+        if (gid.x >= w || gid.y >= h) return;
+
+        constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+        float ratio = max(float(srcTex.get_width()) / float(w), float(srcTex.get_height()) / float(h));
+        int gridN = clamp(int(ceil(ratio * 0.5f)), 1, 8);
+        float2 cellSize = float2(1.0f / float(w), 1.0f / float(h));
+        float2 uvBase = float2(gid) * cellSize;
+
+        float3 sumRGB = float3(0.0f);
+        float sumSqMean = 0.0f;
+        for (int sy = 0; sy < gridN; sy++) {
+            float v = uvBase.y + ((float(sy) + 0.5f) / float(gridN)) * cellSize.y;
+            for (int sx = 0; sx < gridN; sx++) {
+                float uCoord = uvBase.x + ((float(sx) + 0.5f) / float(gridN)) * cellSize.x;
+                float3 rgb = clamp(srcTex.sample(s, float2(uCoord, v)).rgb, 0.0f, 1.0f);
+                sumRGB += rgb;
+                sumSqMean += dot(rgb, rgb) * (1.0f / 3.0f);
+            }
+        }
+        float invCount = 1.0f / float(gridN * gridN);
+        dstTex.write(float4(sumRGB * invCount, sumSqMean * invCount), gid);
+    }
+
+    kernel void clarity_soft_ab(
+        texture2d<float, access::read> statsTex [[texture(0)]],
+        texture2d<float, access::write> abTex [[texture(1)]],
+        constant float4& params [[buffer(0)]], // x: eps, y: w, z: h, w: order (<=1.25 -> 1st-order, else 1.5-order)
+        uint2 gid [[thread_position_in_grid]]
+    ) {
+        uint w = uint(params.y);
+        uint h = uint(params.z);
+        if (gid.x >= w || gid.y >= h) return;
+
+        float4 st = statsTex.read(gid);
+        float3 muRGB = clamp(st.rgb, 0.0f, 1.0f);
+        // Isotropic RGB color variance: equals exact var(I) on neutral gray and also detects iso-luminant chromatic edges
+        float varC = max(0.0f, st.w - dot(muRGB, muRGB) * (1.0f / 3.0f));
+        float eps = max(params.x, 1e-5f);
+        float a;
+        if (params.w <= 1.25f) {
+            // Smooth 1st-order edge-preserving guided-filter weight (fine-medium optical scale)
+            a = varC / (varC + eps);
+        } else {
+            // Smooth 1.5-order edge-preserving guided-filter weight (mid atmospheric scale; zero pow(), strictly >= 0)
+            float v15 = varC * sqrt(varC);
+            float e15 = eps * sqrt(eps);
+            a = v15 / (v15 + e15);
+        }
+        float3 bRGB = (1.0f - a) * muRGB;
+        abTex.write(float4(bRGB, a), gid);
+    }
+
     kernel void clarity_composite(
         texture2d<float, access::sample> baseTex [[texture(0)]],
         texture2d<float, access::sample> abTex [[texture(1)]],
         texture2d<float, access::write> dstTex [[texture(2)]],
+        texture2d<float, access::sample> softABTex [[texture(3)]],
+        texture2d<float, access::sample> softFineABTex [[texture(4)]],
         constant float4& params [[buffer(0)]], // x: clarity (-1..1), y: outW, z: outH, w: scannerTone (0..1)
         uint2 gid [[thread_position_in_grid]]
     ) {
@@ -1455,34 +1518,26 @@ public enum ShaderSource {
         const float3 lumaW = float3(0.2126f, 0.7152f, 0.0722f);
         float I = dot(baseRGB, lumaW);
 
-        float4 ab = abTex.sample(s, uv);
-        float envBaseLuma = clamp(ab.x * I + ab.y, 0.0f, 1.0f);
-        float midMask = smoothstep(0.02f, 0.14f, I) * (1.0f - smoothstep(0.86f, 0.99f, I));
         float clarity = params.x;
         float scannerTone = clamp(params.w, 0.0f, 1.0f);
 
         float3 outRGB = baseRGB;
-        if (abs(clarity) > 1e-4f) {
-            float lumaDelta;
-            if (clarity > 0.0f) {
-                // Positive clarity: band-pass out sensor micro-noise (resolution-normalized) while punching mid-frequency texture
-                float resNorm = clamp(max(float(w), float(h)) / 2048.0f, 1.0f, 2.5f);
-                float2 off = texel * (0.75f * resNorm);
-                float n1 = dot(clamp(baseTex.sample(s, uv + float2( off.x,  off.y)).rgb, 0.0f, 1.0f), lumaW);
-                float n2 = dot(clamp(baseTex.sample(s, uv + float2(-off.x,  off.y)).rgb, 0.0f, 1.0f), lumaW);
-                float n3 = dot(clamp(baseTex.sample(s, uv + float2( off.x, -off.y)).rgb, 0.0f, 1.0f), lumaW);
-                float n4 = dot(clamp(baseTex.sample(s, uv + float2(-off.x, -off.y)).rgb, 0.0f, 1.0f), lumaW);
-                float ISmooth = (I * 2.0f + n1 + n2 + n3 + n4) / 6.0f;
+        if (clarity > 1e-4f) {
+            // Positive clarity: band-pass out sensor micro-noise (resolution-normalized) while punching mid-frequency texture
+            float4 ab = abTex.sample(s, uv);
+            float midMask = smoothstep(0.02f, 0.14f, I) * (1.0f - smoothstep(0.86f, 0.99f, I));
+            float resNorm = clamp(max(float(w), float(h)) / 2048.0f, 1.0f, 2.5f);
+            float2 off = texel * (0.75f * resNorm);
+            float n1 = dot(clamp(baseTex.sample(s, uv + float2( off.x,  off.y)).rgb, 0.0f, 1.0f), lumaW);
+            float n2 = dot(clamp(baseTex.sample(s, uv + float2(-off.x,  off.y)).rgb, 0.0f, 1.0f), lumaW);
+            float n3 = dot(clamp(baseTex.sample(s, uv + float2( off.x, -off.y)).rgb, 0.0f, 1.0f), lumaW);
+            float n4 = dot(clamp(baseTex.sample(s, uv + float2(-off.x, -off.y)).rgb, 0.0f, 1.0f), lumaW);
+            float ISmooth = (I * 2.0f + n1 + n2 + n3 + n4) / 6.0f;
 
-                float baseLuma = clamp(ab.x * ISmooth + ab.y, 0.0f, 1.0f);
-                float midDetail = ISmooth - baseLuma;
-                float detailGate = smoothstep(0.0015f, 0.008f, abs(midDetail));
-                lumaDelta = clamp(midDetail * clarity * midMask * detailGate * 1.65f, -0.40f, 0.40f);
-            } else {
-                // Negative clarity: smoothly melt fine-to-medium texture toward edge-preserving baseLuma
-                float detail = I - envBaseLuma;
-                lumaDelta = clamp(detail * clarity * midMask * 0.95f, -0.40f, 0.40f);
-            }
+            float baseLuma = clamp(ab.x * ISmooth + ab.y, 0.0f, 1.0f);
+            float midDetail = ISmooth - baseLuma;
+            float detailGate = smoothstep(0.0015f, 0.008f, abs(midDetail));
+            float lumaDelta = clamp(midDetail * clarity * midMask * detailGate * 1.65f, -0.40f, 0.40f);
 
             float newLuma = clamp(I + lumaDelta, 0.0f, 1.0f);
             if (I > 0.02f) {
@@ -1491,12 +1546,22 @@ public enum ShaderSource {
             } else {
                 outRGB = baseRGB + float3(newLuma - I);
             }
-            if (clarity < 0.0f) {
-                // Subtle dreamy chroma softening on smoothed midtones
-                float chromaSoft = (-clarity) * midMask * 0.14f;
-                outRGB = mix(outRGB, float3(newLuma), chromaSoft);
-                gamutDelta *= (1.0f - chromaSoft);
-            }
+        } else if (clarity < -1e-4f) {
+            // Negative clarity: 2-scale full-RGB edge-preserving guided optical softening (fine-medium 1st-order +
+            // mid atmospheric 1.5-order) with spatially uniform convex RGB blend. Eliminates rainbow chroma
+            // amplification, white-ring solarization halos, 72px sky blotches, and sharp-snow/mush-cloud split.
+            float4 softMid = softABTex.sample(s, uv);
+            float4 softFine = softFineABTex.sample(s, uv);
+            float aMid = clamp(softMid.a, 0.0f, 1.0f);
+            float aFine = clamp(softFine.a, 0.0f, 1.0f);
+            float3 qMid = clamp(aMid * baseRGB + softMid.rgb, 0.0f, 1.0f);
+            float3 qFine = clamp(aFine * baseRGB + softFine.rgb, 0.0f, 1.0f);
+            float t = clamp(-clarity, 0.0f, 1.0f);
+            float wFine = t * 0.56f;
+            float wMid = t * 0.30f;
+            outRGB = baseRGB * (1.0f - wFine - wMid) + qFine * wFine + qMid * wMid;
+            float effKeep = (1.0f - wFine - wMid) + wFine * aFine + wMid * aMid;
+            gamutDelta *= effKeep;
         }
 
         float3 finalSRGB = outRGB + gamutDelta;
@@ -1507,6 +1572,7 @@ public enum ShaderSource {
         // high peak channel) are never misclassified as deep shadows and highlights never clip past 1.0,
         // while neutral dark shadows keep crisp, airy Frontier/Noritsu shadow lift.
         if (scannerTone > 1e-4f) {
+            float4 ab = abTex.sample(s, uv);
             float outAspect = float(w) / max(float(h), 1.0f);
             float2 aspectScale = (outAspect >= 1.0f)
                 ? float2(outAspect, 1.0f)
@@ -2758,7 +2824,7 @@ public enum ShaderSource {
         constant DisplayFragmentUniforms& u
     ) {
         if (uv.x < 0.0f || uv.x > 1.0f || uv.y < 0.0f || uv.y > 1.0f) {
-            return float3(0.043f, 0.043f, 0.047f); // #0B0B0C canvas
+            return float3(0.0392f, 0.0392f, 0.0392f); // #0A0A0A optical-neutral canvas
         }
         bool isLinear = u.flags.x > 0.5f;
         bool isWideGamutP3 = u.flags.y > 0.5f;
@@ -2807,6 +2873,72 @@ public enum ShaderSource {
         return displayCol;
     }
 
+    inline float3 sampleDisplayPhotoBlurred(
+        texture2d<float, access::sample> tex,
+        sampler s,
+        float2 uv,
+        float2 ddx,
+        float2 ddy,
+        constant DisplayFragmentUniforms& u
+    ) {
+        float blurPx = u.transition0.y;
+        if (blurPx <= 0.01f) {
+            return sampleDisplayPhoto(tex, s, uv, ddx, ddy, u);
+        }
+        if (uv.x < 0.0f || uv.x > 1.0f || uv.y < 0.0f || uv.y > 1.0f) {
+            return float3(0.0392f, 0.0392f, 0.0392f);
+        }
+        // Lightweight 9-tap separable Gaussian blur (1/16, 2/16, 1/16) active strictly during cueDrop landing
+        float2 stepX = ddx * blurPx;
+        float2 stepY = ddy * blurPx;
+        float2 uMin = float2(0.0f);
+        float2 uMax = float2(1.0f);
+
+        float3 c00 = sampleDisplayPhoto(tex, s, clamp(uv - stepX - stepY, uMin, uMax), ddx, ddy, u);
+        float3 c10 = sampleDisplayPhoto(tex, s, clamp(uv         - stepY, uMin, uMax), ddx, ddy, u);
+        float3 c20 = sampleDisplayPhoto(tex, s, clamp(uv + stepX - stepY, uMin, uMax), ddx, ddy, u);
+        float3 c01 = sampleDisplayPhoto(tex, s, clamp(uv - stepX,         uMin, uMax), ddx, ddy, u);
+        float3 c11 = sampleDisplayPhoto(tex, s, uv,                                    ddx, ddy, u);
+        float3 c21 = sampleDisplayPhoto(tex, s, clamp(uv + stepX,         uMin, uMax), ddx, ddy, u);
+        float3 c02 = sampleDisplayPhoto(tex, s, clamp(uv - stepX + stepY, uMin, uMax), ddx, ddy, u);
+        float3 c12 = sampleDisplayPhoto(tex, s, clamp(uv         + stepY, uMin, uMax), ddx, ddy, u);
+        float3 c22 = sampleDisplayPhoto(tex, s, clamp(uv + stepX + stepY, uMin, uMax), ddx, ddy, u);
+
+        return (c00 + c20 + c02 + c22) * 0.0625f
+             + (c10 + c01 + c21 + c12) * 0.125f
+             + c11 * 0.25f;
+    }
+
+    inline float3 applyDisplayTransition(
+        float3 col,
+        bool insidePhoto,
+        constant DisplayFragmentUniforms& u
+    ) {
+        float brightness = u.transition0.x;
+        float safelightRed = u.transition0.z;
+        float photoOpacity = u.transition0.w;
+
+        // Bit-for-bit neutral bypass when transition0 == (1.0, *, 0.0, 1.0)
+        if (abs(brightness - 1.0f) < 1e-4f && safelightRed <= 0.001f && photoOpacity >= 0.999f) {
+            return col;
+        }
+
+        float3 outCol = col;
+        if (insidePhoto && photoOpacity < 0.999f) {
+            outCol = mix(float3(0.0392f, 0.0392f, 0.0392f), outCol, clamp(photoOpacity, 0.0f, 1.0f));
+        }
+        if (abs(brightness - 1.0f) >= 1e-4f) {
+            float b = clamp(brightness, 0.0f, 2.0f);
+            outCol *= insidePhoto ? b : mix(1.0f, b, 0.35f);
+        }
+        if (safelightRed > 0.001f) {
+            float sr = clamp(safelightRed, 0.0f, 1.0f);
+            float3 rubySafelight = float3(0.14f, 0.018f, 0.015f);
+            outCol = mix(outCol, rubySafelight, insidePhoto ? sr : sr * 0.45f);
+        }
+        return outCol;
+    }
+
     fragment float4 display_fragment(
         VertexOut in [[stage_in]],
         texture2d<float, access::sample> tex [[texture(0)]],
@@ -2823,7 +2955,12 @@ public enum ShaderSource {
         float2 photoUV = ndcToPhotoUV(ndc, u.viewTransform);
         float2 dUVdx = dfdx(photoUV);
         float2 dUVdy = dfdy(photoUV);
-        float3 baseCol = sampleDisplayPhoto(tex, s, photoUV, dUVdx, dUVdy, u);
+        bool insidePhoto = (photoUV.x >= 0.0f && photoUV.x <= 1.0f && photoUV.y >= 0.0f && photoUV.y <= 1.0f);
+        float3 baseCol = applyDisplayTransition(
+            sampleDisplayPhotoBlurred(tex, s, photoUV, dUVdx, dUVdy, u),
+            insidePhoto,
+            u
+        );
 
         if (u.loupe1.x > 0.5f) {
             float2 centerPx = u.loupe0.xy;
@@ -2844,11 +2981,11 @@ public enum ShaderSource {
 
             // Matte anodized black-aluminum barrel ring
             if (dist <= outerR && dist > lensR) {
-                float3 barrelCol = float3(0.078f, 0.078f, 0.090f); // #141417
+                float3 barrelCol = float3(0.075f, 0.075f, 0.075f); // #131313 optical-neutral anodized aluminum
                 float outerRim = smoothstep(outerR - 2.2f, outerR - 0.6f, dist) * (1.0f - smoothstep(outerR - 0.6f, outerR + 0.5f, dist));
-                barrelCol += float3(0.14f, 0.135f, 0.125f) * outerRim;
+                barrelCol += float3(0.14f, 0.138f, 0.134f) * outerRim;
                 float innerRim = (1.0f - smoothstep(lensR, lensR + 2.0f, dist));
-                barrelCol += float3(0.18f, 0.14f, 0.09f) * innerRim;
+                barrelCol += float3(0.14f, 0.135f, 0.128f) * innerRim;
                 float aa = 1.0f - smoothstep(outerR - 1.0f, outerR + 0.8f, dist);
                 return float4(mix(baseCol, barrelCol, aa), 1.0f);
             }
@@ -2861,7 +2998,12 @@ public enum ShaderSource {
                 );
                 float2 loupePhotoUV = ndcToPhotoUV(centerNDC, u.viewTransform);
                 float2 sampleUV = loupePhotoUV + (photoUV - loupePhotoUV) / mag;
-                float3 lensCol = sampleDisplayPhoto(tex, s, sampleUV, dUVdx / mag, dUVdy / mag, u);
+                bool lensInsidePhoto = (sampleUV.x >= 0.0f && sampleUV.x <= 1.0f && sampleUV.y >= 0.0f && sampleUV.y <= 1.0f);
+                float3 lensCol = applyDisplayTransition(
+                    sampleDisplayPhotoBlurred(tex, s, sampleUV, dUVdx / mag, dUVdy / mag, u),
+                    lensInsidePhoto,
+                    u
+                );
 
                 // Subtle optical edge vignette inside lens
                 float rNorm = clamp(dist / max(lensR, 1.0f), 0.0f, 1.0f);

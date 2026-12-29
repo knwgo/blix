@@ -784,6 +784,7 @@ public struct JPEGExportSpec: Sendable {
     public var preserveEXIF: Bool
     public var stripGPS: Bool
     public var oneOfOnePrint: Bool
+    public var numberedPrint: Bool
     public var conflictPolicy: ExportConflictPolicy
     public var maxFileSizeMB: Double?
     public var companion: CompanionExportSpec?
@@ -795,6 +796,7 @@ public struct JPEGExportSpec: Sendable {
         preserveEXIF: Bool = true,
         stripGPS: Bool = true,
         oneOfOnePrint: Bool = false,
+        numberedPrint: Bool = false,
         conflictPolicy: ExportConflictPolicy = .appendSuffix,
         maxFileSizeMB: Double? = nil,
         companion: CompanionExportSpec? = nil
@@ -805,6 +807,7 @@ public struct JPEGExportSpec: Sendable {
         self.preserveEXIF = preserveEXIF
         self.stripGPS = stripGPS
         self.oneOfOnePrint = oneOfOnePrint
+        self.numberedPrint = numberedPrint
         self.conflictPolicy = conflictPolicy
         self.maxFileSizeMB = maxFileSizeMB
         self.companion = companion

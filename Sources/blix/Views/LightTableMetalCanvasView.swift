@@ -7,12 +7,13 @@ import BlixCore
 
 /// Hardware-accelerated 120fps Metal canvas for the unlit Light Table view (`!isLightTableLit`).
 /// Uploads each preview `CGImage` once (color-converted to sRGB with full mipmap chains off the main thread)
-/// and executes all pinch-zoom, two-finger/drag panning, double-click zoom, and Optical Loupe rendering
-/// purely on the GPU with zero per-frame SwiftUI re-renders or CPU cropping.
+/// and executes all pinch-zoom, two-finger/drag panning, double-click zoom, Optical Loupe rendering,
+/// and GPU Slide Gate / Ratchet / Cue-Drop frame transitions purely on the GPU with zero per-frame SwiftUI diffs.
 final class InteractiveLightTableMTKView: MTKView {
     var onMagnify: ((CGFloat, CGPoint, NSEvent.Phase) -> Void)?
     var onScrollZoom: ((CGFloat, CGPoint) -> Void)?
     var onPanDelta: ((CGSize) -> Void)?
+    var onPanStateChanged: ((Bool) -> Void)?
     var onDoubleClick: ((CGPoint) -> Void)?
     var onLoupeMove: ((CGPoint?) -> Void)?
     var onLoupeMagnificationStep: ((Bool) -> Void)?
@@ -151,10 +152,13 @@ final class InteractiveLightTableMTKView: MTKView {
         if event.clickCount == 2 {
             onDoubleClick?(pt)
             lastDragPoint = nil
+            onPanStateChanged?(false)
         } else if isZoomedCheck?() == true {
             lastDragPoint = pt
+            onPanStateChanged?(true)
         } else {
             lastDragPoint = nil
+            onPanStateChanged?(false)
             super.mouseDown(with: event)
         }
     }
@@ -176,11 +180,14 @@ final class InteractiveLightTableMTKView: MTKView {
     }
 
     override func mouseUp(with event: NSEvent) {
-        lastDragPoint = nil
+        if lastDragPoint != nil {
+            lastDragPoint = nil
+            onPanStateChanged?(false)
+        }
     }
 }
 
-struct LightTableMetalCanvasView: NSViewRepresentable {
+struct LightTableMetalCanvasView: View {
     let photoURL: URL
     let image: NSImage
     let renderEngine: RenderEngine?
@@ -190,11 +197,162 @@ struct LightTableMetalCanvasView: NSViewRepresentable {
     let isManualZoomEnabled: Bool
     let externalZoomScale: CGFloat
     let zoomCommandToken: Int
+    var frameSwitchEvent: FrameSwitchEvent? = nil
+    var rapidBrowseSettledToken: UUID? = nil
     let onZoomSync: (CGFloat, Bool) -> Void
     let onLoupeMagnificationStep: (Bool) -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isPanning: Bool = false
+    @State private var isZoomed: Bool = false
+    @State private var cullFlashColor: Color?
+    @State private var cullFlashOpacity: Double = 0
+    @State private var cullFlashTask: Task<Void, Never>?
+
+    private var activeCursor: NSCursor {
+        if isLoupeActive {
+            return .crosshair
+        }
+        if isPanning {
+            return .closedHand
+        }
+        return .openHand
+    }
+
+    private var cursorEnabled: Bool {
+        isLoupeActive || (isManualZoomEnabled && (isZoomed || externalZoomScale > 1.01))
+    }
+
+    var body: some View {
+        ZStack {
+            LightTableMetalCanvasRepresentable(
+                photoURL: photoURL,
+                image: image,
+                renderEngine: renderEngine,
+                contentPadding: contentPadding,
+                isLoupeActive: isLoupeActive,
+                loupeMagnification: loupeMagnification,
+                isManualZoomEnabled: isManualZoomEnabled,
+                externalZoomScale: externalZoomScale,
+                zoomCommandToken: zoomCommandToken,
+                frameSwitchEvent: frameSwitchEvent,
+                rapidBrowseSettledToken: rapidBrowseSettledToken,
+                reduceMotion: reduceMotion,
+                onZoomSync: { scale, justStarted in
+                    let zoomedNow = scale > 1.01
+                    if isZoomed != zoomedNow {
+                        isZoomed = zoomedNow
+                    }
+                    if !zoomedNow && isPanning {
+                        isPanning = false
+                    }
+                    onZoomSync(scale, justStarted)
+                },
+                onPanStateChanged: { panning in
+                    if isPanning != panning {
+                        isPanning = panning
+                    }
+                },
+                onLoupeMagnificationStep: onLoupeMagnificationStep
+            )
+
+            // 80ms emerald / crimson frame-edge flash for Fast Culling P / X directional exit
+            if let flashColor = cullFlashColor, cullFlashOpacity > 0.001 {
+                GeometryReader { geo in
+                    let fitted = Self.fittedPhotoSize(for: image.size, in: geo.size, padding: contentPadding)
+                    RoundedRectangle(cornerRadius: BlixTheme.radiusTight)
+                        .stroke(flashColor.opacity(cullFlashOpacity), lineWidth: 2.5)
+                        .frame(width: fitted.width, height: fitted.height)
+                        .position(x: geo.size.width * 0.5, y: geo.size.height * 0.5)
+                }
+                .allowsHitTesting(false)
+            }
+        }
+        .blixCursor(activeCursor, isEnabled: cursorEnabled)
+        .onChange(of: frameSwitchEvent?.id) { _, _ in
+            guard let event = frameSwitchEvent else { return }
+            switch event.kind {
+            case .cullPick:
+                triggerCullEdgeFlash(BlixTheme.pickEmerald)
+            case .cullReject:
+                triggerCullEdgeFlash(BlixTheme.safelightCrimson)
+            default:
+                cullFlashTask?.cancel()
+                cullFlashOpacity = 0
+                cullFlashColor = nil
+            }
+        }
+        .onChange(of: externalZoomScale) { _, newScale in
+            let zoomedNow = newScale > 1.01
+            if isZoomed != zoomedNow {
+                isZoomed = zoomedNow
+            }
+            if !zoomedNow && isPanning {
+                isPanning = false
+            }
+        }
+        .onChange(of: isLoupeActive) { _, active in
+            if active && isPanning {
+                isPanning = false
+            }
+        }
+        .onDisappear {
+            cullFlashTask?.cancel()
+            cullFlashTask = nil
+        }
+    }
+
+    private func triggerCullEdgeFlash(_ color: Color) {
+        cullFlashTask?.cancel()
+        cullFlashColor = color
+        cullFlashOpacity = 0.92
+        cullFlashTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 20_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.06)) {
+                cullFlashOpacity = 0.0
+            }
+            try? await Task.sleep(nanoseconds: 70_000_000)
+            guard !Task.isCancelled else { return }
+            cullFlashColor = nil
+        }
+    }
+
+    private static func fittedPhotoSize(for imgSize: CGSize, in container: CGSize, padding: CGFloat) -> CGSize {
+        let availW = max(1, container.width - padding * 2)
+        let availH = max(1, container.height - padding * 2)
+        guard imgSize.width > 0, imgSize.height > 0 else {
+            return CGSize(width: availW, height: availH)
+        }
+        let scale = min(availW / imgSize.width, availH / imgSize.height)
+        return CGSize(width: imgSize.width * scale, height: imgSize.height * scale)
+    }
+}
+
+private struct LightTableMetalCanvasRepresentable: NSViewRepresentable {
+    let photoURL: URL
+    let image: NSImage
+    let renderEngine: RenderEngine?
+    let contentPadding: CGFloat
+    let isLoupeActive: Bool
+    let loupeMagnification: LoupeMagnification
+    let isManualZoomEnabled: Bool
+    let externalZoomScale: CGFloat
+    let zoomCommandToken: Int
+    let frameSwitchEvent: FrameSwitchEvent?
+    let rapidBrowseSettledToken: UUID?
+    let reduceMotion: Bool
+    let onZoomSync: (CGFloat, Bool) -> Void
+    let onPanStateChanged: (Bool) -> Void
+    let onLoupeMagnificationStep: (Bool) -> Void
+
     func makeCoordinator() -> Coordinator {
-        Coordinator(renderEngine: renderEngine, contentPadding: contentPadding)
+        Coordinator(
+            renderEngine: renderEngine,
+            contentPadding: contentPadding,
+            initialSwitchID: frameSwitchEvent?.id,
+            initialRapidSettledToken: rapidBrowseSettledToken
+        )
     }
 
     func makeNSView(context: Context) -> InteractiveLightTableMTKView {
@@ -205,13 +363,14 @@ struct LightTableMetalCanvasView: NSViewRepresentable {
         mtkView.framebufferOnly = false
         mtkView.enableSetNeedsDisplay = true
         mtkView.isPaused = true
-        mtkView.clearColor = MTLClearColor(red: 0.043, green: 0.043, blue: 0.047, alpha: 1.0)
+        mtkView.preferredFramesPerSecond = 120
+        mtkView.clearColor = MTLClearColor(red: 0.0392, green: 0.0392, blue: 0.0392, alpha: 1.0)
         mtkView.wantsLayer = true
         mtkView.delegate = context.coordinator
 
         let coord = context.coordinator
         coord.hostView = mtkView
-        coord.attachBadgeLayer(to: mtkView)
+        coord.attachBezelLayers(to: mtkView)
 
         mtkView.isZoomedCheck = { [weak coord] in
             (coord?.zoomScale ?? 1.0) > 1.01
@@ -219,9 +378,7 @@ struct LightTableMetalCanvasView: NSViewRepresentable {
 
         mtkView.onLoupeMove = { [weak coord, weak mtkView] pt in
             guard let coord, let view = mtkView else { return }
-            coord.loupePointInView = pt
-            coord.updateBadgeLayer(in: view)
-            view.setNeedsDisplay(view.bounds)
+            coord.setLoupeTargetPoint(pt, in: view)
         }
 
         mtkView.onLoupeMagnificationStep = { [weak coord] up in
@@ -244,6 +401,10 @@ struct LightTableMetalCanvasView: NSViewRepresentable {
             coord.applyPan(delta: delta, in: view)
         }
 
+        mtkView.onPanStateChanged = { [weak coord] panning in
+            coord?.onPanStateChanged?(panning)
+        }
+
         mtkView.onDoubleClick = { [weak coord, weak mtkView] pt in
             guard let coord, let view = mtkView else { return }
             coord.toggleDetailZoom(atViewPoint: pt, in: view)
@@ -256,7 +417,9 @@ struct LightTableMetalCanvasView: NSViewRepresentable {
         let coord = context.coordinator
         coord.hostView = nsView
         coord.contentPadding = contentPadding
+        coord.reduceMotion = reduceMotion
         coord.onZoomSync = onZoomSync
+        coord.onPanStateChanged = onPanStateChanged
         coord.onLoupeMagnificationStep = onLoupeMagnificationStep
 
         let effectiveManualZoom = isManualZoomEnabled && !isLoupeActive
@@ -268,12 +431,12 @@ struct LightTableMetalCanvasView: NSViewRepresentable {
         if coord.isLoupeActive != isLoupeActive {
             coord.isLoupeActive = isLoupeActive
             if !isLoupeActive {
-                coord.loupePointInView = nil
+                coord.clearLoupeTracking(in: nsView)
             } else if let win = nsView.window {
                 let winPt = win.mouseLocationOutsideOfEventStream
                 let viewPt = nsView.convert(winPt, from: nil)
                 if nsView.bounds.contains(viewPt) {
-                    coord.loupePointInView = viewPt
+                    coord.snapLoupePoint(viewPt, in: nsView)
                 }
             }
             if isLoupeActive && coord.zoomScale > 1.01 {
@@ -285,6 +448,7 @@ struct LightTableMetalCanvasView: NSViewRepresentable {
 
         if coord.loupeMagnification != loupeMagnification {
             coord.loupeMagnification = loupeMagnification
+            coord.updateBezelRotation(animated: !reduceMotion)
             needsRedraw = true
         }
 
@@ -306,35 +470,73 @@ struct LightTableMetalCanvasView: NSViewRepresentable {
             needsRedraw = true
         }
 
+        // Handle new frame switch intent BEFORE image upload so outgoing MTLTexture is preserved cleanly
+        if let event = frameSwitchEvent, event.id != coord.lastHandledSwitchID {
+            coord.lastHandledSwitchID = event.id
+            coord.startFrameSwitchTransition(event, in: nsView)
+            needsRedraw = true
+        }
+
+        if let settled = rapidBrowseSettledToken, settled != coord.lastHandledRapidSettledToken {
+            coord.lastHandledRapidSettledToken = settled
+            coord.startRapidSettleCueDrop(in: nsView)
+            needsRedraw = true
+        }
+
         coord.updateImageIfNeeded(photoURL: photoURL, image: image, view: nsView)
 
         if needsRedraw {
-            coord.updateBadgeLayer(in: nsView)
+            coord.updateBezelLayerPosition(in: nsView)
             nsView.setNeedsDisplay(nsView.bounds)
         }
     }
 
     static func dismantleNSView(_ nsView: InteractiveLightTableMTKView, coordinator: Coordinator) {
+        nsView.isPaused = true
         coordinator.cancelUpload()
     }
 
-    // MARK: - Coordinator
+    // MARK: - Coordinator (Pure-GPU 120fps Slide Gate / Ratchet / Cue-Drop + Zoom/Pan/Loupe)
 
     @MainActor
     final class Coordinator: NSObject, MTKViewDelegate {
+        private enum GPUTransitionMode {
+            case slideGate(direction: Int)
+            case cullDirectional(isPick: Bool)
+            case tweezersLanding
+            case cueDropOnly
+            case reducedFade
+        }
+
+        private struct ActiveGPUTransition {
+            let mode: GPUTransitionMode
+            var startTime: CFTimeInterval
+            let duration: CFTimeInterval
+            var awaitingIncomingTexture: Bool = false
+        }
+
         let renderEngine: RenderEngine?
         weak var hostView: InteractiveLightTableMTKView?
         var contentPadding: CGFloat
+        var reduceMotion: Bool = false
 
         var texture: MTLTexture?
+        var outgoingTexture: MTLTexture?
         var zoomScale: CGFloat = 1.0
         var panOffset: CGSize = .zero
         var isLoupeActive: Bool = false
         var loupeMagnification: LoupeMagnification = .x4
-        var loupePointInView: CGPoint?
+        var loupeTargetPointInView: CGPoint?
+        var loupeDisplayPointInView: CGPoint?
         var lastZoomCommandToken: Int = -1
+        var lastHandledSwitchID: UUID?
+        var lastHandledRapidSettledToken: UUID?
         var onZoomSync: ((CGFloat, Bool) -> Void)?
+        var onPanStateChanged: ((Bool) -> Void)?
         var onLoupeMagnificationStep: ((Bool) -> Void)?
+
+        private var activeTransition: ActiveGPUTransition?
+        private var isLoupeAnimating = false
 
         private let uploadQueue: MTLCommandQueue?
         private let uploadCIContext: CIContext?
@@ -345,11 +547,21 @@ struct LightTableMetalCanvasView: NSViewRepresentable {
         private var lastSyncedWasZoomed: Bool = false
 
         private let loupeRadiusPt: CGFloat = 118.0
-        private var badgeLayer: CATextLayer?
+        private let bezelWidthPt: CGFloat = 16.0
+        private var bezelRootLayer: CALayer?
+        private var bezelRotatingRingLayer: CALayer?
+        private var magnificationTextLayers: [LoupeMagnification: CATextLayer] = [:]
 
-        init(renderEngine: RenderEngine?, contentPadding: CGFloat) {
+        init(
+            renderEngine: RenderEngine?,
+            contentPadding: CGFloat,
+            initialSwitchID: UUID?,
+            initialRapidSettledToken: UUID?
+        ) {
             self.renderEngine = renderEngine
             self.contentPadding = contentPadding
+            self.lastHandledSwitchID = initialSwitchID
+            self.lastHandledRapidSettledToken = initialRapidSettledToken
             if let device = renderEngine?.device, let q = device.makeCommandQueue() {
                 self.uploadQueue = q
                 self.uploadCIContext = CIContext(mtlCommandQueue: q, options: [.cacheIntermediates: false])
@@ -364,45 +576,597 @@ struct LightTableMetalCanvasView: NSViewRepresentable {
             uploadTask = nil
         }
 
-        func attachBadgeLayer(to view: NSView) {
-            let textLayer = CATextLayer()
-            textLayer.alignmentMode = .center
-            textLayer.font = NSFont.monospacedSystemFont(ofSize: 10, weight: .semibold)
-            textLayer.fontSize = 10
-            textLayer.foregroundColor = NSColor(red: 0.878, green: 0.588, blue: 0.259, alpha: 0.95).cgColor
-            textLayer.backgroundColor = NSColor(red: 0.078, green: 0.078, blue: 0.090, alpha: 0.92).cgColor
-            textLayer.cornerRadius = 7
-            textLayer.borderWidth = 0.75
-            textLayer.borderColor = NSColor.white.withAlphaComponent(0.10).cgColor
-            textLayer.contentsScale = NSScreen.main?.backingScaleFactor ?? 2.0
-            textLayer.isHidden = true
-            view.layer?.addSublayer(textLayer)
-            self.badgeLayer = textLayer
+        private func updatePauseState(in view: MTKView) {
+            let needsFrames = (activeTransition != nil) || isLoupeAnimating
+            if view.isPaused == needsFrames {
+                view.isPaused = !needsFrames
+            }
         }
 
-        func updateBadgeLayer(in view: NSView) {
-            guard let badge = badgeLayer else { return }
+        // MARK: - GPU Frame Switch Transitions (§3.2 ③)
+
+        func startFrameSwitchTransition(_ event: FrameSwitchEvent, in view: MTKView) {
+            let now = CACurrentMediaTime()
+
+            switch event.kind {
+            case .rapid, .instant:
+                // Tier 2 Ratchet Degradation / Instant: zero crossfade, zero seat, zero queuing
+                activeTransition = nil
+                outgoingTexture = nil
+                updatePauseState(in: view)
+                view.setNeedsDisplay(view.bounds)
+
+            case .step(let direction):
+                if let current = texture {
+                    outgoingTexture = current
+                }
+                let needsUploadWait = (outgoingTexture != nil)
+                if reduceMotion {
+                    activeTransition = ActiveGPUTransition(
+                        mode: .reducedFade,
+                        startTime: now,
+                        duration: BlixMotion.reducedCrossfadeDuration,
+                        awaitingIncomingTexture: needsUploadWait
+                    )
+                } else {
+                    activeTransition = ActiveGPUTransition(
+                        mode: .slideGate(direction: direction),
+                        startTime: now,
+                        duration: 0.22,
+                        awaitingIncomingTexture: needsUploadWait
+                    )
+                }
+                updatePauseState(in: view)
+
+            case .cullPick:
+                if let current = texture {
+                    outgoingTexture = current
+                }
+                let needsUploadWait = (outgoingTexture != nil)
+                if reduceMotion {
+                    activeTransition = ActiveGPUTransition(
+                        mode: .reducedFade,
+                        startTime: now,
+                        duration: BlixMotion.reducedCrossfadeDuration,
+                        awaitingIncomingTexture: needsUploadWait
+                    )
+                } else {
+                    activeTransition = ActiveGPUTransition(
+                        mode: .cullDirectional(isPick: true),
+                        startTime: now,
+                        duration: 0.22,
+                        awaitingIncomingTexture: needsUploadWait
+                    )
+                }
+                updatePauseState(in: view)
+
+            case .cullReject:
+                if let current = texture {
+                    outgoingTexture = current
+                }
+                let needsUploadWait = (outgoingTexture != nil)
+                if reduceMotion {
+                    activeTransition = ActiveGPUTransition(
+                        mode: .reducedFade,
+                        startTime: now,
+                        duration: BlixMotion.reducedCrossfadeDuration,
+                        awaitingIncomingTexture: needsUploadWait
+                    )
+                } else {
+                    activeTransition = ActiveGPUTransition(
+                        mode: .cullDirectional(isPick: false),
+                        startTime: now,
+                        duration: 0.22,
+                        awaitingIncomingTexture: needsUploadWait
+                    )
+                }
+                updatePauseState(in: view)
+
+            case .tweezers(let sourceFrame):
+                if let current = texture {
+                    outgoingTexture = current
+                }
+                if reduceMotion || sourceFrame.isEmpty {
+                    activeTransition = ActiveGPUTransition(
+                        mode: .reducedFade,
+                        startTime: now,
+                        duration: BlixMotion.reducedCrossfadeDuration,
+                        awaitingIncomingTexture: (outgoingTexture != nil)
+                    )
+                } else {
+                    // 0..370ms keeps outgoingTexture 100% solid underneath flight; 370..470ms swaps & runs 1pt seat
+                    activeTransition = ActiveGPUTransition(
+                        mode: .tweezersLanding,
+                        startTime: now,
+                        duration: BlixMotion.tweezersTouchdownDelay + 0.10,
+                        awaitingIncomingTexture: false
+                    )
+                }
+                updatePauseState(in: view)
+            }
+        }
+
+        func startRapidSettleCueDrop(in view: MTKView) {
+            let now = CACurrentMediaTime()
+            outgoingTexture = nil
+            if reduceMotion {
+                activeTransition = nil
+                updatePauseState(in: view)
+                view.setNeedsDisplay(view.bounds)
+            } else {
+                activeTransition = ActiveGPUTransition(mode: .cueDropOnly, startTime: now, duration: 0.10)
+                updatePauseState(in: view)
+            }
+        }
+
+        private struct EvaluatedGPUFrame {
+            let texture: MTLTexture?
+            let scaleMultiplier: CGFloat
+            let seatOffsetPt: CGFloat
+            let overlayTexture: MTLTexture?
+            let overlayOpacity: Float
+            let overlayOffsetPt: CGSize
+        }
+
+        private static func easeOut(_ u: Double) -> Double {
+            let clamped = max(0.0, min(1.0, u))
+            let inv = 1.0 - clamped
+            return 1.0 - inv * inv
+        }
+
+        private static func dampedCueProgress(_ u: Double) -> Double {
+            let clamped = max(0.0, min(1.0, u))
+            // Smooth critically-damped cue-lever curve (fast onset, gentle zero-bounce settle)
+            let inv = 1.0 - clamped
+            return 1.0 - inv * inv * inv
+        }
+
+        private static func seatCurve(_ u: Double) -> Double {
+            let clamped = max(0.0, min(1.0, u))
+            if clamped < 0.4 {
+                return easeOut(clamped / 0.4)
+            }
+            return 1.0 - dampedCueProgress((clamped - 0.4) / 0.6)
+        }
+
+        private func evaluateTransition(now: CFTimeInterval, in view: MTKView) -> EvaluatedGPUFrame {
+            guard let anim = activeTransition else {
+                return EvaluatedGPUFrame(
+                    texture: texture,
+                    scaleMultiplier: 1.0,
+                    seatOffsetPt: 0.0,
+                    overlayTexture: nil,
+                    overlayOpacity: 0.0,
+                    overlayOffsetPt: .zero
+                )
+            }
+
+            let elapsed = max(0.0, now - anim.startTime)
+
+            // Hold outgoingTexture 100% opaquely while the incoming MTLTexture uploads asynchronously (10–35ms)
+            // so displayBlendPipeline NEVER blends outgoingTexture over an empty #0A0A0A framebuffer!
+            if anim.awaitingIncomingTexture {
+                if elapsed < 1.0, let outTex = outgoingTexture {
+                    return EvaluatedGPUFrame(
+                        texture: outTex,
+                        scaleMultiplier: 1.0,
+                        seatOffsetPt: 0.0,
+                        overlayTexture: nil,
+                        overlayOpacity: 0.0,
+                        overlayOffsetPt: .zero
+                    )
+                }
+                activeTransition = nil
+                outgoingTexture = nil
+                updatePauseState(in: view)
+                return EvaluatedGPUFrame(
+                    texture: texture,
+                    scaleMultiplier: 1.0,
+                    seatOffsetPt: 0.0,
+                    overlayTexture: nil,
+                    overlayOpacity: 0.0,
+                    overlayOffsetPt: .zero
+                )
+            }
+
+            if elapsed >= anim.duration {
+                activeTransition = nil
+                outgoingTexture = nil
+                updatePauseState(in: view)
+                return EvaluatedGPUFrame(
+                    texture: texture,
+                    scaleMultiplier: 1.0,
+                    seatOffsetPt: 0.0,
+                    overlayTexture: nil,
+                    overlayOpacity: 0.0,
+                    overlayOffsetPt: .zero
+                )
+            }
+
+            switch anim.mode {
+            case .reducedFade:
+                // Constant-light overlay crossfade only (zero drift, zero seat, zero dimming)
+                guard let baseTex = texture else {
+                    return EvaluatedGPUFrame(
+                        texture: outgoingTexture,
+                        scaleMultiplier: 1.0,
+                        seatOffsetPt: 0.0,
+                        overlayTexture: nil,
+                        overlayOpacity: 0.0,
+                        overlayOffsetPt: .zero
+                    )
+                }
+                let e = Self.easeOut(elapsed / max(0.001, anim.duration))
+                return EvaluatedGPUFrame(
+                    texture: baseTex,
+                    scaleMultiplier: 1.0,
+                    seatOffsetPt: 0.0,
+                    overlayTexture: outgoingTexture,
+                    overlayOpacity: Float(1.0 - e),
+                    overlayOffsetPt: .zero
+                )
+
+            case .cueDropOnly:
+                // 1pt tactile seat into the film holder after rapid browse stops
+                let seat = CGFloat(Self.seatCurve(elapsed / max(0.001, anim.duration))) * BlixMotion.slideSeatDepthPt
+                return EvaluatedGPUFrame(
+                    texture: texture,
+                    scaleMultiplier: 1.0,
+                    seatOffsetPt: seat,
+                    overlayTexture: nil,
+                    overlayOpacity: 0.0,
+                    overlayOffsetPt: .zero
+                )
+
+            case .slideGate(let direction):
+                // 0..120ms: outgoing fades on top of incoming with ±4pt parallax drift; 120..220ms: 1pt downward seat
+                guard let baseTex = texture else {
+                    return EvaluatedGPUFrame(
+                        texture: outgoingTexture,
+                        scaleMultiplier: 1.0,
+                        seatOffsetPt: 0.0,
+                        overlayTexture: nil,
+                        overlayOpacity: 0.0,
+                        overlayOffsetPt: .zero
+                    )
+                }
+                let crossfadeDur = BlixMotion.slideCrossfadeDuration
+                let p = elapsed / max(0.001, crossfadeDur)
+                if p < 1.0 {
+                    let e = Self.easeOut(p)
+                    let dx = -CGFloat(direction) * BlixMotion.slideParallaxPt * CGFloat(e)
+                    return EvaluatedGPUFrame(
+                        texture: baseTex,
+                        scaleMultiplier: 1.0,
+                        seatOffsetPt: 0.0,
+                        overlayTexture: outgoingTexture,
+                        overlayOpacity: Float(1.0 - e),
+                        overlayOffsetPt: CGSize(width: dx, height: 0)
+                    )
+                } else {
+                    let seatU = (elapsed - crossfadeDur) / max(0.001, anim.duration - crossfadeDur)
+                    let seat = CGFloat(Self.seatCurve(seatU)) * BlixMotion.slideSeatDepthPt
+                    return EvaluatedGPUFrame(
+                        texture: baseTex,
+                        scaleMultiplier: 1.0,
+                        seatOffsetPt: seat,
+                        overlayTexture: nil,
+                        overlayOpacity: 0.0,
+                        overlayOffsetPt: .zero
+                    )
+                }
+
+            case .cullDirectional(let isPick):
+                // 0..120ms: outgoing fades on top of incoming drifting UP -10pt (P) or DOWN +10pt (X); 120..220ms: 1pt seat
+                guard let baseTex = texture else {
+                    return EvaluatedGPUFrame(
+                        texture: outgoingTexture,
+                        scaleMultiplier: 1.0,
+                        seatOffsetPt: 0.0,
+                        overlayTexture: nil,
+                        overlayOpacity: 0.0,
+                        overlayOffsetPt: .zero
+                    )
+                }
+                let crossfadeDur = BlixMotion.slideCrossfadeDuration
+                let p = elapsed / max(0.001, crossfadeDur)
+                if p < 1.0 {
+                    let e = Self.easeOut(p)
+                    let dy = (isPick ? -BlixMotion.cullExitPt : BlixMotion.cullExitPt) * CGFloat(e)
+                    return EvaluatedGPUFrame(
+                        texture: baseTex,
+                        scaleMultiplier: 1.0,
+                        seatOffsetPt: 0.0,
+                        overlayTexture: outgoingTexture,
+                        overlayOpacity: Float(1.0 - e),
+                        overlayOffsetPt: CGSize(width: 0, height: dy)
+                    )
+                } else {
+                    let seatU = (elapsed - crossfadeDur) / max(0.001, anim.duration - crossfadeDur)
+                    let seat = CGFloat(Self.seatCurve(seatU)) * BlixMotion.slideSeatDepthPt
+                    return EvaluatedGPUFrame(
+                        texture: baseTex,
+                        scaleMultiplier: 1.0,
+                        seatOffsetPt: seat,
+                        overlayTexture: nil,
+                        overlayOpacity: 0.0,
+                        overlayOffsetPt: .zero
+                    )
+                }
+
+            case .tweezersLanding:
+                // 0..370ms: outgoing stays 100% solid underneath flight; >= 370ms: swap to incoming (fallback outgoing if still uploading) + 1pt seat
+                let swapAt = BlixMotion.tweezersTouchdownDelay
+                if elapsed < swapAt, let outTex = outgoingTexture {
+                    return EvaluatedGPUFrame(
+                        texture: outTex,
+                        scaleMultiplier: 1.0,
+                        seatOffsetPt: 0.0,
+                        overlayTexture: nil,
+                        overlayOpacity: 0.0,
+                        overlayOffsetPt: .zero
+                    )
+                } else {
+                    let seatU = (elapsed - swapAt) / max(0.001, anim.duration - swapAt)
+                    let seat = CGFloat(Self.seatCurve(seatU)) * BlixMotion.slideSeatDepthPt
+                    return EvaluatedGPUFrame(
+                        texture: texture ?? outgoingTexture,
+                        scaleMultiplier: 1.0,
+                        seatOffsetPt: seat,
+                        overlayTexture: nil,
+                        overlayOpacity: 0.0,
+                        overlayOffsetPt: .zero
+                    )
+                }
+            }
+        }
+
+        // MARK: - Inertial Loupe Follow (1–2 Frame Mechanical Lag at 120fps)
+
+        func snapLoupePoint(_ pt: CGPoint, in view: MTKView) {
+            loupeTargetPointInView = pt
+            loupeDisplayPointInView = pt
+            isLoupeAnimating = false
+            updatePauseState(in: view)
+            updateBezelLayerPosition(in: view)
+            view.setNeedsDisplay(view.bounds)
+        }
+
+        func setLoupeTargetPoint(_ pt: CGPoint?, in view: MTKView) {
+            guard let pt else {
+                clearLoupeTracking(in: view)
+                return
+            }
+            loupeTargetPointInView = pt
+            if reduceMotion || loupeDisplayPointInView == nil {
+                loupeDisplayPointInView = pt
+                isLoupeAnimating = false
+                updatePauseState(in: view)
+                updateBezelLayerPosition(in: view)
+                view.setNeedsDisplay(view.bounds)
+            } else {
+                isLoupeAnimating = true
+                updatePauseState(in: view)
+            }
+        }
+
+        func clearLoupeTracking(in view: MTKView) {
+            loupeTargetPointInView = nil
+            loupeDisplayPointInView = nil
+            isLoupeAnimating = false
+            updatePauseState(in: view)
+            updateBezelLayerPosition(in: view)
+            view.setNeedsDisplay(view.bounds)
+        }
+
+        // MARK: - Machined Anodized Loupe Bezel & Rotating 2× / 4× / 8× Engraving
+
+        private func bezelRotationAngle(for mag: LoupeMagnification) -> CGFloat {
+            switch mag {
+            case .x2: return 34.0 * .pi / 180.0
+            case .x4: return 0.0
+            case .x8: return -34.0 * .pi / 180.0
+            }
+        }
+
+        private func markingOffsetAngle(for mag: LoupeMagnification) -> CGFloat {
+            switch mag {
+            case .x2: return -34.0 * .pi / 180.0
+            case .x4: return 0.0
+            case .x8: return 34.0 * .pi / 180.0
+            }
+        }
+
+        func attachBezelLayers(to view: NSView) {
+            let diameter = loupeRadiusPt * 2.0
+            let lensDiameter = diameter - bezelWidthPt * 2.0
+            let scale = NSScreen.main?.backingScaleFactor ?? 2.0
+
+            let root = CALayer()
+            root.bounds = CGRect(x: 0, y: 0, width: diameter, height: diameter)
+            root.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+            root.isHidden = true
+            root.contentsScale = scale
+
+            let redRim = CAShapeLayer()
+            redRim.frame = root.bounds
+            let innerRect = CGRect(
+                x: bezelWidthPt + 0.5,
+                y: bezelWidthPt + 0.5,
+                width: lensDiameter - 1.0,
+                height: lensDiameter - 1.0
+            )
+            redRim.path = CGPath(ellipseIn: innerRect.offsetBy(dx: 0.6, dy: 0.4), transform: nil)
+            redRim.fillColor = NSColor.clear.cgColor
+            redRim.strokeColor = NSColor(red: 1.0, green: 0.35, blue: 0.25, alpha: 0.22).cgColor
+            redRim.lineWidth = 0.85
+            redRim.contentsScale = scale
+            root.addSublayer(redRim)
+
+            let cyanRim = CAShapeLayer()
+            cyanRim.frame = root.bounds
+            cyanRim.path = CGPath(ellipseIn: innerRect.offsetBy(dx: -0.6, dy: -0.4), transform: nil)
+            cyanRim.fillColor = NSColor.clear.cgColor
+            cyanRim.strokeColor = NSColor(red: 0.28, green: 0.72, blue: 1.0, alpha: 0.22).cgColor
+            cyanRim.lineWidth = 0.85
+            cyanRim.contentsScale = scale
+            root.addSublayer(cyanRim)
+
+            let barrelRing = CAShapeLayer()
+            barrelRing.frame = root.bounds
+            let ringRadius = loupeRadiusPt - bezelWidthPt * 0.5
+            let ringRect = CGRect(
+                x: loupeRadiusPt - ringRadius,
+                y: loupeRadiusPt - ringRadius,
+                width: ringRadius * 2.0,
+                height: ringRadius * 2.0
+            )
+            barrelRing.path = CGPath(ellipseIn: ringRect, transform: nil)
+            barrelRing.fillColor = NSColor.clear.cgColor
+            barrelRing.strokeColor = NSColor(white: 0.102, alpha: 1.0).cgColor
+            barrelRing.lineWidth = bezelWidthPt
+            barrelRing.contentsScale = scale
+            root.addSublayer(barrelRing)
+
+            let outerRim = CAShapeLayer()
+            outerRim.frame = root.bounds
+            outerRim.path = CGPath(ellipseIn: root.bounds.insetBy(dx: 0.5, dy: 0.5), transform: nil)
+            outerRim.fillColor = NSColor.clear.cgColor
+            outerRim.strokeColor = NSColor.white.withAlphaComponent(0.11).cgColor
+            outerRim.lineWidth = 0.75
+            outerRim.contentsScale = scale
+            root.addSublayer(outerRim)
+
+            let innerRim = CAShapeLayer()
+            innerRim.frame = root.bounds
+            innerRim.path = CGPath(
+                ellipseIn: CGRect(x: bezelWidthPt, y: bezelWidthPt, width: lensDiameter, height: lensDiameter),
+                transform: nil
+            )
+            innerRim.fillColor = NSColor.clear.cgColor
+            innerRim.strokeColor = NSColor.white.withAlphaComponent(0.22).cgColor
+            innerRim.lineWidth = 1.0
+            innerRim.contentsScale = scale
+            root.addSublayer(innerRim)
+
+            let rotatingRing = CALayer()
+            rotatingRing.frame = root.bounds
+            rotatingRing.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+            rotatingRing.position = CGPoint(x: loupeRadiusPt, y: loupeRadiusPt)
+            rotatingRing.contentsScale = scale
+
+            let tickPath = CGMutablePath()
+            let outerTickR = loupeRadiusPt - 1.5
+            let innerTickR = loupeRadiusPt - 4.5
+            for deg in stride(from: 0, to: 360, by: 15) {
+                let rad = CGFloat(deg) * .pi / 180.0
+                let cx = loupeRadiusPt
+                let cy = loupeRadiusPt
+                tickPath.move(to: CGPoint(x: cx + cos(rad) * innerTickR, y: cy + sin(rad) * innerTickR))
+                tickPath.addLine(to: CGPoint(x: cx + cos(rad) * outerTickR, y: cy + sin(rad) * outerTickR))
+            }
+            let tickLayer = CAShapeLayer()
+            tickLayer.frame = rotatingRing.bounds
+            tickLayer.path = tickPath
+            tickLayer.strokeColor = NSColor.white.withAlphaComponent(0.10).cgColor
+            tickLayer.lineWidth = 0.75
+            tickLayer.contentsScale = scale
+            rotatingRing.addSublayer(tickLayer)
+
+            let textRadius = loupeRadiusPt - bezelWidthPt * 0.5
+            let font = BlixType.mechanicalNSFont(size: 10)
+            let labelHeight: CGFloat = 12
+            // CATextLayer draws from top of bounds downward; compensate for Courier-Bold's asymmetric cap center
+            let visualCenterOffset = (labelHeight - font.ascender + font.capHeight * 0.5) - (labelHeight * 0.5)
+            let opticalTextRadius = textRadius + visualCenterOffset
+            magnificationTextLayers.removeAll()
+            for mag in LoupeMagnification.allCases {
+                let theta = markingOffsetAngle(for: mag)
+                let labelLayer = CATextLayer()
+                labelLayer.string = mag.label
+                labelLayer.alignmentMode = .center
+                labelLayer.font = font
+                labelLayer.fontSize = 10
+                labelLayer.contentsScale = scale
+                let w: CGFloat = 26
+                labelLayer.bounds = CGRect(x: 0, y: 0, width: w, height: labelHeight)
+                let px = loupeRadiusPt + sin(theta) * opticalTextRadius
+                let py = loupeRadiusPt - cos(theta) * opticalTextRadius
+                labelLayer.position = CGPoint(x: px, y: py)
+                labelLayer.transform = CATransform3DMakeRotation(theta, 0, 0, 1)
+                rotatingRing.addSublayer(labelLayer)
+                magnificationTextLayers[mag] = labelLayer
+            }
+            root.addSublayer(rotatingRing)
+
+            let indexPip = CALayer()
+            indexPip.backgroundColor = NSColor(red: 0.925, green: 0.918, blue: 0.894, alpha: 0.92).cgColor
+            indexPip.bounds = CGRect(x: 0, y: 0, width: 2, height: 4)
+            indexPip.cornerRadius = 0.5
+            indexPip.position = CGPoint(x: loupeRadiusPt, y: 2.5)
+            indexPip.contentsScale = scale
+            root.addSublayer(indexPip)
+
+            view.layer?.addSublayer(root)
+            self.bezelRootLayer = root
+            self.bezelRotatingRingLayer = rotatingRing
+            updateBezelRotation(animated: false)
+        }
+
+        func updateBezelRotation(animated: Bool) {
+            guard let ring = bezelRotatingRingLayer else { return }
+            let targetAngle = bezelRotationAngle(for: loupeMagnification)
+
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            let activeColor = NSColor(red: 0.925, green: 0.918, blue: 0.894, alpha: 0.98).cgColor
+            let inactiveColor = NSColor(red: 0.525, green: 0.518, blue: 0.502, alpha: 0.65).cgColor
+            for (mag, layer) in magnificationTextLayers {
+                layer.foregroundColor = (mag == loupeMagnification) ? activeColor : inactiveColor
+            }
+            CATransaction.commit()
+
+            if animated {
+                let anim = CASpringAnimation(keyPath: "transform.rotation.z")
+                anim.damping = 18.0
+                anim.stiffness = 380.0
+                anim.mass = 0.7
+                anim.duration = anim.settlingDuration
+                if let current = ring.presentation()?.value(forKeyPath: "transform.rotation.z") as? CGFloat {
+                    anim.fromValue = current
+                }
+                anim.toValue = targetAngle
+                ring.add(anim, forKey: "blixBezelDetent")
+            } else {
+                ring.removeAnimation(forKey: "blixBezelDetent")
+            }
+
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            ring.transform = CATransform3DMakeRotation(targetAngle, 0, 0, 1)
+            CATransaction.commit()
+        }
+
+        func updateBezelLayerPosition(in view: NSView) {
+            guard let root = bezelRootLayer else { return }
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             defer { CATransaction.commit() }
 
-            guard isLoupeActive, let pt = loupePointInView else {
-                badge.isHidden = true
+            guard isLoupeActive, let pt = loupeDisplayPointInView, zoomScale <= 1.01 else {
+                root.isHidden = true
                 return
             }
 
             let scale = view.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
-            badge.contentsScale = scale
-            badge.string = loupeMagnification.label
-            let w: CGFloat = 30
-            let h: CGFloat = 15
-            badge.frame = CGRect(
-                x: pt.x - w * 0.5,
-                y: pt.y - loupeRadiusPt - h * 0.35,
-                width: w,
-                height: h
-            )
-            badge.isHidden = false
+            if abs(root.contentsScale - scale) > 0.01 {
+                root.contentsScale = scale
+                for (_, layer) in magnificationTextLayers {
+                    layer.contentsScale = scale
+                }
+            }
+            root.position = pt
+            root.isHidden = false
         }
 
         // MARK: - Asynchronous GPU Texture Upload (sRGB + Hardware Mipmaps)
@@ -411,6 +1175,12 @@ struct LightTableMetalCanvasView: NSViewRepresentable {
             let imgID = ObjectIdentifier(image)
             let photoChanged = (currentPhotoURL != photoURL)
             if !photoChanged && uploadedImageID == imgID {
+                if activeTransition?.awaitingIncomingTexture == true, texture != nil {
+                    activeTransition?.awaitingIncomingTexture = false
+                    activeTransition?.startTime = CACurrentMediaTime()
+                    updatePauseState(in: view)
+                    view.setNeedsDisplay(view.bounds)
+                }
                 return
             }
 
@@ -422,8 +1192,13 @@ struct LightTableMetalCanvasView: NSViewRepresentable {
                 zoomScale = 1.0
                 panOffset = .zero
                 lastSyncedWasZoomed = false
-                texture = nil
-                view.setNeedsDisplay(view.bounds)
+                if activeTransition != nil {
+                    // Preserve outgoingTexture 100% opaquely while incoming texture uploads asynchronously
+                    texture = nil
+                } else {
+                    // Keep previous texture displayed until the new texture finishes uploading (zero blank #0A0A0A flash on rapid browse)
+                    outgoingTexture = nil
+                }
             }
 
             guard let engine = renderEngine,
@@ -453,8 +1228,13 @@ struct LightTableMetalCanvasView: NSViewRepresentable {
                         return
                     }
                     self.texture = uploaded
+                    if self.activeTransition?.awaitingIncomingTexture == true {
+                        self.activeTransition?.awaitingIncomingTexture = false
+                        self.activeTransition?.startTime = CACurrentMediaTime()
+                    }
                     if let v = self.hostView {
                         self.clampPan(in: v)
+                        self.updatePauseState(in: v)
                         v.setNeedsDisplay(v.bounds)
                     }
                 }
@@ -482,7 +1262,6 @@ struct LightTableMetalCanvasView: NSViewRepresentable {
                 outH = min(maxDim, max(1, Int(floor(ext.height))))
             }
 
-            // Flip Y so Metal texture row 0 matches top of photo
             ci = ci.transformed(by: CGAffineTransform(scaleX: 1, y: -1).translatedBy(x: 0, y: -CGFloat(outH)))
 
             let desc = MTLTextureDescriptor.texture2DDescriptor(
@@ -518,10 +1297,10 @@ struct LightTableMetalCanvasView: NSViewRepresentable {
 
         // MARK: - 120fps Gesture Handling (Pure GPU, Zero SwiftUI Diffs)
 
-        private func fittedPhotoSize(in view: NSView) -> CGSize {
+        private func fittedPhotoSize(for tex: MTLTexture?, in view: NSView) -> CGSize {
             let boundsW = max(1.0, view.bounds.width)
             let boundsH = max(1.0, view.bounds.height)
-            guard let tex = texture, tex.width > 0, tex.height > 0 else {
+            guard let tex, tex.width > 0, tex.height > 0 else {
                 return CGSize(width: max(1, boundsW - contentPadding * 2), height: max(1, boundsH - contentPadding * 2))
             }
             let availW = max(1.0, boundsW - contentPadding * 2)
@@ -539,7 +1318,7 @@ struct LightTableMetalCanvasView: NSViewRepresentable {
             }
             let boundsW = max(1.0, view.bounds.width)
             let boundsH = max(1.0, view.bounds.height)
-            let fitted = fittedPhotoSize(in: view)
+            let fitted = fittedPhotoSize(for: texture, in: view)
             let maxPanX = max(0.0, (fitted.width * zoomScale - boundsW) * 0.5)
             let maxPanY = max(0.0, (fitted.height * zoomScale - boundsH) * 0.5)
             panOffset = CGSize(
@@ -569,6 +1348,8 @@ struct LightTableMetalCanvasView: NSViewRepresentable {
                 zoomScale = 1.0
                 panOffset = .zero
             } else {
+                activeTransition = nil
+                outgoingTexture = nil
                 let anchorX = pt.x - view.bounds.width * 0.5
                 let anchorY = view.bounds.height * 0.5 - pt.y
                 let ratio = next / current
@@ -580,6 +1361,7 @@ struct LightTableMetalCanvasView: NSViewRepresentable {
                 clampPan(in: view)
             }
 
+            updatePauseState(in: view)
             view.setNeedsDisplay(view.bounds)
             syncZoomToViewModelIfNeeded(force: forceSync)
         }
@@ -599,6 +1381,8 @@ struct LightTableMetalCanvasView: NSViewRepresentable {
                 zoomScale = 1.0
                 panOffset = .zero
             } else {
+                activeTransition = nil
+                outgoingTexture = nil
                 let target: CGFloat = 3.0
                 let anchorX = pt.x - view.bounds.width * 0.5
                 let anchorY = view.bounds.height * 0.5 - pt.y
@@ -609,6 +1393,7 @@ struct LightTableMetalCanvasView: NSViewRepresentable {
                 )
                 clampPan(in: view)
             }
+            updatePauseState(in: view)
             view.setNeedsDisplay(view.bounds)
             syncZoomToViewModelIfNeeded(force: true)
         }
@@ -617,10 +1402,40 @@ struct LightTableMetalCanvasView: NSViewRepresentable {
 
         func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
             clampPan(in: view)
+            updateBezelLayerPosition(in: view)
             view.setNeedsDisplay(view.bounds)
         }
 
         func draw(in view: MTKView) {
+            let now = CACurrentMediaTime()
+
+            // Advance 1–2 frame inertial loupe follow smoothly; auto-pauses when settled.
+            if isLoupeActive, let target = loupeTargetPointInView {
+                if reduceMotion || loupeDisplayPointInView == nil {
+                    loupeDisplayPointInView = target
+                    isLoupeAnimating = false
+                } else if let current = loupeDisplayPointInView {
+                    let dx = target.x - current.x
+                    let dy = target.y - current.y
+                    if hypot(dx, dy) < 0.25 {
+                        loupeDisplayPointInView = target
+                        isLoupeAnimating = false
+                    } else {
+                        let alpha: CGFloat = 0.44
+                        loupeDisplayPointInView = CGPoint(
+                            x: current.x + dx * alpha,
+                            y: current.y + dy * alpha
+                        )
+                    }
+                }
+                updateBezelLayerPosition(in: view)
+            } else {
+                isLoupeAnimating = false
+            }
+
+            let frameState = evaluateTransition(now: now, in: view)
+            updatePauseState(in: view)
+
             guard let engine = renderEngine,
                   let drawable = view.currentDrawable,
                   let passDesc = view.currentRenderPassDescriptor,
@@ -629,54 +1444,101 @@ struct LightTableMetalCanvasView: NSViewRepresentable {
                 return
             }
 
-            if let tex = texture {
-                let boundsW = max(1.0, Float(view.bounds.width))
-                let boundsH = max(1.0, Float(view.bounds.height))
-                let viewW = max(1.0, Float(view.drawableSize.width))
-                let viewH = max(1.0, Float(view.drawableSize.height))
-
-                let fitted = fittedPhotoSize(in: view)
-                let zoomedW = Float(fitted.width * zoomScale)
-                let zoomedH = Float(fitted.height * zoomScale)
-
-                let scaleX = zoomedW / boundsW
-                let scaleY = zoomedH / boundsH
-
-                let maxOffX = max(0.0, scaleX - 1.0)
-                let maxOffY = max(0.0, scaleY - 1.0)
-                let rawNdcX = Float(panOffset.width * 2.0) / boundsW
-                let rawNdcY = Float(-panOffset.height * 2.0) / boundsH
-                let clampedNdcX = max(-maxOffX, min(maxOffX, rawNdcX))
-                let clampedNdcY = max(-maxOffY, min(maxOffY, rawNdcY))
-
-                let vt = SIMD4<Float>(scaleX, scaleY, clampedNdcX, clampedNdcY)
-                var dispUniforms = DisplayUniforms(viewTransform: vt)
-
-                let backingX = viewW / boundsW
-                let backingY = viewH / boundsH
-                let loupeActiveNow = isLoupeActive && loupePointInView != nil && zoomScale <= 1.01
-                let pt = loupePointInView ?? .zero
-                let centerPxX = Float(pt.x) * backingX
-                let centerPxY = (boundsH - Float(pt.y)) * backingY
-                let radiusPx = Float(loupeRadiusPt) * backingX
-
-                var fragUniforms = DisplayFragmentUniforms(
-                    flags: SIMD4<Float>(0.0, 0, 0, 0),
-                    viewTransform: vt,
-                    loupe0: SIMD4<Float>(centerPxX, centerPxY, radiusPx, Float(loupeMagnification.factor)),
-                    loupe1: SIMD4<Float>(loupeActiveNow ? 1.0 : 0.0, viewW, viewH, 0.0)
+            if let baseTex = frameState.texture {
+                encodePhoto(
+                    encoder: encoder,
+                    engine: engine,
+                    view: view,
+                    tex: baseTex,
+                    scaleMultiplier: frameState.scaleMultiplier,
+                    offsetPt: CGSize(width: 0, height: frameState.seatOffsetPt),
+                    blendAlpha: nil
                 )
 
-                encoder.setRenderPipelineState(engine.displayPipeline)
-                encoder.setVertexBytes(&dispUniforms, length: MemoryLayout<DisplayUniforms>.stride, index: 0)
-                encoder.setFragmentBytes(&fragUniforms, length: MemoryLayout<DisplayFragmentUniforms>.stride, index: 0)
-                encoder.setFragmentTexture(tex, index: 0)
-                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                // Strictly nested inside `baseTex` so displayBlendPipeline NEVER blends over empty #0A0A0A clearColor
+                if let overlayTex = frameState.overlayTexture, frameState.overlayOpacity > 0.001 {
+                    encodePhoto(
+                        encoder: encoder,
+                        engine: engine,
+                        view: view,
+                        tex: overlayTex,
+                        scaleMultiplier: 1.0,
+                        offsetPt: frameState.overlayOffsetPt,
+                        blendAlpha: frameState.overlayOpacity
+                    )
+                }
             }
 
             encoder.endEncoding()
             cmdBuf.present(drawable)
             cmdBuf.commit()
+        }
+
+        private func encodePhoto(
+            encoder: MTLRenderCommandEncoder,
+            engine: RenderEngine,
+            view: MTKView,
+            tex: MTLTexture,
+            scaleMultiplier: CGFloat,
+            offsetPt: CGSize,
+            blendAlpha: Float?
+        ) {
+            let boundsW = max(1.0, Float(view.bounds.width))
+            let boundsH = max(1.0, Float(view.bounds.height))
+            let viewW = max(1.0, Float(view.drawableSize.width))
+            let viewH = max(1.0, Float(view.drawableSize.height))
+
+            let fitted = fittedPhotoSize(for: tex, in: view)
+            let effectiveScale = zoomScale * scaleMultiplier
+            let zoomedW = Float(fitted.width * effectiveScale)
+            let zoomedH = Float(fitted.height * effectiveScale)
+
+            let scaleX = zoomedW / boundsW
+            let scaleY = zoomedH / boundsH
+
+            let maxOffX = max(0.0, scaleX - 1.0)
+            let maxOffY = max(0.0, scaleY - 1.0)
+            let rawNdcX = Float(panOffset.width * 2.0) / boundsW
+            let rawNdcY = Float(-panOffset.height * 2.0) / boundsH
+            let clampedNdcX = max(-maxOffX, min(maxOffX, rawNdcX))
+            let clampedNdcY = max(-maxOffY, min(maxOffY, rawNdcY))
+
+            let animNdcX = Float(offsetPt.width * 2.0) / boundsW
+            let animNdcY = Float(-offsetPt.height * 2.0) / boundsH
+
+            let vt = SIMD4<Float>(scaleX, scaleY, clampedNdcX + animNdcX, clampedNdcY + animNdcY)
+            var dispUniforms = DisplayUniforms(viewTransform: vt)
+
+            let backingX = viewW / boundsW
+            let backingY = viewH / boundsH
+            let loupeActiveNow = (blendAlpha == nil)
+                && isLoupeActive
+                && loupeDisplayPointInView != nil
+                && zoomScale <= 1.01
+                && activeTransition == nil
+            let pt = loupeDisplayPointInView ?? .zero
+            let centerPxX = Float(pt.x) * backingX
+            let centerPxY = (boundsH - Float(pt.y)) * backingY
+            let radiusPx = Float(loupeRadiusPt) * backingX
+
+            var fragUniforms = DisplayFragmentUniforms(
+                flags: SIMD4<Float>(0.0, 0, 0, 0),
+                viewTransform: vt,
+                loupe0: SIMD4<Float>(centerPxX, centerPxY, radiusPx, Float(loupeMagnification.factor)),
+                loupe1: SIMD4<Float>(loupeActiveNow ? 1.0 : 0.0, viewW, viewH, 0.0),
+                transition0: SIMD4<Float>(1.0, 0.0, 0.0, 1.0)
+            )
+
+            if let alpha = blendAlpha {
+                encoder.setRenderPipelineState(engine.displayBlendPipeline)
+                encoder.setBlendColor(red: alpha, green: alpha, blue: alpha, alpha: alpha)
+            } else {
+                encoder.setRenderPipelineState(engine.displayPipeline)
+            }
+            encoder.setVertexBytes(&dispUniforms, length: MemoryLayout<DisplayUniforms>.stride, index: 0)
+            encoder.setFragmentBytes(&fragUniforms, length: MemoryLayout<DisplayFragmentUniforms>.stride, index: 0)
+            encoder.setFragmentTexture(tex, index: 0)
+            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         }
     }
 }

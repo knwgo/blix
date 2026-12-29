@@ -73,6 +73,7 @@ public struct DisplayFragmentUniforms {
     public var loupe1: SIMD4<Float>              // active (0/1), drawableW, drawableH, 0
     public var shadowThresholds: SIMD4<Float>    // xyz: active-gamut shadow crush thresholds, w: 0
     public var highlightThresholds: SIMD4<Float> // xyz: active-gamut highlight clip thresholds, w: 0
+    public var transition0: SIMD4<Float>         // x: brightness, y: blurPx, z: safelightRed, w: photoOpacity
 
     public init(
         flags: SIMD4<Float>,
@@ -80,7 +81,8 @@ public struct DisplayFragmentUniforms {
         loupe0: SIMD4<Float>,
         loupe1: SIMD4<Float>,
         shadowThresholds: SIMD4<Float> = SIMD4<Float>(0.006, 0.006, 0.006, 0),
-        highlightThresholds: SIMD4<Float> = SIMD4<Float>(0.980, 0.980, 0.980, 0)
+        highlightThresholds: SIMD4<Float> = SIMD4<Float>(0.980, 0.980, 0.980, 0),
+        transition0: SIMD4<Float> = SIMD4<Float>(1.0, 0.0, 0.0, 1.0)
     ) {
         self.flags = flags
         self.viewTransform = viewTransform
@@ -88,6 +90,7 @@ public struct DisplayFragmentUniforms {
         self.loupe1 = loupe1
         self.shadowThresholds = shadowThresholds
         self.highlightThresholds = highlightThresholds
+        self.transition0 = transition0
     }
 }
 
@@ -220,6 +223,8 @@ public final class RenderEngine: @unchecked Sendable {
     public let highlightPreparePipeline: MTLComputePipelineState
     public let clarityPreparePipeline: MTLComputePipelineState
     public let clarityABPipeline: MTLComputePipelineState
+    public let claritySoftPreparePipeline: MTLComputePipelineState
+    public let claritySoftABPipeline: MTLComputePipelineState
     public let clarityCompositePipeline: MTLComputePipelineState
     public let filmGrainPipeline: MTLComputePipelineState
     public let blindDevelopPipeline: MTLComputePipelineState
@@ -228,6 +233,7 @@ public final class RenderEngine: @unchecked Sendable {
     public let lightLeakAccumulatePipeline: MTLComputePipelineState
     public let histogramPipeline: MTLComputePipelineState
     public let displayPipeline: MTLRenderPipelineState
+    public let displayBlendPipeline: MTLRenderPipelineState
     public let wideGamutDisplayPipeline: MTLRenderPipelineState
 
     private let dummyLUTTexture: MTLTexture
@@ -254,6 +260,8 @@ public final class RenderEngine: @unchecked Sendable {
     private var previewHaloB: MTLTexture?
     private var previewHiA: MTLTexture?
     private var previewHiB: MTLTexture?
+    private var previewSoftFineA: MTLTexture?
+    private var previewSoftFineB: MTLTexture?
     private let histogramBins: Int = 128
     private let histogramClipCounterCount: Int = 6
     private let histogramBufferLength: Int = (128 * 4 + 6) * MemoryLayout<UInt32>.stride
@@ -297,6 +305,8 @@ public final class RenderEngine: @unchecked Sendable {
               let hiPrepFn = library.makeFunction(name: "highlight_prepare"),
               let clarPrepFn = library.makeFunction(name: "clarity_prepare"),
               let clarABFn = library.makeFunction(name: "clarity_ab"),
+              let clarSoftPrepFn = library.makeFunction(name: "clarity_soft_prepare"),
+              let clarSoftABFn = library.makeFunction(name: "clarity_soft_ab"),
               let clarCompFn = library.makeFunction(name: "clarity_composite"),
               let grainFn = library.makeFunction(name: "film_grain_apply"),
               let blindFn = library.makeFunction(name: "blind_develop_apply"),
@@ -314,6 +324,8 @@ public final class RenderEngine: @unchecked Sendable {
             self.highlightPreparePipeline = try device.makeComputePipelineState(function: hiPrepFn)
             self.clarityPreparePipeline = try device.makeComputePipelineState(function: clarPrepFn)
             self.clarityABPipeline = try device.makeComputePipelineState(function: clarABFn)
+            self.claritySoftPreparePipeline = try device.makeComputePipelineState(function: clarSoftPrepFn)
+            self.claritySoftABPipeline = try device.makeComputePipelineState(function: clarSoftABFn)
             self.clarityCompositePipeline = try device.makeComputePipelineState(function: clarCompFn)
             self.filmGrainPipeline = try device.makeComputePipelineState(function: grainFn)
             self.blindDevelopPipeline = try device.makeComputePipelineState(function: blindFn)
@@ -334,12 +346,25 @@ public final class RenderEngine: @unchecked Sendable {
         rpDesc.fragmentFunction = fragFn
         rpDesc.colorAttachments[0].pixelFormat = .bgra8Unorm
 
+        let blendDesc = MTLRenderPipelineDescriptor()
+        blendDesc.vertexFunction = vertFn
+        blendDesc.fragmentFunction = fragFn
+        blendDesc.colorAttachments[0].pixelFormat = .bgra8Unorm
+        blendDesc.colorAttachments[0].isBlendingEnabled = true
+        blendDesc.colorAttachments[0].rgbBlendOperation = .add
+        blendDesc.colorAttachments[0].alphaBlendOperation = .add
+        blendDesc.colorAttachments[0].sourceRGBBlendFactor = .blendColor
+        blendDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusBlendColor
+        blendDesc.colorAttachments[0].sourceAlphaBlendFactor = .blendAlpha
+        blendDesc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusBlendAlpha
+
         let wgDesc = MTLRenderPipelineDescriptor()
         wgDesc.vertexFunction = vertFn
         wgDesc.fragmentFunction = fragFn
         wgDesc.colorAttachments[0].pixelFormat = .rgba16Float
         do {
             self.displayPipeline = try device.makeRenderPipelineState(descriptor: rpDesc)
+            self.displayBlendPipeline = try device.makeRenderPipelineState(descriptor: blendDesc)
             self.wideGamutDisplayPipeline = try device.makeRenderPipelineState(descriptor: wgDesc)
         } catch {
             throw RenderEngineError.pipelineCreationFailed(error.localizedDescription)
@@ -623,6 +648,20 @@ public final class RenderEngine: @unchecked Sendable {
                 }
                 return t
             },
+            softFineTexProvider: { _, w, h in
+                let desc = MTLTextureDescriptor.texture2DDescriptor(
+                    pixelFormat: .rgba16Float,
+                    width: w,
+                    height: h,
+                    mipmapped: false
+                )
+                desc.usage = [.shaderRead, .shaderWrite]
+                desc.storageMode = .private
+                guard let t = self.device.makeTexture(descriptor: desc) else {
+                    throw RenderEngineError.textureAllocationFailed
+                }
+                return t
+            },
             highlightTexProvider: { _, w, h in
                 let desc = MTLTextureDescriptor.texture2DDescriptor(
                     pixelFormat: .rg16Float,
@@ -708,6 +747,10 @@ public final class RenderEngine: @unchecked Sendable {
             )
 
             let glowDims = Self.computeGlowDimensions(dims: dims)
+            let needsSoftFine = params.clarity < -0.001
+            let softFineDims = needsSoftFine
+                ? Self.computeFineSoftDimensions(dims: dims)
+                : (w: 1, h: 1)
             let needsHighlightGuided = params.highlights < -0.001
             let hiDims = needsHighlightGuided
                 ? Self.computeHighlightDimensions(sourceWidth: source.width, sourceHeight: source.height)
@@ -732,6 +775,8 @@ public final class RenderEngine: @unchecked Sendable {
             let mistB: MTLTexture
             let haloA: MTLTexture
             let haloB: MTLTexture
+            let softFineA: MTLTexture
+            let softFineB: MTLTexture
             let hiA: MTLTexture
             let hiB: MTLTexture
             do {
@@ -746,6 +791,13 @@ public final class RenderEngine: @unchecked Sendable {
                     mistB = try ensureScratchTexture(&previewMistB, width: glowDims.w, height: glowDims.h)
                     haloA = try ensureScratchTexture(&previewHaloA, width: glowDims.w, height: glowDims.h)
                     haloB = try ensureScratchTexture(&previewHaloB, width: glowDims.w, height: glowDims.h)
+                    if needsSoftFine {
+                        softFineA = try ensureScratchTexture(&previewSoftFineA, width: softFineDims.w, height: softFineDims.h)
+                        softFineB = try ensureScratchTexture(&previewSoftFineB, width: softFineDims.w, height: softFineDims.h)
+                    } else {
+                        softFineA = mistA
+                        softFineB = mistB
+                    }
                     if needsHighlightGuided {
                         hiA = try ensureScratchTexture(&previewHiA, width: hiDims.w, height: hiDims.h, pixelFormat: .rg16Float)
                         hiB = try ensureScratchTexture(&previewHiB, width: hiDims.w, height: hiDims.h, pixelFormat: .rg16Float)
@@ -758,6 +810,7 @@ public final class RenderEngine: @unchecked Sendable {
                     var tmpOut: MTLTexture?
                     var tw0: MTLTexture?, tw1: MTLTexture?
                     var tmA: MTLTexture?, tmB: MTLTexture?, thA: MTLTexture?, thB: MTLTexture?
+                    var tsfA: MTLTexture?, tsfB: MTLTexture?
                     var tHiA: MTLTexture?, tHiB: MTLTexture?
                     let outDesc = MTLTextureDescriptor.texture2DDescriptor(
                         pixelFormat: .rgba16Float,
@@ -776,6 +829,13 @@ public final class RenderEngine: @unchecked Sendable {
                     mistB = try ensureScratchTexture(&tmB, width: glowDims.w, height: glowDims.h)
                     haloA = try ensureScratchTexture(&thA, width: glowDims.w, height: glowDims.h)
                     haloB = try ensureScratchTexture(&thB, width: glowDims.w, height: glowDims.h)
+                    if needsSoftFine {
+                        softFineA = try ensureScratchTexture(&tsfA, width: softFineDims.w, height: softFineDims.h)
+                        softFineB = try ensureScratchTexture(&tsfB, width: softFineDims.w, height: softFineDims.h)
+                    } else {
+                        softFineA = mistA
+                        softFineB = mistB
+                    }
                     if needsHighlightGuided {
                         hiA = try ensureScratchTexture(&tHiA, width: hiDims.w, height: hiDims.h, pixelFormat: .rg16Float)
                         hiB = try ensureScratchTexture(&tHiB, width: hiDims.w, height: hiDims.h, pixelFormat: .rg16Float)
@@ -809,6 +869,7 @@ public final class RenderEngine: @unchecked Sendable {
 
             let workPool = [work0, work1]
             let glowPool = [mistA, mistB, haloA, haloB]
+            let softFinePool = [softFineA, softFineB]
             let hiPool = [hiA, hiB]
 
             do {
@@ -824,6 +885,7 @@ public final class RenderEngine: @unchecked Sendable {
                     grainSeed: grainSeed,
                     workTexProvider: { idx in workPool[idx] },
                     glowTexProvider: { slot, _, _ in glowPool[slot] },
+                    softFineTexProvider: { slot, _, _ in softFinePool[slot] },
                     highlightTexProvider: { slot, _, _ in hiPool[slot] }
                 )
             } catch {
@@ -954,6 +1016,16 @@ public final class RenderEngine: @unchecked Sendable {
     private static func computeGlowDimensions(dims: (width: Int, height: Int)) -> (w: Int, h: Int) {
         let longEdge = max(dims.width, dims.height)
         let targetLong = min(512, max(16, longEdge / 2))
+        let scale = Double(targetLong) / Double(max(1, longEdge))
+        return (
+            w: max(16, Int((Double(dims.width) * scale).rounded())),
+            h: max(16, Int((Double(dims.height) * scale).rounded()))
+        )
+    }
+
+    private static func computeFineSoftDimensions(dims: (width: Int, height: Int)) -> (w: Int, h: Int) {
+        let longEdge = max(dims.width, dims.height)
+        let targetLong = min(1024, max(16, longEdge))
         let scale = Double(targetLong) / Double(max(1, longEdge))
         return (
             w: max(16, Int((Double(dims.width) * scale).rounded())),
@@ -1177,6 +1249,7 @@ public final class RenderEngine: @unchecked Sendable {
         nextStageEncoder: (() throws -> MTLComputeCommandEncoder)? = nil,
         workTexProvider: (Int) throws -> MTLTexture,
         glowTexProvider: (Int, Int, Int) throws -> MTLTexture,
+        softFineTexProvider: (Int, Int, Int) throws -> MTLTexture,
         highlightTexProvider: (Int, Int, Int) throws -> MTLTexture
     ) throws {
         var encoder = initialEncoder
@@ -1555,41 +1628,113 @@ public final class RenderEngine: @unchecked Sendable {
             case .clarity:
                 let clarW = glowDims.w
                 let clarH = glowDims.h
-                let clarA = try glowTexProvider(0, clarW, clarH)
-                let clarB = try glowTexProvider(1, clarW, clarH)
+                let needsLumaAB = (params.clarity > 0.001) || (params.scannerTone > 0.001)
+                let needsSoftRGB = (params.clarity < -0.001)
 
-                let prepDispatch = Self.dispatchSizes(for: clarityPreparePipeline, width: clarW, height: clarH)
-                var prepParams = SIMD4<Float>(Float(clarW), Float(clarH), 0, 0)
-                encoder.setComputePipelineState(clarityPreparePipeline)
-                encoder.setTexture(currentInput, index: 0)
-                encoder.setTexture(clarA, index: 1)
-                encoder.setBytes(&prepParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
-                encoder.dispatchThreadgroups(prepDispatch.groups, threadsPerThreadgroup: prepDispatch.threadsPerGroup)
+                var abTexForComp: MTLTexture?
+                var softMidABTexForComp: MTLTexture?
+                var softFineABTexForComp: MTLTexture?
 
-                runBlurPasses(texA: clarA, texB: clarB, width: clarW, height: clarH, radii: [1.4, 2.8])
+                if needsLumaAB {
+                    let clarA = try glowTexProvider(0, clarW, clarH)
+                    let clarB = try glowTexProvider(1, clarW, clarH)
 
-                let abDispatch = Self.dispatchSizes(for: clarityABPipeline, width: clarW, height: clarH)
-                let clarityEps: Float = params.clarity >= 0 ? 0.0055 : 0.0095
-                var abParams = SIMD4<Float>(clarityEps, Float(clarW), Float(clarH), 0)
-                encoder.setComputePipelineState(clarityABPipeline)
-                encoder.setTexture(clarA, index: 0)
-                encoder.setTexture(clarB, index: 1)
-                encoder.setBytes(&abParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
-                encoder.dispatchThreadgroups(abDispatch.groups, threadsPerThreadgroup: abDispatch.threadsPerGroup)
+                    let prepDispatch = Self.dispatchSizes(for: clarityPreparePipeline, width: clarW, height: clarH)
+                    var prepParams = SIMD4<Float>(Float(clarW), Float(clarH), 0, 0)
+                    encoder.setComputePipelineState(clarityPreparePipeline)
+                    encoder.setTexture(currentInput, index: 0)
+                    encoder.setTexture(clarA, index: 1)
+                    encoder.setBytes(&prepParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+                    encoder.dispatchThreadgroups(prepDispatch.groups, threadsPerThreadgroup: prepDispatch.threadsPerGroup)
 
-                runBlurPasses(texA: clarB, texB: clarA, width: clarW, height: clarH, radii: [1.4, 2.8])
+                    runBlurPasses(texA: clarA, texB: clarB, width: clarW, height: clarH, radii: [1.4, 2.8])
+
+                    let abDispatch = Self.dispatchSizes(for: clarityABPipeline, width: clarW, height: clarH)
+                    var abParams = SIMD4<Float>(0.0055, Float(clarW), Float(clarH), 0)
+                    encoder.setComputePipelineState(clarityABPipeline)
+                    encoder.setTexture(clarA, index: 0)
+                    encoder.setTexture(clarB, index: 1)
+                    encoder.setBytes(&abParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+                    encoder.dispatchThreadgroups(abDispatch.groups, threadsPerThreadgroup: abDispatch.threadsPerGroup)
+
+                    runBlurPasses(texA: clarB, texB: clarA, width: clarW, height: clarH, radii: [1.4, 2.8])
+                    abTexForComp = clarB
+                }
+
+                if needsSoftRGB {
+                    // 1) Fine-Medium Optical Scale (up to 1024px, exact 2:1 above mid scale):
+                    // 1st-order smooth guided filter (eps = 0.045, radii = [0.50, 0.95]) softens snow peaks & scree
+                    // cohesively at ~13px optical scale on 45MP without smearing clouds or ringing strong step edges.
+                    let fineDims = Self.computeFineSoftDimensions(dims: dims)
+                    let fineW = fineDims.w
+                    let fineH = fineDims.h
+                    let fineA = try softFineTexProvider(0, fineW, fineH)
+                    let fineB = try softFineTexProvider(1, fineW, fineH)
+
+                    let finePrepDispatch = Self.dispatchSizes(for: claritySoftPreparePipeline, width: fineW, height: fineH)
+                    var finePrepParams = SIMD4<Float>(Float(fineW), Float(fineH), 0, 0)
+                    encoder.setComputePipelineState(claritySoftPreparePipeline)
+                    encoder.setTexture(currentInput, index: 0)
+                    encoder.setTexture(fineA, index: 1)
+                    encoder.setBytes(&finePrepParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+                    encoder.dispatchThreadgroups(finePrepDispatch.groups, threadsPerThreadgroup: finePrepDispatch.threadsPerGroup)
+
+                    runBlurPasses(texA: fineA, texB: fineB, width: fineW, height: fineH, radii: [0.50, 0.95])
+
+                    let fineABDispatch = Self.dispatchSizes(for: claritySoftABPipeline, width: fineW, height: fineH)
+                    var fineABParams = SIMD4<Float>(0.045, Float(fineW), Float(fineH), 1.0)
+                    encoder.setComputePipelineState(claritySoftABPipeline)
+                    encoder.setTexture(fineA, index: 0)
+                    encoder.setTexture(fineB, index: 1)
+                    encoder.setBytes(&fineABParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+                    encoder.dispatchThreadgroups(fineABDispatch.groups, threadsPerThreadgroup: fineABDispatch.threadsPerGroup)
+
+                    runBlurPasses(texA: fineB, texB: fineA, width: fineW, height: fineH, radii: [0.50, 0.95])
+                    softFineABTexForComp = fineB
+
+                    // 2) Mid-Scale Atmospheric Contrast (up to 512px, tighter [1.0, 2.0] radii):
+                    // 1.5-order guided filter (eps = 0.012) adds gentle atmospheric softness without 72px sky blotches.
+                    let softA = try glowTexProvider(needsLumaAB ? 2 : 0, clarW, clarH)
+                    let softB = try glowTexProvider(needsLumaAB ? 3 : 1, clarW, clarH)
+
+                    let softPrepDispatch = Self.dispatchSizes(for: claritySoftPreparePipeline, width: clarW, height: clarH)
+                    var softPrepParams = SIMD4<Float>(Float(clarW), Float(clarH), 0, 0)
+                    encoder.setComputePipelineState(claritySoftPreparePipeline)
+                    encoder.setTexture(currentInput, index: 0)
+                    encoder.setTexture(softA, index: 1)
+                    encoder.setBytes(&softPrepParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+                    encoder.dispatchThreadgroups(softPrepDispatch.groups, threadsPerThreadgroup: softPrepDispatch.threadsPerGroup)
+
+                    runBlurPasses(texA: softA, texB: softB, width: clarW, height: clarH, radii: [1.0, 2.0])
+
+                    let softABDispatch = Self.dispatchSizes(for: claritySoftABPipeline, width: clarW, height: clarH)
+                    var softABParams = SIMD4<Float>(0.012, Float(clarW), Float(clarH), 1.5)
+                    encoder.setComputePipelineState(claritySoftABPipeline)
+                    encoder.setTexture(softA, index: 0)
+                    encoder.setTexture(softB, index: 1)
+                    encoder.setBytes(&softABParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+                    encoder.dispatchThreadgroups(softABDispatch.groups, threadsPerThreadgroup: softABDispatch.threadsPerGroup)
+
+                    runBlurPasses(texA: softB, texB: softA, width: clarW, height: clarH, radii: [1.0, 2.0])
+                    softMidABTexForComp = softB
+                }
 
                 let compDispatch = Self.dispatchSizes(for: clarityCompositePipeline, width: dims.width, height: dims.height)
+                let effectiveClarity: Float = abs(params.clarity) > 0.001 ? params.clarity : 0.0
+                let effectiveScannerTone: Float = params.scannerTone > 0.001 ? max(0.0, min(1.0, params.scannerTone)) : 0.0
                 var compParams = SIMD4<Float>(
-                    params.clarity,
+                    effectiveClarity,
                     Float(dims.width),
                     Float(dims.height),
-                    max(0.0, min(1.0, params.scannerTone))
+                    effectiveScannerTone
                 )
+                let fallbackAB = abTexForComp ?? softMidABTexForComp!
                 encoder.setComputePipelineState(clarityCompositePipeline)
                 encoder.setTexture(currentInput, index: 0)
-                encoder.setTexture(clarB, index: 1)
+                encoder.setTexture(abTexForComp ?? fallbackAB, index: 1)
                 encoder.setTexture(target, index: 2)
+                encoder.setTexture(softMidABTexForComp ?? fallbackAB, index: 3)
+                encoder.setTexture(softFineABTexForComp ?? fallbackAB, index: 4)
                 encoder.setBytes(&compParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
                 encoder.dispatchThreadgroups(compDispatch.groups, threadsPerThreadgroup: compDispatch.threadsPerGroup)
 

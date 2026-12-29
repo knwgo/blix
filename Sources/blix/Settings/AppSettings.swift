@@ -330,12 +330,38 @@ final class AppSettings: ObservableObject {
         L10n.text(key, lang: language)
     }
 
+    func formatFrameCount(_ count: Int) -> String {
+        L10n.formatFrameCount(count, lang: language)
+    }
+
+    func formatPickedCount(_ count: Int) -> String {
+        L10n.formatPickedCount(count, lang: language)
+    }
+
+    func formatRejectedCount(_ count: Int) -> String {
+        L10n.formatRejectedCount(count, lang: language)
+    }
+
+    func formatFramePosition(current: Int, total: Int) -> String {
+        L10n.formatFramePosition(current: current, total: total, lang: language)
+    }
+
     func toggleFavorite(_ stockID: String) {
         if favoriteStockIDs.contains(stockID) {
             favoriteStockIDs.remove(stockID)
         } else {
             favoriteStockIDs.insert(stockID)
         }
+    }
+
+    /// Read-only preview of the next archival print edition number (never mutates `blix.printEditionCounter`).
+    var peekNextPrintEditionNumber: Int {
+        UserDefaults.standard.integer(forKey: Keys.printEditionCounter) + 1
+    }
+
+    /// Read-only formatted print edition stamp preview (e.g. `"#0071"`).
+    var formattedNextPrintEditionPreview: String {
+        String(format: "#%04d", peekNextPrintEditionNumber)
     }
 
     func nextPrintEditionNumber() -> Int {

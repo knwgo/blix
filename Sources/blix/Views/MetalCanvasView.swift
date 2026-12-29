@@ -8,10 +8,13 @@ final class InteractiveMTKView: MTKView {
     var onMagnify: ((CGFloat) -> Void)?
     var onScrollZoom: ((CGFloat) -> Void)?
     var onPanDelta: ((CGSize) -> Void)?
+    var onPanningChanged: ((Bool) -> Void)?
     var onDoubleClick: (() -> Void)?
     var onLoupeMove: ((CGPoint?) -> Void)?
     var onLoupeMagnificationStep: ((Bool) -> Void)?
     var onNavigatePhoto: ((Bool) -> Void)?
+    var onStepFrame: ((Int, Bool) -> Void)?
+    var onEndRapidBrowse: (() -> Void)?
     var onNavigateStock: ((Bool) -> Void)?
     var isInteractive: Bool = true
     var currentZoomScale: CGFloat = 1.0
@@ -59,9 +62,17 @@ final class InteractiveMTKView: MTKView {
         }
         switch event.keyCode {
         case 123: // Left arrow
-            onNavigatePhoto?(false)
+            if let onStepFrame {
+                onStepFrame(-1, event.isARepeat)
+            } else {
+                onNavigatePhoto?(false)
+            }
         case 124: // Right arrow
-            onNavigatePhoto?(true)
+            if let onStepFrame {
+                onStepFrame(1, event.isARepeat)
+            } else {
+                onNavigatePhoto?(true)
+            }
         case 125: // Down arrow
             onNavigateStock?(true)
         case 126: // Up arrow
@@ -69,6 +80,14 @@ final class InteractiveMTKView: MTKView {
         default:
             super.keyDown(with: event)
         }
+    }
+
+    override func keyUp(with event: NSEvent) {
+        if isInteractive && (event.keyCode == 123 || event.keyCode == 124) {
+            onEndRapidBrowse?()
+            return
+        }
+        super.keyUp(with: event)
     }
 
     override func updateTrackingAreas() {
@@ -176,10 +195,15 @@ final class InteractiveMTKView: MTKView {
         if event.clickCount == 2 {
             onDoubleClick?()
             lastDragPoint = nil
+            onPanningChanged?(false)
         } else if currentZoomScale > 1.01 {
             lastDragPoint = convert(event.locationInWindow, from: nil)
+            if !isLoupeActive {
+                onPanningChanged?(true)
+            }
         } else {
             lastDragPoint = nil
+            onPanningChanged?(false)
         }
     }
 
@@ -206,11 +230,14 @@ final class InteractiveMTKView: MTKView {
     }
 
     override func mouseUp(with event: NSEvent) {
-        lastDragPoint = nil
+        if lastDragPoint != nil {
+            lastDragPoint = nil
+            onPanningChanged?(false)
+        }
     }
 }
 
-struct MetalCanvasView: NSViewRepresentable {
+struct MetalCanvasView: View {
     let texture: MTLTexture?
     let renderEngine: RenderEngine?
     let isLinearSource: Bool
@@ -227,6 +254,145 @@ struct MetalCanvasView: NSViewRepresentable {
     var onNavigatePhoto: ((Bool) -> Void)? = nil
     var onNavigateStock: ((Bool) -> Void)? = nil
     let renderVersion: Int
+    var frameSwitchEvent: FrameSwitchEvent? = nil
+    var onStepFrame: ((Int, Bool) -> Void)? = nil
+    var onEndRapidBrowse: (() -> Void)? = nil
+    var isScrubPreviewActive: Bool = false
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isPanning = false
+
+    init(
+        texture: MTLTexture?,
+        renderEngine: RenderEngine?,
+        isLinearSource: Bool,
+        useWideGamutP3: Bool = false,
+        showShadowClipping: Bool = false,
+        showHighlightClipping: Bool = false,
+        clippingThresholds: ClippingThresholds = .standard,
+        zoomScale: Binding<CGFloat>,
+        panOffset: Binding<CGSize>,
+        isInteractive: Bool,
+        isLoupeActive: Bool,
+        loupeMagnification: LoupeMagnification,
+        onLoupeMagnificationStep: @escaping (Bool) -> Void,
+        onNavigatePhoto: ((Bool) -> Void)? = nil,
+        onNavigateStock: ((Bool) -> Void)? = nil,
+        renderVersion: Int,
+        frameSwitchEvent: FrameSwitchEvent? = nil,
+        onStepFrame: ((Int, Bool) -> Void)? = nil,
+        onEndRapidBrowse: (() -> Void)? = nil,
+        isScrubPreviewActive: Bool = false
+    ) {
+        self.texture = texture
+        self.renderEngine = renderEngine
+        self.isLinearSource = isLinearSource
+        self.useWideGamutP3 = useWideGamutP3
+        self.showShadowClipping = showShadowClipping
+        self.showHighlightClipping = showHighlightClipping
+        self.clippingThresholds = clippingThresholds
+        self._zoomScale = zoomScale
+        self._panOffset = panOffset
+        self.isInteractive = isInteractive
+        self.isLoupeActive = isLoupeActive
+        self.loupeMagnification = loupeMagnification
+        self.onLoupeMagnificationStep = onLoupeMagnificationStep
+        self.onNavigatePhoto = onNavigatePhoto
+        self.onNavigateStock = onNavigateStock
+        self.renderVersion = renderVersion
+        self.frameSwitchEvent = frameSwitchEvent
+        self.onStepFrame = onStepFrame
+        self.onEndRapidBrowse = onEndRapidBrowse
+        self.isScrubPreviewActive = isScrubPreviewActive
+    }
+
+    private var shouldOverrideCursor: Bool {
+        isInteractive && !isScrubPreviewActive && (isLoupeActive || zoomScale > 1.01)
+    }
+
+    private var contextualCursor: NSCursor {
+        if isLoupeActive {
+            return .crosshair
+        }
+        return isPanning ? .closedHand : .openHand
+    }
+
+    var body: some View {
+        MetalCanvasRepresentable(
+            texture: texture,
+            renderEngine: renderEngine,
+            isLinearSource: isLinearSource,
+            useWideGamutP3: useWideGamutP3,
+            showShadowClipping: showShadowClipping,
+            showHighlightClipping: showHighlightClipping,
+            clippingThresholds: clippingThresholds,
+            zoomScale: $zoomScale,
+            panOffset: $panOffset,
+            isInteractive: isInteractive,
+            isLoupeActive: isLoupeActive,
+            loupeMagnification: loupeMagnification,
+            onLoupeMagnificationStep: onLoupeMagnificationStep,
+            onNavigatePhoto: onNavigatePhoto,
+            onStepFrame: onStepFrame,
+            onEndRapidBrowse: onEndRapidBrowse,
+            onNavigateStock: onNavigateStock,
+            onPanningChanged: { panning in
+                if isPanning != panning {
+                    isPanning = panning
+                }
+            },
+            renderVersion: renderVersion,
+            frameSwitchEvent: frameSwitchEvent,
+            isScrubPreviewActive: isScrubPreviewActive,
+            reduceMotion: reduceMotion
+        )
+        .blixCursor(contextualCursor, isEnabled: shouldOverrideCursor)
+        .onChange(of: zoomScale) { _, newZoom in
+            if newZoom <= 1.01 && isPanning {
+                isPanning = false
+            }
+        }
+        .onChange(of: isInteractive) { _, interactive in
+            if !interactive && isPanning {
+                isPanning = false
+            }
+        }
+        .onChange(of: isLoupeActive) { _, loupe in
+            if loupe && isPanning {
+                isPanning = false
+            }
+        }
+        .onChange(of: isScrubPreviewActive) { _, active in
+            if active && isPanning {
+                isPanning = false
+            }
+        }
+    }
+}
+
+private struct MetalCanvasRepresentable: NSViewRepresentable {
+    let texture: MTLTexture?
+    let renderEngine: RenderEngine?
+    let isLinearSource: Bool
+    var useWideGamutP3: Bool = false
+    var showShadowClipping: Bool = false
+    var showHighlightClipping: Bool = false
+    var clippingThresholds: ClippingThresholds = .standard
+    @Binding var zoomScale: CGFloat
+    @Binding var panOffset: CGSize
+    let isInteractive: Bool
+    let isLoupeActive: Bool
+    let loupeMagnification: LoupeMagnification
+    let onLoupeMagnificationStep: (Bool) -> Void
+    var onNavigatePhoto: ((Bool) -> Void)? = nil
+    var onStepFrame: ((Int, Bool) -> Void)? = nil
+    var onEndRapidBrowse: (() -> Void)? = nil
+    var onNavigateStock: ((Bool) -> Void)? = nil
+    var onPanningChanged: ((Bool) -> Void)? = nil
+    let renderVersion: Int
+    let frameSwitchEvent: FrameSwitchEvent?
+    let isScrubPreviewActive: Bool
+    let reduceMotion: Bool
 
     func makeCoordinator() -> Coordinator {
         Coordinator(renderEngine: renderEngine)
@@ -241,19 +407,18 @@ struct MetalCanvasView: NSViewRepresentable {
         mtkView.framebufferOnly = false
         mtkView.enableSetNeedsDisplay = true
         mtkView.isPaused = true
-        mtkView.clearColor = MTLClearColor(red: 0.043, green: 0.043, blue: 0.047, alpha: 1.0)
+        mtkView.preferredFramesPerSecond = 120
+        mtkView.clearColor = MTLClearColor(red: 0.0392, green: 0.0392, blue: 0.0392, alpha: 1.0)
         (mtkView.layer as? CAMetalLayer)?.wantsExtendedDynamicRangeContent = false
         mtkView.configureWideGamutSDRLayer()
         mtkView.delegate = context.coordinator
 
-        context.coordinator.attachBadgeLayer(to: mtkView)
+        let coord = context.coordinator
+        coord.attachBezelLayers(to: mtkView)
 
-        mtkView.onLoupeMove = { [weak mtkView] pt in
-            context.coordinator.loupePointInView = pt
-            if let v = mtkView {
-                context.coordinator.updateBadgeLayer(in: v)
-                v.setNeedsDisplay(v.bounds)
-            }
+        mtkView.onLoupeMove = { [weak coord, weak mtkView] pt in
+            guard let coord, let v = mtkView else { return }
+            coord.setLoupeTargetPoint(pt, in: v)
         }
 
         mtkView.onLoupeMagnificationStep = { up in
@@ -264,8 +429,20 @@ struct MetalCanvasView: NSViewRepresentable {
             onNavigatePhoto?(next)
         }
 
+        mtkView.onStepFrame = { direction, isRepeat in
+            onStepFrame?(direction, isRepeat)
+        }
+
+        mtkView.onEndRapidBrowse = {
+            onEndRapidBrowse?()
+        }
+
         mtkView.onNavigateStock = { next in
             onNavigateStock?(next)
+        }
+
+        mtkView.onPanningChanged = { panning in
+            onPanningChanged?(panning)
         }
 
         mtkView.onMagnify = { [weak mtkView] factor in
@@ -311,9 +488,10 @@ struct MetalCanvasView: NSViewRepresentable {
 
     func updateNSView(_ nsView: InteractiveMTKView, context: Context) {
         nsView.configureWideGamutSDRLayer()
-        let effectiveLoupeActive = isLoupeActive && isInteractive
+        let effectiveLoupeActive = isLoupeActive && isInteractive && !isScrubPreviewActive
         let coord = context.coordinator
         let textureID = texture.map(ObjectIdentifier.init)
+        let scrubEnded = coord.lastIsScrubPreviewActive && !isScrubPreviewActive
         let displayChanged = coord.lastRenderVersion != renderVersion
             || coord.lastTextureID != textureID
             || coord.lastIsLinearSource != isLinearSource
@@ -329,7 +507,19 @@ struct MetalCanvasView: NSViewRepresentable {
         nsView.isInteractive = isInteractive
         nsView.currentZoomScale = zoomScale
         nsView.isLoupeActive = effectiveLoupeActive
+        nsView.onNavigatePhoto = onNavigatePhoto
+        nsView.onStepFrame = onStepFrame
+        nsView.onEndRapidBrowse = onEndRapidBrowse
+        nsView.onNavigateStock = onNavigateStock
+        nsView.onPanningChanged = { panning in
+            onPanningChanged?(panning)
+        }
 
+        let loupeActivationChanged = (coord.isLoupeActive != effectiveLoupeActive)
+        let loupeMagChanged = (coord.loupeMagnification != loupeMagnification)
+
+        coord.reduceMotion = reduceMotion
+        coord.isScrubPreviewActive = isScrubPreviewActive
         coord.texture = texture
         coord.isLinearSource = isLinearSource
         coord.useWideGamutP3 = useWideGamutP3
@@ -341,16 +531,31 @@ struct MetalCanvasView: NSViewRepresentable {
         coord.isLoupeActive = effectiveLoupeActive
         coord.loupeMagnification = loupeMagnification
 
-        if !effectiveLoupeActive {
-            coord.loupePointInView = nil
-        } else if coord.loupePointInView == nil,
-                  let win = nsView.window {
-            let winPt = win.mouseLocationOutsideOfEventStream
-            let viewPt = nsView.convert(winPt, from: nil)
-            if nsView.bounds.contains(viewPt) {
-                coord.loupePointInView = viewPt
+        if loupeActivationChanged {
+            if !effectiveLoupeActive {
+                coord.clearLoupeTracking(in: nsView)
+            } else if let win = nsView.window {
+                let winPt = win.mouseLocationOutsideOfEventStream
+                let viewPt = nsView.convert(winPt, from: nil)
+                if nsView.bounds.contains(viewPt) {
+                    coord.snapLoupePoint(viewPt, in: nsView)
+                }
             }
+        } else if !effectiveLoupeActive && (coord.loupeTargetPointInView != nil || coord.loupeDisplayPointInView != nil) {
+            coord.clearLoupeTracking(in: nsView)
         }
+
+        if loupeMagChanged {
+            coord.updateBezelRotation(animated: !reduceMotion)
+        }
+
+        let lampTriggeredRedraw = coord.handleFrameSwitch(
+            frameSwitchEvent,
+            reduceMotion: reduceMotion,
+            in: nsView
+        )
+
+        coord.lastIsScrubPreviewActive = isScrubPreviewActive
 
         if displayChanged {
             coord.lastRenderVersion = renderVersion
@@ -364,13 +569,30 @@ struct MetalCanvasView: NSViewRepresentable {
             coord.lastPanOffset = panOffset
             coord.lastIsLoupeActive = effectiveLoupeActive
             coord.lastLoupeMagnification = loupeMagnification
-            coord.updateBadgeLayer(in: nsView)
+            coord.updateBezelLayerPosition(in: nsView)
+        }
+
+        if !isScrubPreviewActive && (displayChanged || lampTriggeredRedraw || scrubEnded) {
             nsView.setNeedsDisplay(nsView.bounds)
         }
     }
 
+    static func dismantleNSView(_ nsView: InteractiveMTKView, coordinator: Coordinator) {
+        coordinator.cancelLampAnimation(in: nsView)
+        coordinator.clearLoupeTracking(in: nsView)
+        nsView.isPaused = true
+    }
+
     final class Coordinator: NSObject, MTKViewDelegate {
+        private enum LampAnimationMode {
+            case idle
+            case fullEnlargerLamp  // Phase 1: 60ms ruby safelight dark-field; Phase 2: 150ms bulb warm-up
+            case reducedFadeIn     // Reduce Motion: 100ms brightness fade-in (0.85 -> 1.0, zero red flash)
+        }
+
         let renderEngine: RenderEngine?
+        var reduceMotion: Bool = false
+        var isScrubPreviewActive: Bool = false
         var texture: MTLTexture?
         var isLinearSource: Bool = false
         var useWideGamutP3: Bool = false
@@ -381,7 +603,8 @@ struct MetalCanvasView: NSViewRepresentable {
         var panOffset: CGSize = .zero
         var isLoupeActive: Bool = false
         var loupeMagnification: LoupeMagnification = .x4
-        var loupePointInView: CGPoint?
+        var loupeTargetPointInView: CGPoint?
+        var loupeDisplayPointInView: CGPoint?
 
         var lastRenderVersion: Int = -1
         var lastTextureID: ObjectIdentifier?
@@ -394,69 +617,437 @@ struct MetalCanvasView: NSViewRepresentable {
         var lastPanOffset: CGSize = .zero
         var lastIsLoupeActive: Bool = false
         var lastLoupeMagnification: LoupeMagnification = .x4
+        var lastIsScrubPreviewActive: Bool = false
+
+        private var hasInitializedFrameSwitch: Bool = false
+        private var lastProcessedFrameSwitchID: UUID? = nil
+        private var lampMode: LampAnimationMode = .idle
+        private var lampStartTime: CFTimeInterval = 0
+        private var isLoupeAnimating: Bool = false
+
+        private static let neutralTransition = SIMD4<Float>(1.0, 0.0, 0.0, 1.0)
+        private static let safelightFadeDuration: CFTimeInterval = 0.05
+        private static let reducedFadeDuration: CFTimeInterval = 0.10
 
         private let loupeRadiusPt: CGFloat = 118.0
-        private var badgeLayer: CATextLayer?
+        private let bezelWidthPt: CGFloat = 16.0
+        private var bezelRootLayer: CALayer?
+        private var bezelRotatingRingLayer: CALayer?
+        private var magnificationTextLayers: [LoupeMagnification: CATextLayer] = [:]
 
         init(renderEngine: RenderEngine?) {
             self.renderEngine = renderEngine
         }
 
-        func attachBadgeLayer(to view: NSView) {
-            let textLayer = CATextLayer()
-            textLayer.alignmentMode = .center
-            textLayer.font = NSFont.monospacedSystemFont(ofSize: 10, weight: .semibold)
-            textLayer.fontSize = 10
-            textLayer.foregroundColor = NSColor(red: 0.878, green: 0.588, blue: 0.259, alpha: 0.95).cgColor
-            textLayer.backgroundColor = NSColor(red: 0.078, green: 0.078, blue: 0.090, alpha: 0.92).cgColor
-            textLayer.cornerRadius = 7
-            textLayer.borderWidth = 0.75
-            textLayer.borderColor = NSColor.white.withAlphaComponent(0.10).cgColor
-            textLayer.contentsScale = NSScreen.main?.backingScaleFactor ?? 2.0
-            textLayer.isHidden = true
-            view.layer?.addSublayer(textLayer)
-            self.badgeLayer = textLayer
+        private func updatePauseState(in view: MTKView) {
+            let needsFrames = !isScrubPreviewActive && ((lampMode != .idle) || isLoupeAnimating)
+            if view.isPaused == needsFrames {
+                view.isPaused = !needsFrames
+            }
         }
 
-        func updateBadgeLayer(in view: NSView) {
-            guard let badge = badgeLayer else { return }
+        /// Handles Darkroom Enlarger Lamp transitions (`enlargerLamp`, §3.5 ④).
+        /// Returns `true` if a redraw should be scheduled immediately.
+        func handleFrameSwitch(
+            _ event: FrameSwitchEvent?,
+            reduceMotion: Bool,
+            in view: MTKView
+        ) -> Bool {
+            if !hasInitializedFrameSwitch {
+                hasInitializedFrameSwitch = true
+                lastProcessedFrameSwitchID = event?.id
+                if isScrubPreviewActive {
+                    cancelLampAnimation(in: view)
+                }
+                return false
+            }
+
+            if isScrubPreviewActive {
+                if let event {
+                    lastProcessedFrameSwitchID = event.id
+                }
+                cancelLampAnimation(in: view)
+                return false
+            }
+
+            guard let event, event.id != lastProcessedFrameSwitchID else {
+                return false
+            }
+            lastProcessedFrameSwitchID = event.id
+
+            switch event.kind {
+            case .rapid, .instant:
+                let wasAnimating = (lampMode != .idle)
+                cancelLampAnimation(in: view)
+                return wasAnimating
+
+            case .step, .tweezers, .cullPick, .cullReject:
+                startLampAnimation(reduceMotion: reduceMotion, in: view)
+                return true
+            }
+        }
+
+        private func startLampAnimation(reduceMotion: Bool, in view: MTKView) {
+            lampMode = reduceMotion ? .reducedFadeIn : .fullEnlargerLamp
+            lampStartTime = CACurrentMediaTime()
+            updatePauseState(in: view)
+        }
+
+        func cancelLampAnimation(in view: MTKView) {
+            lampMode = .idle
+            lampStartTime = 0
+            updatePauseState(in: view)
+        }
+
+        /// Evaluates `DisplayFragmentUniforms.transition0` (`brightness, blurPx, safelightRed, photoOpacity`)
+        /// for the current frame time.
+        private func evaluateLampTransition(at now: CFTimeInterval) -> SIMD4<Float> {
+            switch lampMode {
+            case .idle:
+                return Self.neutralTransition
+
+            case .reducedFadeIn:
+                let elapsed = max(0.0, now - lampStartTime)
+                if elapsed >= Self.reducedFadeDuration {
+                    lampMode = .idle
+                    return Self.neutralTransition
+                }
+                let u = Float(elapsed / Self.reducedFadeDuration)
+                let smooth = u * u * (3.0 - 2.0 * u)
+                let brightness: Float = 0.85 + 0.15 * smooth
+                return SIMD4<Float>(brightness, 0.0, 0.0, 1.0)
+
+            case .fullEnlargerLamp:
+                let darkDur = BlixMotion.enlargerLampDarkDuration   // 60ms
+                let warmDur = BlixMotion.enlargerLampWarmDuration   // 150ms
+                let totalDur = darkDur + warmDur                    // 210ms
+                let elapsed = max(0.0, now - lampStartTime)
+
+                if elapsed >= totalDur {
+                    lampMode = .idle
+                    return Self.neutralTransition
+                }
+
+                if elapsed < darkDur {
+                    // Phase 1 (0–60ms): ruby safelight dark-field (brightness 1.0 -> 0.25, safelightRed 0.0 -> 0.68)
+                    let u = Float(elapsed / max(0.001, darkDur))
+                    let smooth = u * u * (3.0 - 2.0 * u)
+                    let brightness: Float = 1.0 - 0.75 * smooth
+                    let safelightRed: Float = 0.68 * smooth
+                    return SIMD4<Float>(brightness, 0.0, safelightRed, 1.0)
+                } else {
+                    // Phase 2 (60–210ms): enlarger bulb warm-up (safelightRed 0.68 -> 0 over ~50ms, brightness 0.85 -> 1.0 ease-out)
+                    let tWarm = elapsed - darkDur
+                    let uWarm = Float(min(1.0, tWarm / max(0.001, warmDur)))
+                    let invWarm = 1.0 - uWarm
+                    let easeOutWarm = 1.0 - invWarm * invWarm * invWarm
+                    let brightness: Float = 0.85 + 0.15 * easeOutWarm
+
+                    let uRed = Float(min(1.0, tWarm / Self.safelightFadeDuration))
+                    let invRed = 1.0 - uRed
+                    let easeOutRed = 1.0 - invRed * invRed
+                    let safelightRed: Float = 0.68 * (1.0 - easeOutRed)
+
+                    return SIMD4<Float>(brightness, 0.0, safelightRed, 1.0)
+                }
+            }
+        }
+
+        // MARK: - Inertial Loupe Follow (1–2 Frame Mechanical Lag at 120fps)
+
+        func snapLoupePoint(_ pt: CGPoint, in view: MTKView) {
+            loupeTargetPointInView = pt
+            loupeDisplayPointInView = pt
+            isLoupeAnimating = false
+            updatePauseState(in: view)
+            updateBezelLayerPosition(in: view)
+            view.setNeedsDisplay(view.bounds)
+        }
+
+        func setLoupeTargetPoint(_ pt: CGPoint?, in view: MTKView) {
+            guard let pt else {
+                clearLoupeTracking(in: view)
+                return
+            }
+            loupeTargetPointInView = pt
+            if reduceMotion || loupeDisplayPointInView == nil {
+                loupeDisplayPointInView = pt
+                isLoupeAnimating = false
+                updatePauseState(in: view)
+                updateBezelLayerPosition(in: view)
+                view.setNeedsDisplay(view.bounds)
+            } else {
+                isLoupeAnimating = true
+                updatePauseState(in: view)
+            }
+        }
+
+        func clearLoupeTracking(in view: MTKView) {
+            loupeTargetPointInView = nil
+            loupeDisplayPointInView = nil
+            isLoupeAnimating = false
+            updatePauseState(in: view)
+            updateBezelLayerPosition(in: view)
+            view.setNeedsDisplay(view.bounds)
+        }
+
+        // MARK: - Machined Anodized Loupe Bezel & Rotating 2× / 4× / 8× Engraving (Matches Light Table)
+
+        private func bezelRotationAngle(for mag: LoupeMagnification) -> CGFloat {
+            switch mag {
+            case .x2: return 34.0 * .pi / 180.0
+            case .x4: return 0.0
+            case .x8: return -34.0 * .pi / 180.0
+            }
+        }
+
+        private func markingOffsetAngle(for mag: LoupeMagnification) -> CGFloat {
+            switch mag {
+            case .x2: return -34.0 * .pi / 180.0
+            case .x4: return 0.0
+            case .x8: return 34.0 * .pi / 180.0
+            }
+        }
+
+        func attachBezelLayers(to view: NSView) {
+            let diameter = loupeRadiusPt * 2.0
+            let lensDiameter = diameter - bezelWidthPt * 2.0
+            let scale = NSScreen.main?.backingScaleFactor ?? 2.0
+
+            let root = CALayer()
+            root.bounds = CGRect(x: 0, y: 0, width: diameter, height: diameter)
+            root.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+            root.isHidden = true
+            root.contentsScale = scale
+
+            let innerRect = CGRect(
+                x: bezelWidthPt + 0.5,
+                y: bezelWidthPt + 0.5,
+                width: lensDiameter - 1.0,
+                height: lensDiameter - 1.0
+            )
+
+            // Subtle optical red/cyan chromatic aberration rim along the inner glass edge
+            let redRim = CAShapeLayer()
+            redRim.frame = root.bounds
+            redRim.path = CGPath(ellipseIn: innerRect.offsetBy(dx: 0.6, dy: 0.4), transform: nil)
+            redRim.fillColor = NSColor.clear.cgColor
+            redRim.strokeColor = NSColor(red: 1.0, green: 0.35, blue: 0.25, alpha: 0.22).cgColor
+            redRim.lineWidth = 0.85
+            redRim.contentsScale = scale
+            root.addSublayer(redRim)
+
+            let cyanRim = CAShapeLayer()
+            cyanRim.frame = root.bounds
+            cyanRim.path = CGPath(ellipseIn: innerRect.offsetBy(dx: -0.6, dy: -0.4), transform: nil)
+            cyanRim.fillColor = NSColor.clear.cgColor
+            cyanRim.strokeColor = NSColor(red: 0.28, green: 0.72, blue: 1.0, alpha: 0.22).cgColor
+            cyanRim.lineWidth = 0.85
+            cyanRim.contentsScale = scale
+            root.addSublayer(cyanRim)
+
+            // Matte anodized metal barrel ring (#1A1A1A)
+            let barrelRing = CAShapeLayer()
+            barrelRing.frame = root.bounds
+            let ringRadius = loupeRadiusPt - bezelWidthPt * 0.5
+            let ringRect = CGRect(
+                x: loupeRadiusPt - ringRadius,
+                y: loupeRadiusPt - ringRadius,
+                width: ringRadius * 2.0,
+                height: ringRadius * 2.0
+            )
+            barrelRing.path = CGPath(ellipseIn: ringRect, transform: nil)
+            barrelRing.fillColor = NSColor.clear.cgColor
+            barrelRing.strokeColor = NSColor(white: 0.102, alpha: 1.0).cgColor
+            barrelRing.lineWidth = bezelWidthPt
+            barrelRing.contentsScale = scale
+            root.addSublayer(barrelRing)
+
+            // Crisp outer & inner metallic rim highlights
+            let outerRim = CAShapeLayer()
+            outerRim.frame = root.bounds
+            outerRim.path = CGPath(ellipseIn: root.bounds.insetBy(dx: 0.5, dy: 0.5), transform: nil)
+            outerRim.fillColor = NSColor.clear.cgColor
+            outerRim.strokeColor = NSColor.white.withAlphaComponent(0.11).cgColor
+            outerRim.lineWidth = 0.75
+            outerRim.contentsScale = scale
+            root.addSublayer(outerRim)
+
+            let innerRim = CAShapeLayer()
+            innerRim.frame = root.bounds
+            innerRim.path = CGPath(
+                ellipseIn: CGRect(x: bezelWidthPt, y: bezelWidthPt, width: lensDiameter, height: lensDiameter),
+                transform: nil
+            )
+            innerRim.fillColor = NSColor.clear.cgColor
+            innerRim.strokeColor = NSColor.white.withAlphaComponent(0.22).cgColor
+            innerRim.lineWidth = 1.0
+            innerRim.contentsScale = scale
+            root.addSublayer(innerRim)
+
+            // Rotating bezel ring: radial knurl ticks + Courier-Bold 2× / 4× / 8× engraving
+            let rotatingRing = CALayer()
+            rotatingRing.frame = root.bounds
+            rotatingRing.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+            rotatingRing.position = CGPoint(x: loupeRadiusPt, y: loupeRadiusPt)
+            rotatingRing.contentsScale = scale
+
+            let tickPath = CGMutablePath()
+            let outerTickR = loupeRadiusPt - 1.5
+            let innerTickR = loupeRadiusPt - 4.5
+            for deg in stride(from: 0, to: 360, by: 15) {
+                let rad = CGFloat(deg) * .pi / 180.0
+                let cx = loupeRadiusPt
+                let cy = loupeRadiusPt
+                tickPath.move(to: CGPoint(x: cx + cos(rad) * innerTickR, y: cy + sin(rad) * innerTickR))
+                tickPath.addLine(to: CGPoint(x: cx + cos(rad) * outerTickR, y: cy + sin(rad) * outerTickR))
+            }
+            let tickLayer = CAShapeLayer()
+            tickLayer.frame = rotatingRing.bounds
+            tickLayer.path = tickPath
+            tickLayer.strokeColor = NSColor.white.withAlphaComponent(0.10).cgColor
+            tickLayer.lineWidth = 0.75
+            tickLayer.contentsScale = scale
+            rotatingRing.addSublayer(tickLayer)
+
+            let textRadius = loupeRadiusPt - bezelWidthPt * 0.5
+            let font = BlixType.mechanicalNSFont(size: 10)
+            let labelHeight: CGFloat = 12
+            // CATextLayer draws from top of bounds downward; compensate for Courier-Bold's asymmetric cap center
+            let visualCenterOffset = (labelHeight - font.ascender + font.capHeight * 0.5) - (labelHeight * 0.5)
+            let opticalTextRadius = textRadius + visualCenterOffset
+            magnificationTextLayers.removeAll()
+            for mag in LoupeMagnification.allCases {
+                let theta = markingOffsetAngle(for: mag)
+                let labelLayer = CATextLayer()
+                labelLayer.string = mag.label
+                labelLayer.alignmentMode = .center
+                labelLayer.font = font
+                labelLayer.fontSize = 10
+                labelLayer.contentsScale = scale
+                let w: CGFloat = 26
+                labelLayer.bounds = CGRect(x: 0, y: 0, width: w, height: labelHeight)
+                let px = loupeRadiusPt + sin(theta) * opticalTextRadius
+                let py = loupeRadiusPt - cos(theta) * opticalTextRadius
+                labelLayer.position = CGPoint(x: px, y: py)
+                labelLayer.transform = CATransform3DMakeRotation(theta, 0, 0, 1)
+                rotatingRing.addSublayer(labelLayer)
+                magnificationTextLayers[mag] = labelLayer
+            }
+            root.addSublayer(rotatingRing)
+
+            // Fixed registration tick mark pointing at the active magnification stop
+            let indexPip = CALayer()
+            indexPip.backgroundColor = NSColor(red: 0.925, green: 0.918, blue: 0.894, alpha: 0.92).cgColor
+            indexPip.bounds = CGRect(x: 0, y: 0, width: 2, height: 4)
+            indexPip.cornerRadius = 0.5
+            indexPip.position = CGPoint(x: loupeRadiusPt, y: 2.5)
+            indexPip.contentsScale = scale
+            root.addSublayer(indexPip)
+
+            view.layer?.addSublayer(root)
+            self.bezelRootLayer = root
+            self.bezelRotatingRingLayer = rotatingRing
+            updateBezelRotation(animated: false)
+        }
+
+        func updateBezelRotation(animated: Bool) {
+            guard let ring = bezelRotatingRingLayer else { return }
+            let targetAngle = bezelRotationAngle(for: loupeMagnification)
+
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            let activeColor = NSColor(red: 0.925, green: 0.918, blue: 0.894, alpha: 0.98).cgColor
+            let inactiveColor = NSColor(red: 0.525, green: 0.518, blue: 0.502, alpha: 0.65).cgColor
+            for (mag, layer) in magnificationTextLayers {
+                layer.foregroundColor = (mag == loupeMagnification) ? activeColor : inactiveColor
+            }
+            CATransaction.commit()
+
+            if animated {
+                let anim = CASpringAnimation(keyPath: "transform.rotation.z")
+                anim.damping = 18.0
+                anim.stiffness = 380.0
+                anim.mass = 0.7
+                anim.duration = anim.settlingDuration
+                if let current = ring.presentation()?.value(forKeyPath: "transform.rotation.z") as? CGFloat {
+                    anim.fromValue = current
+                }
+                anim.toValue = targetAngle
+                ring.add(anim, forKey: "blixBezelDetent")
+            } else {
+                ring.removeAnimation(forKey: "blixBezelDetent")
+            }
+
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            ring.transform = CATransform3DMakeRotation(targetAngle, 0, 0, 1)
+            CATransaction.commit()
+        }
+
+        func updateBezelLayerPosition(in view: NSView) {
+            guard let root = bezelRootLayer else { return }
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             defer { CATransaction.commit() }
 
-            guard isLoupeActive, let pt = loupePointInView else {
-                badge.isHidden = true
+            guard isLoupeActive, let pt = loupeDisplayPointInView else {
+                root.isHidden = true
                 return
             }
 
             let scale = view.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
-            badge.contentsScale = scale
-            badge.string = loupeMagnification.label
-            let w: CGFloat = 30
-            let h: CGFloat = 15
-            // Position centered along the bottom barrel rim (NSView y is bottom-up)
-            badge.frame = CGRect(
-                x: pt.x - w * 0.5,
-                y: pt.y - loupeRadiusPt - h * 0.35,
-                width: w,
-                height: h
-            )
-            badge.isHidden = false
+            if abs(root.contentsScale - scale) > 0.01 {
+                root.contentsScale = scale
+                root.sublayers?.forEach { sub in
+                    sub.contentsScale = scale
+                    sub.sublayers?.forEach { $0.contentsScale = scale }
+                }
+            }
+            root.position = pt
+            root.isHidden = false
         }
 
         func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+            updateBezelLayerPosition(in: view)
             view.setNeedsDisplay(view.bounds)
         }
 
         func draw(in view: MTKView) {
-            guard let engine = renderEngine,
-                  let drawable = view.currentDrawable,
-                  let passDesc = view.currentRenderPassDescriptor else {
-                return
+            let now = CACurrentMediaTime()
+
+            // Advance 1–2 frame inertial loupe follow smoothly; auto-pauses when settled.
+            if isLoupeActive, let target = loupeTargetPointInView {
+                if reduceMotion || loupeDisplayPointInView == nil {
+                    loupeDisplayPointInView = target
+                    isLoupeAnimating = false
+                } else if let current = loupeDisplayPointInView {
+                    let dx = target.x - current.x
+                    let dy = target.y - current.y
+                    if hypot(dx, dy) < 0.25 {
+                        loupeDisplayPointInView = target
+                        isLoupeAnimating = false
+                    } else {
+                        let alpha: CGFloat = 0.44
+                        loupeDisplayPointInView = CGPoint(
+                            x: current.x + dx * alpha,
+                            y: current.y + dy * alpha
+                        )
+                    }
+                }
+                updateBezelLayerPosition(in: view)
+            } else {
+                isLoupeAnimating = false
             }
 
-            guard let cmdBuf = engine.commandQueue.makeCommandBuffer(),
+            let transition0 = evaluateLampTransition(at: now)
+
+            guard let engine = renderEngine,
+                  let drawable = view.currentDrawable,
+                  let passDesc = view.currentRenderPassDescriptor,
+                  let cmdBuf = engine.commandQueue.makeCommandBuffer(),
                   let encoder = cmdBuf.makeRenderCommandEncoder(descriptor: passDesc) else {
+                updatePauseState(in: view)
                 return
             }
 
@@ -494,8 +1085,8 @@ struct MetalCanvasView: NSViewRepresentable {
 
                 let backingX = viewW / boundsW
                 let backingY = viewH / boundsH
-                let loupeActiveNow = isLoupeActive && loupePointInView != nil
-                let pt = loupePointInView ?? .zero
+                let loupeActiveNow = isLoupeActive && loupeDisplayPointInView != nil
+                let pt = loupeDisplayPointInView ?? .zero
                 // NSView y is bottom-up; Metal fragment in.position.y is top-down
                 let centerPxX = Float(pt.x) * backingX
                 let centerPxY = (boundsH - Float(pt.y)) * backingY
@@ -514,7 +1105,8 @@ struct MetalCanvasView: NSViewRepresentable {
                     loupe0: SIMD4<Float>(centerPxX, centerPxY, radiusPx, Float(loupeMagnification.factor)),
                     loupe1: SIMD4<Float>(loupeActiveNow ? 1.0 : 0.0, viewW, viewH, 0),
                     shadowThresholds: SIMD4<Float>(shT.x, shT.y, shT.z, 0),
-                    highlightThresholds: SIMD4<Float>(hiT.x, hiT.y, hiT.z, 0)
+                    highlightThresholds: SIMD4<Float>(hiT.x, hiT.y, hiT.z, 0),
+                    transition0: transition0
                 )
 
                 encoder.setRenderPipelineState(engine.wideGamutDisplayPipeline)
@@ -527,6 +1119,8 @@ struct MetalCanvasView: NSViewRepresentable {
             encoder.endEncoding()
             cmdBuf.present(drawable)
             cmdBuf.commit()
+
+            updatePauseState(in: view)
         }
     }
 }

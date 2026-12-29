@@ -41,7 +41,7 @@ private enum SettingsTab: String, CaseIterable, Identifiable {
 struct SettingsView: View {
     @ObservedObject var settings: AppSettings
     @ObservedObject var viewModel: EditorViewModel
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var selectedTab: SettingsTab = .general
     @State private var cacheClearedNotice = false
@@ -51,18 +51,16 @@ struct SettingsView: View {
     private var appVersionLabel: String {
         let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
         if let ver, !ver.isEmpty {
-            return "Blix v\(ver)"
+            return "BLIX v\(ver)"
         }
-        return "Blix"
+        return "BLIX"
     }
 
     var body: some View {
         HStack(spacing: 0) {
             sidebar
 
-            Rectangle()
-                .fill(BlixTheme.hairline)
-                .frame(width: 1)
+            BlixHairline(axis: .vertical)
 
             detailPane
         }
@@ -77,7 +75,7 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: - Left Navigation Sidebar
+    // MARK: - Left Navigation Sidebar (Standalone Window Chrome)
 
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -88,42 +86,50 @@ struct SettingsView: View {
                         .aspectRatio(contentMode: .fit)
                         .frame(width: 18, height: 18)
                 } else {
-                    Circle()
-                        .fill(BlixTheme.safelightAmber)
-                        .frame(width: 8, height: 8)
+                    Image(systemName: "slider.horizontal.3")
+                        .font(BlixType.body)
+                        .foregroundStyle(BlixTheme.silverInk)
                 }
                 Text(settings.t(.settingsTitle))
-                    .font(.system(size: 13.5, weight: .semibold))
+                    .font(BlixType.titleSmall)
                     .foregroundStyle(BlixTheme.paperIvory)
+                Spacer(minLength: 0)
             }
             .padding(.horizontal, 16)
-            .padding(.top, 18)
-            .padding(.bottom, 14)
+            .frame(height: 52)
+            .blixTopPlate()
 
-            VStack(spacing: 3) {
+            BlixHairline()
+
+            VStack(spacing: 4) {
                 ForEach(SettingsTab.allCases) { tab in
                     SettingsSidebarRow(
                         title: settings.t(tab.titleKey),
                         icon: tab.icon,
                         isSelected: selectedTab == tab
                     ) {
-                        withAnimation(.easeOut(duration: 0.14)) {
+                        guard selectedTab != tab else { return }
+                        withAnimation(BlixMotion.resolve(BlixMotion.detent, reduceMotion: reduceMotion)) {
                             selectedTab = tab
                         }
+                        BlixFeedback.shared.dialDetent()
                     }
                 }
             }
             .padding(.horizontal, 10)
+            .padding(.top, 12)
 
             Spacer()
 
+            BlixHairline()
+
             Text(appVersionLabel)
-                .font(.system(size: 10, weight: .medium, design: .monospaced))
-                .foregroundStyle(BlixTheme.warmStone.opacity(0.48))
+                .blixEngraving(size: 10, tracking: 1.2)
+                .foregroundStyle(BlixTheme.warmStone.opacity(0.60))
                 .padding(.horizontal, 16)
-                .padding(.bottom, 14)
+                .padding(.vertical, 12)
         }
-        .frame(width: 176)
+        .frame(width: 180)
         .frame(maxHeight: .infinity)
         .background(BlixTheme.obsidianBg)
     }
@@ -135,34 +141,24 @@ struct SettingsView: View {
             HStack(alignment: .center, spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(settings.t(selectedTab.titleKey))
-                        .font(.system(size: 14.5, weight: .semibold))
+                        .font(BlixType.title)
                         .foregroundStyle(BlixTheme.paperIvory)
                     Text(settings.t(selectedTab.subtitleKey))
-                        .font(.system(size: 11))
+                        .font(BlixType.bodySmall)
                         .foregroundStyle(BlixTheme.warmStone)
                         .lineLimit(1)
                 }
 
-                Spacer()
-
-                BlixPillButton(
-                    settings.t(.done),
-                    style: .subtle,
-                    compact: true
-                ) {
-                    dismiss()
-                }
-                .keyboardShortcut(.cancelAction)
+                Spacer(minLength: 0)
             }
-            .padding(.horizontal, 22)
-            .padding(.vertical, 14)
+            .padding(.horizontal, 20)
+            .frame(height: 52)
+            .blixTopPlate()
 
-            Rectangle()
-                .fill(BlixTheme.hairline)
-                .frame(height: 1)
+            BlixHairline()
 
             ScrollView(.vertical, showsIndicators: true) {
-                VStack(alignment: .leading, spacing: 18) {
+                VStack(alignment: .leading, spacing: 16) {
                     switch selectedTab {
                     case .general:
                         generalTabContent
@@ -174,8 +170,8 @@ struct SettingsView: View {
                         exportTabContent
                     }
                 }
-                .padding(.horizontal, 22)
-                .padding(.vertical, 18)
+                .padding(.horizontal, 20)
+                .padding(.vertical, 16)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -185,18 +181,16 @@ struct SettingsView: View {
     // MARK: - Tab 1: General
 
     private var generalTabContent: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: 16) {
             SettingsGroup(title: settings.t(.appearanceSection)) {
                 SettingsRow(title: settings.t(.languageLabel)) {
-                    BlixSegmentedControl(
+                    ModeDial(
                         selection: $settings.language,
-                        options: AppLanguage.allCases.map {
-                            BlixSegmentOption(value: $0, title: $0.displayName)
+                        items: AppLanguage.allCases.map {
+                            ModeDialItem(id: $0, title: $0.displayName)
                         },
-                        accentColor: BlixTheme.safelightAmber,
-                        compact: true
+                        style: .topBar
                     )
-                    .frame(width: 176)
                 }
 
                 SettingsRowDivider()
@@ -243,9 +237,9 @@ struct SettingsView: View {
                         if cacheClearedNotice {
                             HStack(spacing: 4) {
                                 Image(systemName: "checkmark.circle.fill")
-                                    .font(.system(size: 11))
+                                    .font(BlixType.bodySmall)
                                 Text(settings.t(.cacheClearedMsg))
-                                    .font(.system(size: 11, weight: .medium))
+                                    .font(BlixType.bodySmall.weight(.medium))
                             }
                             .foregroundStyle(BlixTheme.pickEmerald)
                             .transition(.opacity)
@@ -257,7 +251,7 @@ struct SettingsView: View {
                             compact: true
                         ) {
                             viewModel.clearCatalogCache()
-                            withAnimation(.easeOut(duration: 0.18)) {
+                            withAnimation(BlixMotion.resolve(BlixMotion.panel, reduceMotion: reduceMotion)) {
                                 cacheClearedNotice = true
                             }
                         }
@@ -267,24 +261,22 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: - Tab 2: Darkroom Engine (Canvas Gamut, RAW Decoding & Grain Physics)
+    // MARK: - Tab 2: Darkroom Engine (Live Gamut Switching Behind Standalone Window)
 
     private var darkroomTabContent: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: 16) {
             SettingsGroup(title: settings.t(.canvasDisplaySection)) {
                 SettingsRow(
                     title: settings.t(.darkroomCanvasGamutLabel),
                     subtitle: settings.t(.darkroomCanvasGamutDesc)
                 ) {
-                    BlixSegmentedControl(
+                    ModeDial(
                         selection: $settings.darkroomCanvasGamut,
-                        options: DarkroomCanvasGamut.allCases.map {
-                            BlixSegmentOption(value: $0, title: $0.displayName)
+                        items: DarkroomCanvasGamut.allCases.map {
+                            ModeDialItem(id: $0, title: $0.displayName)
                         },
-                        accentColor: BlixTheme.safelightAmber,
-                        compact: true
+                        style: .topBar
                     )
-                    .frame(width: 192)
                 }
             }
 
@@ -302,26 +294,29 @@ struct SettingsView: View {
                     let label = available
                         ? "LibRaw \(LibRawDecoder.shared.versionString ?? "0.22")"
                         : settings.t(.librawEngineUnavailable)
-                    HStack(spacing: 6) {
-                        Circle()
+                    HStack(spacing: 5) {
+                        RoundedRectangle(cornerRadius: 1)
                             .fill(
                                 !available
-                                    ? BlixTheme.warmStone.opacity(0.45)
-                                    : (settings.enableLibRawFallback ? BlixTheme.pickEmerald : BlixTheme.warmStone.opacity(0.6))
+                                    ? BlixTheme.mutedStone
+                                    : (settings.enableLibRawFallback ? BlixTheme.pickEmerald : BlixTheme.warmStone)
                             )
-                            .frame(width: 6, height: 6)
+                            .frame(width: 5, height: 5)
                         Text(label)
-                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                            .blixEngraving(size: 10, tracking: 0.4)
                             .foregroundStyle(
                                 available && settings.enableLibRawFallback
-                                    ? BlixTheme.paperIvory.opacity(0.88)
+                                    ? BlixTheme.paperIvory.opacity(0.92)
                                     : BlixTheme.warmStone
                             )
                     }
-                    .padding(.horizontal, 9)
+                    .padding(.horizontal, 8)
                     .padding(.vertical, 4)
-                    .background(BlixTheme.recessBg, in: Capsule())
-                    .overlay(Capsule().stroke(BlixTheme.subtleBorder, lineWidth: 0.75))
+                    .background(BlixTheme.recessBg, in: RoundedRectangle(cornerRadius: BlixTheme.radiusTight))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: BlixTheme.radiusTight)
+                            .stroke(BlixTheme.subtleBorder, lineWidth: 0.75)
+                    )
                 }
             }
 
@@ -362,7 +357,7 @@ struct SettingsView: View {
     // MARK: - Tab 3: Analog Print & Metadata
 
     private var analogPrintTabContent: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: 16) {
             SettingsGroup(title: settings.t(.oneOfOneToggle)) {
                 SettingsToggleRow(
                     title: settings.t(.defaultOneOfOneLabel),
@@ -402,24 +397,24 @@ struct SettingsView: View {
     // MARK: - Tab 4: Default Export
 
     private var exportTabContent: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: 16) {
             SettingsGroup(title: settings.t(.settingsDestSection)) {
                 SettingsRow(title: settings.t(.defaultExportFolderLabel)) {
                     HStack(spacing: 6) {
                         HStack(spacing: 5) {
                             Image(systemName: settings.defaultExportFolderPath.isEmpty ? "folder" : "folder.fill")
-                                .font(.system(size: 10))
+                                .font(BlixType.caption)
                                 .foregroundStyle(
                                     settings.defaultExportFolderPath.isEmpty
                                         ? BlixTheme.warmStone
-                                        : BlixTheme.safelightAmber
+                                        : BlixTheme.paperIvory
                                 )
                             Text(
                                 settings.defaultExportFolderPath.isEmpty
                                     ? settings.t(.askEveryTime)
                                     : URL(fileURLWithPath: settings.defaultExportFolderPath).lastPathComponent
                             )
-                            .font(.system(size: 11, weight: .medium))
+                            .font(BlixType.bodySmall.weight(.medium))
                             .foregroundStyle(
                                 settings.defaultExportFolderPath.isEmpty
                                     ? BlixTheme.warmStone
@@ -434,16 +429,20 @@ struct SettingsView: View {
                                     settings.defaultExportFolderPath = ""
                                 } label: {
                                     Image(systemName: "xmark.circle.fill")
-                                        .font(.system(size: 10.5))
+                                        .font(BlixType.caption)
                                         .foregroundStyle(BlixTheme.warmStone.opacity(0.8))
                                 }
                                 .buttonStyle(.plain)
+                                .blixCursor(.pointingHand)
                             }
                         }
                         .padding(.horizontal, 8)
                         .padding(.vertical, 5)
-                        .background(BlixTheme.recessBg, in: RoundedRectangle(cornerRadius: 7))
-                        .overlay(RoundedRectangle(cornerRadius: 7).stroke(BlixTheme.subtleBorder, lineWidth: 0.75))
+                        .background(BlixTheme.recessBg, in: RoundedRectangle(cornerRadius: BlixTheme.radiusControl))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: BlixTheme.radiusControl)
+                                .stroke(BlixTheme.subtleBorder, lineWidth: 0.75)
+                        )
 
                         BlixPillButton(
                             settings.t(.chooseFolderBtn),
@@ -470,7 +469,7 @@ struct SettingsView: View {
                             BlixSegmentOption(value: ExportConflictPolicy.appendSuffix, title: settings.t(.conflictAppendSuffix)),
                             BlixSegmentOption(value: ExportConflictPolicy.overwrite, title: settings.t(.conflictOverwrite))
                         ],
-                        accentColor: BlixTheme.safelightAmber,
+                        accentColor: BlixTheme.paperIvory,
                         compact: true
                     )
                     .frame(width: 224)
@@ -497,7 +496,8 @@ struct SettingsView: View {
                             isActive: settings.defaultResolutionPreset != .webHD
                         )
                     }
-                    .menuStyle(.borderlessButton)
+                    .menuStyle(.button)
+                    .buttonStyle(.plain)
                     .menuIndicator(.hidden)
                     .fixedSize()
                 }
@@ -531,7 +531,8 @@ struct SettingsView: View {
                             isActive: settings.defaultExportColorSpace != .sRGB
                         )
                     }
-                    .menuStyle(.borderlessButton)
+                    .menuStyle(.button)
+                    .buttonStyle(.plain)
                     .menuIndicator(.hidden)
                     .fixedSize()
                 }
@@ -541,13 +542,13 @@ struct SettingsView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
                         Text(settings.t(.defaultQualityLabel))
-                            .font(.system(size: 12.5, weight: .medium))
+                            .font(BlixType.body)
                             .foregroundStyle(BlixTheme.paperIvory.opacity(0.94))
                         Spacer()
                         Text("\(Int((settings.defaultJPEGQuality * 100).rounded()))%")
-                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                            .monospacedDigit()
-                            .foregroundStyle(BlixTheme.safelightAmber)
+                            .blixEngraving(size: 11, tracking: 0.6)
+                            .contentTransition(.numericText(value: settings.defaultJPEGQuality))
+                            .foregroundStyle(BlixTheme.paperIvory)
                     }
 
                     BlixMiniSlider(
@@ -558,7 +559,7 @@ struct SettingsView: View {
                         range: 0.5...1.0
                     )
                 }
-                .padding(.horizontal, 14)
+                .padding(.horizontal, 12)
                 .padding(.vertical, 10)
 
                 SettingsRowDivider()
@@ -607,7 +608,8 @@ struct SettingsView: View {
                                 isActive: true
                             )
                         }
-                        .menuStyle(.borderlessButton)
+                        .menuStyle(.button)
+                        .buttonStyle(.plain)
                         .menuIndicator(.hidden)
                         .fixedSize()
                     }
@@ -632,7 +634,7 @@ struct SettingsView: View {
     }
 }
 
-// MARK: - Settings Design Primitives
+// MARK: - Settings Design Primitives (Flat Mechanical Styling, Zero Excess Vermilion)
 
 private struct SettingsSidebarRow: View {
     let title: String
@@ -640,22 +642,23 @@ private struct SettingsSidebarRow: View {
     let isSelected: Bool
     let action: () -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovered = false
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 9) {
-                RoundedRectangle(cornerRadius: 1.5)
-                    .fill(isSelected ? BlixTheme.safelightAmber : Color.clear)
-                    .frame(width: 2.5, height: 14)
+            HStack(spacing: 8) {
+                Rectangle()
+                    .fill(isSelected ? BlixTheme.paperIvory : Color.clear)
+                    .frame(width: 2, height: 14)
 
                 Image(systemName: icon)
-                    .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
-                    .foregroundStyle(isSelected ? BlixTheme.safelightAmber : BlixTheme.warmStone)
+                    .font(BlixType.body.weight(isSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? BlixTheme.paperIvory : BlixTheme.warmStone)
                     .frame(width: 16)
 
                 Text(title)
-                    .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
+                    .font(BlixType.body.weight(isSelected ? .semibold : .medium))
                     .foregroundStyle(
                         isSelected
                             ? BlixTheme.paperIvory
@@ -666,18 +669,24 @@ private struct SettingsSidebarRow: View {
                 Spacer()
             }
             .padding(.horizontal, 8)
-            .padding(.vertical, 7)
+            .padding(.vertical, 8)
             .background(
                 isSelected
                     ? BlixTheme.elevatedBg
                     : (isHovered ? BlixTheme.hoverFill : Color.clear),
-                in: RoundedRectangle(cornerRadius: 7)
+                in: RoundedRectangle(cornerRadius: BlixTheme.radiusControl)
             )
-            .contentShape(RoundedRectangle(cornerRadius: 7))
+            .overlay(
+                RoundedRectangle(cornerRadius: BlixTheme.radiusControl)
+                    .stroke(isSelected ? BlixTheme.strongBorder : Color.clear, lineWidth: 0.75)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: BlixTheme.radiusControl))
         }
         .buttonStyle(.plain)
+        .blixCursor(.pointingHand)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
         .onHover { hovering in
-            withAnimation(.easeOut(duration: 0.10)) {
+            withAnimation(BlixMotion.resolve(.easeOut(duration: 0.10), reduceMotion: reduceMotion)) {
                 isHovered = hovering
             }
         }
@@ -689,19 +698,19 @@ private struct SettingsGroup<Content: View>: View {
     @ViewBuilder let content: () -> Content
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
+        VStack(alignment: .leading, spacing: 8) {
             Text(title)
-                .font(.system(size: 11, weight: .semibold))
+                .blixEngraving(size: 10, tracking: 0.9, uppercase: true)
                 .foregroundStyle(BlixTheme.warmStone)
                 .padding(.horizontal, 4)
 
             VStack(spacing: 0) {
                 content()
             }
-            .background(BlixTheme.cardBg, in: RoundedRectangle(cornerRadius: 10))
+            .background(BlixTheme.cardBg, in: RoundedRectangle(cornerRadius: BlixTheme.radiusPanel))
             .overlay(
-                RoundedRectangle(cornerRadius: 10)
-                    .stroke(Color.white.opacity(0.055), lineWidth: 0.75)
+                RoundedRectangle(cornerRadius: BlixTheme.radiusPanel)
+                    .stroke(BlixTheme.hairline, lineWidth: 0.75)
             )
         }
     }
@@ -716,12 +725,12 @@ private struct SettingsRow<Control: View>: View {
         HStack(alignment: .center, spacing: 14) {
             VStack(alignment: .leading, spacing: 2.5) {
                 Text(title)
-                    .font(.system(size: 12.5, weight: .medium))
+                    .font(BlixType.body)
                     .foregroundStyle(BlixTheme.paperIvory.opacity(0.94))
 
                 if let subtitle, !subtitle.isEmpty {
                     Text(subtitle)
-                        .font(.system(size: 10.5))
+                        .font(BlixType.bodySmall)
                         .foregroundStyle(BlixTheme.warmStone)
                         .lineSpacing(1.5)
                         .fixedSize(horizontal: false, vertical: true)
@@ -732,8 +741,8 @@ private struct SettingsRow<Control: View>: View {
 
             control()
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10.5)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
     }
 }
 
@@ -744,21 +753,74 @@ private struct SettingsToggleRow: View {
 
     var body: some View {
         SettingsRow(title: title, subtitle: subtitle) {
-            Toggle("", isOn: $isOn)
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .controlSize(.small)
-                .tint(BlixTheme.safelightAmber)
+            SettingsMechanicalToggle(isOn: $isOn, accessibilityLabel: title)
+        }
+    }
+}
+
+private struct SettingsMechanicalToggle: View {
+    @Binding var isOn: Bool
+    let accessibilityLabel: String
+
+    var body: some View {
+        Toggle(accessibilityLabel, isOn: $isOn)
+            .labelsHidden()
+            .toggleStyle(SettingsMechanicalToggleStyle())
+            .accessibilityLabel(accessibilityLabel)
+    }
+}
+
+private struct SettingsMechanicalToggleStyle: ToggleStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        ToggleBody(isOn: configuration.$isOn)
+    }
+
+    private struct ToggleBody: View {
+        @Binding var isOn: Bool
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        @State private var isHovered = false
+
+        var body: some View {
+            Button {
+                withAnimation(BlixMotion.resolve(BlixMotion.lever, reduceMotion: reduceMotion)) {
+                    isOn.toggle()
+                }
+                BlixFeedback.shared.dialDetent()
+            } label: {
+                ZStack(alignment: isOn ? .trailing : .leading) {
+                    Capsule()
+                        .fill(isOn ? BlixTheme.paperIvory.opacity(0.24) : BlixTheme.recessBg)
+                        .overlay(
+                            Capsule()
+                                .stroke(
+                                    isOn
+                                        ? BlixTheme.paperIvory.opacity(0.55)
+                                        : (isHovered ? BlixTheme.strongBorder : BlixTheme.subtleBorder),
+                                    lineWidth: 0.75
+                                )
+                        )
+
+                    Circle()
+                        .fill(isOn ? BlixTheme.paperBright : BlixTheme.silverInk.opacity(0.72))
+                        .frame(width: 12, height: 12)
+                        .padding(3)
+                }
+                .frame(width: 32, height: 18)
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .blixCursor(.pointingHand)
+            .onHover { hovering in
+                isHovered = hovering
+            }
         }
     }
 }
 
 private struct SettingsRowDivider: View {
     var body: some View {
-        Rectangle()
-            .fill(BlixTheme.hairline)
-            .frame(height: 1)
-            .padding(.horizontal, 14)
+        BlixHairline()
+            .padding(.horizontal, 12)
     }
 }
 
@@ -771,19 +833,22 @@ private struct SettingsIntField: View {
             TextField("", value: $value, format: .number.grouping(.never))
                 .textFieldStyle(.plain)
                 .labelsHidden()
-                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                .blixEngraving(size: 11, tracking: 0.5)
                 .multilineTextAlignment(.trailing)
                 .foregroundStyle(BlixTheme.paperIvory)
                 .frame(width: 64)
 
             Text(unit)
-                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                .blixEngraving(size: 10, tracking: 0.5)
                 .foregroundStyle(BlixTheme.warmStone)
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
-        .background(BlixTheme.recessBg, in: RoundedRectangle(cornerRadius: 7))
-        .overlay(RoundedRectangle(cornerRadius: 7).stroke(BlixTheme.subtleBorder, lineWidth: 0.75))
+        .background(BlixTheme.recessBg, in: RoundedRectangle(cornerRadius: BlixTheme.radiusControl))
+        .overlay(
+            RoundedRectangle(cornerRadius: BlixTheme.radiusControl)
+                .stroke(BlixTheme.subtleBorder, lineWidth: 0.75)
+        )
     }
 }
 
@@ -796,18 +861,21 @@ private struct SettingsDoubleField: View {
             TextField("", value: $value, format: .number.precision(.fractionLength(0...1)))
                 .textFieldStyle(.plain)
                 .labelsHidden()
-                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                .blixEngraving(size: 11, tracking: 0.5)
                 .multilineTextAlignment(.trailing)
                 .foregroundStyle(BlixTheme.paperIvory)
                 .frame(width: 56)
 
             Text(unit)
-                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                .blixEngraving(size: 10, tracking: 0.5)
                 .foregroundStyle(BlixTheme.warmStone)
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
-        .background(BlixTheme.recessBg, in: RoundedRectangle(cornerRadius: 7))
-        .overlay(RoundedRectangle(cornerRadius: 7).stroke(BlixTheme.subtleBorder, lineWidth: 0.75))
+        .background(BlixTheme.recessBg, in: RoundedRectangle(cornerRadius: BlixTheme.radiusControl))
+        .overlay(
+            RoundedRectangle(cornerRadius: BlixTheme.radiusControl)
+                .stroke(BlixTheme.subtleBorder, lineWidth: 0.75)
+        )
     }
 }

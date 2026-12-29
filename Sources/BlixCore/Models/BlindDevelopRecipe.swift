@@ -197,11 +197,11 @@ public struct BlindDevelopRecipe: Sendable {
     }
 
     public func exifStamp(filmStockName: String? = nil) -> String {
-        var fields: [String] = [
-            "BLIX LAB",
-            "Edition \(formattedEdition)",
-            formattedDevelopedAt
-        ]
+        var fields: [String] = ["BLIX LAB"]
+        if editionNumber > 0 {
+            fields.append("Edition \(formattedEdition)")
+        }
+        fields.append(formattedDevelopedAt)
         if let stock = filmStockName, !stock.isEmpty {
             fields.append("Stock: \(stock)")
         }

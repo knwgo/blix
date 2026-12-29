@@ -16,6 +16,7 @@ struct ExportSheetView: View {
     @State private var preserveEXIF: Bool = true
     @State private var stripGPS: Bool = true
     @State private var oneOfOnePrint: Bool = false
+    @State private var numberedPrint: Bool = false
     @State private var exportFolderPath: String = ""
     @State private var conflictPolicy: ExportConflictPolicy = .appendSuffix
     @State private var limitFileSize: Bool = false
@@ -26,7 +27,17 @@ struct ExportSheetView: View {
     @State private var companionMaxFileSizeMB: Double = 5.0
     @State private var exportStatus: String?
 
-    // Developing Bath Reveal state
+    // Print Bench UI state (§3.6)
+    @State private var isAdvancedExpanded: Bool = false
+    @State private var previewImage: NSImage?
+    @State private var isLoadingPreview: Bool = false
+
+    // Stage 4 Transition #3: Mechanical shutter blink overlay
+    @State private var isShutterBlinking: Bool = false
+    @State private var shutterBladeClosure: CGFloat = 0.0
+    @State private var reducedBlinkOpacity: Double = 0.0
+
+    // Developing Bath Reveal state (preserved 100%)
     @State private var bathStageIndex: Int = 0
     @State private var isBathAnimating: Bool = false
     @State private var revealedURL: URL?
@@ -69,6 +80,36 @@ struct ExportSheetView: View {
         )
     }
 
+    private var previewStockName: String {
+        if let stock = CuratedFilmCatalog.stock(for: viewModel.params.filmLUT.selectedPresetID) {
+            return stock.name.uppercased()
+        }
+        if let lut = viewModel.activeLUT {
+            return lut.title.uppercased()
+        }
+        return settings.t(.naturalRAW).uppercased()
+    }
+
+    private var compactOutputSummary: String {
+        let folderPart: String
+        if exportFolderPath.isEmpty {
+            folderPart = settings.t(.printAskEveryTimeShort)
+        } else {
+            folderPart = URL(fileURLWithPath: exportFolderPath).lastPathComponent
+        }
+
+        let resPart: String
+        switch presetSelection {
+        case .original: resPart = settings.t(.printResOriginalShort)
+        case .res4K: resPart = "4K"
+        case .webHD: resPart = "2048px"
+        case .compact: resPart = "1200px"
+        case .custom: resPart = "\(max(128, customLongEdge))px"
+        }
+
+        return "\(folderPart) · \(resPart) · JPEG"
+    }
+
     private var revealWindowWidth: CGFloat {
         guard let img = revealedImage, img.size.height > 0 else { return 760 }
         let aspect = img.size.width / img.size.height
@@ -86,16 +127,24 @@ struct ExportSheetView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            if let recipe = revealedRecipe, let url = revealedURL {
-                revealCardView(recipe: recipe, url: url)
-            } else {
-                exportFormView
+        ZStack {
+            VStack(alignment: .leading, spacing: 0) {
+                if let recipe = revealedRecipe, let url = revealedURL {
+                    revealCardView(recipe: recipe, url: url)
+                        .padding(24)
+                } else {
+                    printBenchFormView
+                }
+            }
+
+            if isShutterBlinking {
+                shutterBlinkOverlay
+                    .allowsHitTesting(true)
             }
         }
-        .padding(revealedRecipe != nil ? 24 : 20)
-        .frame(width: revealedRecipe != nil ? revealWindowWidth : 500)
+        .frame(width: revealedRecipe != nil ? revealWindowWidth : 580)
         .background(BlixTheme.panelBg)
+        .preferredColorScheme(.dark)
         .onAppear {
             presetSelection = settings.defaultResolutionPreset
             customLongEdge = settings.defaultCustomLongEdge
@@ -104,6 +153,7 @@ struct ExportSheetView: View {
             preserveEXIF = settings.defaultPreserveEXIF
             stripGPS = settings.defaultStripGPS
             oneOfOnePrint = settings.defaultOneOfOnePrint
+            numberedPrint = settings.defaultOneOfOnePrint
             exportFolderPath = settings.defaultExportFolderPath
             conflictPolicy = settings.defaultConflictPolicy
             limitFileSize = settings.defaultLimitFileSize
@@ -113,210 +163,660 @@ struct ExportSheetView: View {
             companionLimitFileSize = settings.defaultCompanionLimitFileSize
             companionMaxFileSizeMB = settings.defaultCompanionMaxFileSizeMB
         }
+        .task {
+            await loadPrintBenchPreview()
+        }
         .onDisappear {
             trayTimelineTask?.cancel()
             trayTimelineTask = nil
             cleanupPendingStaging(rollbackEdition: !trayRevealCompleted)
         }
-        .interactiveDismissDisabled(isTrayDeveloping)
+        .interactiveDismissDisabled(isTrayDeveloping || isShutterBlinking)
     }
 
-    // MARK: - Export Configuration Form
+    private func loadPrintBenchPreview() async {
+        guard revealedRecipe == nil else { return }
+        if previewImage == nil, let url = viewModel.selectedItemURL {
+            previewImage = viewModel.displayThumbnail(for: url)
+        }
+        isLoadingPreview = true
+        let rendered = await viewModel.renderCurrentDarkroomPreviewImage(maxLongEdge: 640)
+        isLoadingPreview = false
+        if let rendered {
+            previewImage = rendered
+        }
+    }
 
-    private var exportFormView: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack {
-                Image(systemName: "photo.artframe")
-                    .font(.title2)
-                    .foregroundStyle(BlixTheme.safelightAmber)
-                Text(settings.t(.printOrderTitle))
-                    .font(.title3.bold())
-                    .foregroundStyle(BlixTheme.paperIvory)
-                Spacer()
-            }
+    // MARK: - Stage 4 Transition #3: Mechanical Shutter Blade Blink Overlay
 
-            Divider().overlay(BlixTheme.hairline)
-
-            Form {
-                HStack {
-                    Text(settings.t(.exportFolderLabel))
-                    Spacer()
-                    Text(exportFolderPath.isEmpty
-                         ? settings.t(.askEveryTime)
-                         : URL(fileURLWithPath: exportFolderPath).lastPathComponent)
-                        .font(.caption)
-                        .foregroundStyle(BlixTheme.warmStone)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    if !exportFolderPath.isEmpty {
-                        Button {
-                            exportFolderPath = ""
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(BlixTheme.warmStone)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    Button(settings.t(.chooseFolderBtn)) {
-                        let panel = NSOpenPanel()
-                        panel.canChooseDirectories = true
-                        panel.canChooseFiles = false
-                        panel.canCreateDirectories = true
-                        if panel.runModal() == .OK, let url = panel.url {
-                            exportFolderPath = url.path
-                        }
-                    }
-                    .controlSize(.small)
-                }
-
-                Picker(settings.t(.conflictPolicyLabel), selection: $conflictPolicy) {
-                    Text(settings.t(.conflictAppendSuffix)).tag(ExportConflictPolicy.appendSuffix)
-                    Text(settings.t(.conflictOverwrite)).tag(ExportConflictPolicy.overwrite)
-                }
-
-                Picker(settings.t(.resolution), selection: $presetSelection) {
-                    ForEach(ExportResolutionOption.allCases) { opt in
-                        Text(settings.t(opt.l10nKey)).tag(opt)
-                    }
-                }
-
-                if presetSelection == .custom {
-                    HStack {
-                        Text(settings.t(.customLongEdgeLabel))
-                        Spacer()
-                        TextField("", value: $customLongEdge, format: .number)
-                            .labelsHidden()
-                            .multilineTextAlignment(.trailing)
-                            .frame(width: 90)
-                            .textFieldStyle(.roundedBorder)
-                    }
-                }
-
-                if viewModel.metadata != nil {
-                    HStack {
-                        Text(settings.t(.outputDimensions))
-                        Spacer()
-                        Text("\(previewDimensions.width) × \(previewDimensions.height) px")
-                            .foregroundStyle(BlixTheme.warmStone)
-                            .monospacedDigit()
-                    }
-                }
-
-                Picker(settings.t(.colorSpace), selection: $colorSpace) {
-                    ForEach(OutputColorSpace.allCases) { cs in
-                        Text(cs.rawValue).tag(cs)
-                    }
-                }
-
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text(settings.t(.jpegQuality))
-                        Spacer()
-                        Text("\(Int((quality * 100).rounded()))%")
-                            .monospacedDigit()
-                            .foregroundStyle(BlixTheme.safelightAmber)
-                    }
-                    Slider(value: $quality, in: 0.5...1.0)
-                        .tint(BlixTheme.safelightAmber)
-                }
-
-                Toggle(settings.t(.limitFileSizeLabel), isOn: $limitFileSize)
-                if limitFileSize {
-                    HStack {
-                        Text(settings.t(.maxFileSizeMBLabel))
-                        Spacer()
-                        TextField("", value: $maxFileSizeMB, format: .number)
-                            .labelsHidden()
-                            .multilineTextAlignment(.trailing)
-                            .frame(width: 80)
-                            .textFieldStyle(.roundedBorder)
-                    }
-                }
-
-                Section {
-                    Toggle(settings.t(.companionExportToggle), isOn: $enableCompanionExport)
-                    if enableCompanionExport {
-                        Picker(settings.t(.companionResolutionLabel), selection: $companionResolution) {
-                            ForEach(ExportResolutionOption.allCases.filter { $0 != .custom && $0 != .original }) { opt in
-                                Text(settings.t(opt.l10nKey)).tag(opt)
+    private var shutterBlinkOverlay: some View {
+        GeometryReader { geo in
+            if reduceMotion {
+                BlixTheme.obsidianBg
+                    .opacity(reducedBlinkOpacity)
+            } else {
+                let bladeHeight = (geo.size.height * 0.5) * shutterBladeClosure
+                ZStack {
+                    VStack(spacing: 0) {
+                        BlixTheme.obsidianBg
+                            .frame(height: bladeHeight)
+                            .overlay(alignment: .bottom) {
+                                Rectangle()
+                                    .fill(Color.white.opacity(shutterBladeClosure > 0.05 ? 0.14 : 0.0))
+                                    .frame(height: 1)
                             }
-                        }
-                        Toggle(settings.t(.companionLimitSizeLabel), isOn: $companionLimitFileSize)
-                        if companionLimitFileSize {
-                            HStack {
-                                Text(settings.t(.maxFileSizeMBLabel))
-                                Spacer()
-                                TextField("", value: $companionMaxFileSizeMB, format: .number)
-                                    .labelsHidden()
-                                    .multilineTextAlignment(.trailing)
-                                    .frame(width: 80)
-                                    .textFieldStyle(.roundedBorder)
+                        Spacer(minLength: 0)
+                        BlixTheme.obsidianBg
+                            .frame(height: bladeHeight)
+                            .overlay(alignment: .top) {
+                                Rectangle()
+                                    .fill(Color.white.opacity(shutterBladeClosure > 0.05 ? 0.14 : 0.0))
+                                    .frame(height: 1)
                             }
-                        }
-                    }
-                }
-
-                Toggle(settings.t(.preserveEXIF), isOn: $preserveEXIF)
-                if preserveEXIF {
-                    Toggle(settings.t(.stripGPS), isOn: $stripGPS)
-                }
-
-                Section {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Toggle(isOn: $oneOfOnePrint) {
-                            HStack(spacing: 6) {
-                                Image(systemName: "sparkles")
-                                    .foregroundStyle(BlixTheme.safelightAmber)
-                                Text(settings.t(.oneOfOneToggle))
-                                    .fontWeight(.semibold)
-                            }
-                        }
-                        .tint(BlixTheme.safelightAmber)
-
-                        Text(settings.t(.oneOfOneSubtitle))
-                            .font(.caption2)
-                            .foregroundStyle(BlixTheme.warmStone)
                     }
                 }
             }
-            .formStyle(.grouped)
-            .scrollContentBackground(.hidden)
-            .frame(minHeight: 420, maxHeight: 560)
+        }
+        .ignoresSafeArea()
+    }
 
-            if isBathAnimating {
-                developingBathProgressView
-            } else if viewModel.isExporting {
+    // MARK: - Print Bench Form (§3.6 + P0-4 Above-the-Fold Ritual Toggles)
+
+    private var printBenchFormView: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            // Top Plate Header
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(settings.t(.printBenchTitle))
+                        .font(BlixType.title)
+                        .foregroundStyle(BlixTheme.paperIvory)
+
+                    if let meta = viewModel.metadata {
+                        Text(meta.fileURL.lastPathComponent)
+                            .blixEngraving(size: 10, tracking: 0.35)
+                            .foregroundStyle(BlixTheme.warmStone)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+
+                Spacer(minLength: 10)
+
+                // Read-only next edition number preview (NEVER mutates printEditionCounter)
+                Text(viewModel.nextPrintEditionPreviewStamp)
+                    .blixEngraving(size: 12, tracking: 0.8)
+                    .foregroundStyle(numberedPrint ? BlixTheme.paperIvory : BlixTheme.mutedStone)
+                    .fixedSize()
+                    .padding(.horizontal, 8)
+                    .frame(height: 24)
+                    .background(BlixTheme.recessBg, in: RoundedRectangle(cornerRadius: BlixTheme.radiusTight))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: BlixTheme.radiusTight)
+                            .stroke(numberedPrint ? BlixTheme.strongBorder : BlixTheme.hairline, lineWidth: 0.75)
+                    )
+                    .animation(BlixMotion.resolve(BlixMotion.panel, reduceMotion: reduceMotion), value: numberedPrint)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
+            .blixTopPlate()
+
+            BlixHairline()
+
+            // Main Two-Column Upper Print Bench Area (100% visible above the fold without scrolling)
+            HStack(alignment: .top, spacing: 16) {
+                printPaperPreviewColumn
+                    .frame(width: 280)
+
+                ritualTogglesColumn
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 16)
+            .padding(.bottom, 12)
+
+            BlixHairline()
+                .padding(.horizontal, 20)
+
+            // Collapsible Advanced Technical Settings Disclosure
+            advancedDisclosureSection
+                .padding(.horizontal, 20)
+                .padding(.vertical, 12)
+
+            if isBathAnimating || viewModel.isExporting || exportStatus != nil {
                 VStack(alignment: .leading, spacing: 6) {
-                    ProgressView(value: viewModel.exportProgress)
-                        .tint(BlixTheme.safelightAmber)
-                    Text(settings.t(.exportingProgress))
-                        .font(.caption)
-                        .foregroundStyle(BlixTheme.warmStone)
+                    if isBathAnimating {
+                        developingBathProgressView
+                    } else if viewModel.isExporting {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ProgressView(value: viewModel.exportProgress)
+                                .tint(BlixTheme.paperIvory)
+                            let progressText = settings.t(.exportingProgress)
+                            Group {
+                                if progressText.containsCJK {
+                                    Text(progressText)
+                                        .font(BlixType.caption.weight(.medium))
+                                } else {
+                                    Text(progressText)
+                                        .blixEngraving(size: 10, tracking: 0.4)
+                                }
+                            }
+                            .foregroundStyle(BlixTheme.warmStone)
+                        }
+                    } else if let status = exportStatus {
+                        Text(status)
+                            .font(BlixType.bodySmall)
+                            .foregroundStyle(BlixTheme.silverInk)
+                    }
                 }
-            } else if let status = exportStatus {
-                Text(status)
-                    .font(.caption)
-                    .foregroundStyle(BlixTheme.warmStone)
+                .padding(.horizontal, 20)
+                .padding(.bottom, 12)
             }
 
-            HStack {
+            BlixHairline()
+
+            // Bottom Top-Plate Action Bar (Sole Vermilion ShutterButton)
+            HStack(alignment: .center, spacing: 8) {
+                if viewModel.metadata != nil {
+                    Text("\(previewDimensions.width) × \(previewDimensions.height) px")
+                        .blixEngraving(size: 10, tracking: 0.4)
+                        .foregroundStyle(BlixTheme.warmStone)
+                        .fixedSize()
+                }
+
                 Spacer()
-                Button(settings.t(.cancel)) {
+
+                BlixPillButton(
+                    settings.t(.cancel),
+                    style: .ghost,
+                    isDisabled: isBathAnimating || isShutterBlinking
+                ) {
                     dismiss()
                 }
                 .keyboardShortcut(.cancelAction)
-                .disabled(isBathAnimating)
 
-                Button {
-                    startSingleExport()
-                } label: {
-                    Text(settings.t(.exportAction))
+                ShutterButton(
+                    title: settings.t(.printAction),
+                    systemImage: "photo.artframe",
+                    sound: .none,
+                    isDisabled: viewModel.isExporting || isBathAnimating || isShutterBlinking || viewModel.metadata == nil
+                ) {
+                    triggerPrintWithShutterBlink()
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(BlixTheme.safelightAmber)
-                .disabled(viewModel.isExporting || isBathAnimating || viewModel.metadata == nil)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
+            .blixTopPlate()
+        }
+    }
+
+    // MARK: - Left Column (~52%): Visual-Only Archival Print Paper Mat Preview
+
+    private var printPaperPreviewColumn: some View {
+        let warmPaperMat = Color(red: 0.918, green: 0.906, blue: 0.878) // #EAE7E0 preview mat ONLY
+
+        return VStack(alignment: .leading, spacing: 8) {
+            VStack(spacing: 10) {
+                ZStack {
+                    Color(white: 0.10)
+
+                    if let img = previewImage {
+                        Image(nsImage: img)
+                            .resizable()
+                            .interpolation(.high)
+                            .aspectRatio(contentMode: .fit)
+                    } else if isLoadingPreview {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(BlixTheme.paperIvory)
+                    } else {
+                        Image(systemName: "photo")
+                            .font(BlixType.title)
+                            .foregroundStyle(BlixTheme.mutedStone)
+                    }
+
+                    // HANDBOOK §4 Product Restraint: NEVER simulate fake light leaks/dust on preview.
+                    // Show only a calm minimal badge when Analog Lab Print is enabled.
+                    if oneOfOnePrint {
+                        VStack {
+                            Spacer()
+                            HStack(spacing: 5) {
+                                Image(systemName: "drop.halffull")
+                                    .font(BlixType.caption)
+                                Text(settings.t(.printDevelopsInTrayHint))
+                                    .font(BlixType.caption.weight(.medium))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(BlixTheme.paperIvory)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(BlixTheme.obsidianBg.opacity(0.84), in: Capsule())
+                            .overlay(
+                                Capsule()
+                                    .stroke(BlixTheme.strongBorder, lineWidth: 0.75)
+                            )
+                            .padding(.bottom, 8)
+                        }
+                        .transition(.opacity)
+                    }
+                }
+                .frame(height: 176)
+                .frame(maxWidth: .infinity)
+                .clipped()
+                .overlay(
+                    Rectangle()
+                        .stroke(Color.black.opacity(0.14), lineWidth: 0.5)
+                )
+
+                // Gallery paper margin caption: stock name on left, read-only edition stamp on right when numbered
+                HStack(alignment: .center, spacing: 8) {
+                    Group {
+                        if previewStockName.containsCJK {
+                            Text(previewStockName)
+                                .font(BlixType.caption.weight(.semibold))
+                                .tracking(0.4)
+                        } else {
+                            Text(previewStockName)
+                                .blixEngraving(size: 10, tracking: 0.6)
+                        }
+                    }
+                    .foregroundStyle(Color(white: 0.22))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                    Spacer(minLength: 4)
+
+                    Text(viewModel.nextPrintEditionPreviewStamp)
+                        .blixEngraving(size: 10, tracking: 0.6)
+                        .foregroundStyle(Color(white: 0.28))
+                        .fixedSize()
+                        .opacity(numberedPrint ? 1.0 : 0.0)
+                        .animation(BlixMotion.resolve(BlixMotion.panel, reduceMotion: reduceMotion), value: numberedPrint)
+                }
+                .frame(minHeight: 16)
+            }
+            .padding(.top, 12)
+            .padding(.horizontal, 12)
+            .padding(.bottom, 10)
+            .background(warmPaperMat, in: RoundedRectangle(cornerRadius: BlixTheme.radiusTight))
+            .overlay(
+                RoundedRectangle(cornerRadius: BlixTheme.radiusTight)
+                    .stroke(Color.black.opacity(0.28), lineWidth: 0.75)
+            )
+            .shadow(color: Color.black.opacity(0.36), radius: 8, y: 3)
+            .accessibilityLabel(settings.t(.printPreviewLabel))
+
+            HStack(alignment: .center, spacing: 6) {
+                let previewLabel = settings.t(.printPreviewLabel)
+                Group {
+                    if previewLabel.containsCJK {
+                        Text(previewLabel)
+                            .font(BlixType.caption.weight(.semibold))
+                    } else {
+                        Text(previewLabel)
+                            .blixEngraving(size: 10, tracking: 0.5, uppercase: true)
+                    }
+                }
+                .foregroundStyle(BlixTheme.warmStone)
+                Circle()
+                    .fill(BlixTheme.mutedStone.opacity(0.75))
+                    .frame(width: 2.5, height: 2.5)
+                Text(settings.t(.printPreviewMatNote))
+                    .font(BlixType.caption)
+                    .foregroundStyle(BlixTheme.mutedStone)
+                    .lineLimit(1)
             }
         }
+    }
+
+    // MARK: - Right Column (~48%): Ritual Toggles & Compact Summary
+
+    private var ritualTogglesColumn: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            // 1. Analog Lab Print (Default OFF, strictly above the fold)
+            PrintBenchRitualCard(
+                title: settings.t(.oneOfOneToggle),
+                subtitle: settings.t(.oneOfOneSubtitle),
+                icon: "seal",
+                isOn: $oneOfOnePrint
+            )
+
+            // 2. Numbered Print (Strictly above the fold)
+            PrintBenchRitualCard(
+                title: settings.t(.numberedPrintToggle),
+                subtitle: settings.t(.numberedPrintSubtitle),
+                icon: "number",
+                isOn: $numberedPrint
+            )
+
+            Spacer(minLength: 4)
+
+            // 3. Compact Read-Only Output Summary + [Change...]
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(compactOutputSummary)
+                        .font(BlixType.bodySmall.weight(.medium))
+                        .foregroundStyle(BlixTheme.paperIvory)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+
+                    Text("\(colorSpace.rawValue) · \(Int((quality * 100).rounded()))%")
+                        .blixEngraving(size: 10, tracking: 0.35)
+                        .foregroundStyle(BlixTheme.warmStone)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 6)
+
+                BlixPillButton(
+                    settings.t(.printChangeBtn),
+                    style: .subtle,
+                    compact: true
+                ) {
+                    withAnimation(BlixMotion.resolve(BlixMotion.panel, reduceMotion: reduceMotion)) {
+                        isAdvancedExpanded = true
+                    }
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(BlixTheme.recessBg, in: RoundedRectangle(cornerRadius: BlixTheme.radiusControl))
+            .overlay(
+                RoundedRectangle(cornerRadius: BlixTheme.radiusControl)
+                    .stroke(BlixTheme.subtleBorder, lineWidth: 0.75)
+            )
+        }
+    }
+
+    // MARK: - Collapsible Advanced Technical Settings
+
+    private var advancedDisclosureSection: some View {
+        DisclosureGroup(
+            isExpanded: Binding(
+                get: { isAdvancedExpanded },
+                set: { newValue in
+                    withAnimation(BlixMotion.resolve(BlixMotion.panel, reduceMotion: reduceMotion)) {
+                        isAdvancedExpanded = newValue
+                    }
+                    BlixFeedback.shared.dialDetent()
+                }
+            )
+        ) {
+            ScrollView(.vertical, showsIndicators: true) {
+                VStack(alignment: .leading, spacing: 12) {
+                    // 1. Destination & Naming
+                    ExportTicketPlate(title: settings.t(.settingsDestSection)) {
+                        ExportTicketRow(title: settings.t(.exportFolderLabel)) {
+                            HStack(spacing: 6) {
+                                HStack(spacing: 5) {
+                                    Image(systemName: exportFolderPath.isEmpty ? "folder" : "folder.fill")
+                                        .font(BlixType.caption)
+                                        .foregroundStyle(
+                                            exportFolderPath.isEmpty
+                                                ? BlixTheme.warmStone
+                                                : BlixTheme.paperIvory
+                                        )
+                                    Text(
+                                        exportFolderPath.isEmpty
+                                            ? settings.t(.askEveryTime)
+                                            : URL(fileURLWithPath: exportFolderPath).lastPathComponent
+                                    )
+                                    .font(BlixType.bodySmall.weight(.medium))
+                                    .foregroundStyle(
+                                        exportFolderPath.isEmpty
+                                            ? BlixTheme.warmStone
+                                            : BlixTheme.paperIvory.opacity(0.92)
+                                    )
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .frame(maxWidth: 140, alignment: .leading)
+
+                                    if !exportFolderPath.isEmpty {
+                                        Button {
+                                            exportFolderPath = ""
+                                        } label: {
+                                            Image(systemName: "xmark.circle.fill")
+                                                .font(BlixType.caption)
+                                                .foregroundStyle(BlixTheme.warmStone.opacity(0.8))
+                                        }
+                                        .buttonStyle(.plain)
+                                        .blixCursor(.pointingHand)
+                                    }
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4.5)
+                                .background(BlixTheme.recessBg, in: RoundedRectangle(cornerRadius: BlixTheme.radiusControl))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: BlixTheme.radiusControl)
+                                        .stroke(BlixTheme.subtleBorder, lineWidth: 0.75)
+                                )
+
+                                BlixPillButton(
+                                    settings.t(.chooseFolderBtn),
+                                    style: .subtle,
+                                    compact: true
+                                ) {
+                                    let panel = NSOpenPanel()
+                                    panel.canChooseDirectories = true
+                                    panel.canChooseFiles = false
+                                    panel.canCreateDirectories = true
+                                    if panel.runModal() == .OK, let url = panel.url {
+                                        exportFolderPath = url.path
+                                    }
+                                }
+                            }
+                        }
+
+                        ExportTicketDivider()
+
+                        ExportTicketRow(title: settings.t(.conflictPolicyLabel)) {
+                            BlixSegmentedControl(
+                                selection: $conflictPolicy,
+                                options: [
+                                    BlixSegmentOption(value: ExportConflictPolicy.appendSuffix, title: settings.t(.conflictAppendSuffix)),
+                                    BlixSegmentOption(value: ExportConflictPolicy.overwrite, title: settings.t(.conflictOverwrite))
+                                ],
+                                accentColor: BlixTheme.paperIvory,
+                                compact: true
+                            )
+                            .frame(width: 224)
+                        }
+                    }
+
+                    // 2. Format & Resolution
+                    ExportTicketPlate(title: settings.t(.settingsFormatSection)) {
+                        ExportTicketRow(title: settings.t(.resolution)) {
+                            Menu {
+                                ForEach(ExportResolutionOption.allCases) { opt in
+                                    Button {
+                                        presetSelection = opt
+                                    } label: {
+                                        if presetSelection == opt {
+                                            Label(settings.t(opt.l10nKey), systemImage: "checkmark")
+                                        } else {
+                                            Text(settings.t(opt.l10nKey))
+                                        }
+                                    }
+                                }
+                            } label: {
+                                BlixMenuLabel(
+                                    title: settings.t(presetSelection.l10nKey),
+                                    isActive: presetSelection != .webHD
+                                )
+                            }
+                            .menuStyle(.button)
+                            .buttonStyle(.plain)
+                            .menuIndicator(.hidden)
+                            .fixedSize()
+                        }
+
+                        if presetSelection == .custom {
+                            ExportTicketDivider()
+
+                            ExportTicketRow(title: settings.t(.customLongEdgeLabel)) {
+                                ExportIntField(value: $customLongEdge, unit: "px")
+                            }
+                        }
+
+                        ExportTicketDivider()
+
+                        ExportTicketRow(title: settings.t(.colorSpace)) {
+                            Menu {
+                                ForEach(OutputColorSpace.allCases) { cs in
+                                    Button {
+                                        colorSpace = cs
+                                    } label: {
+                                        if colorSpace == cs {
+                                            Label(cs.rawValue, systemImage: "checkmark")
+                                        } else {
+                                            Text(cs.rawValue)
+                                        }
+                                    }
+                                }
+                            } label: {
+                                BlixMenuLabel(
+                                    title: colorSpace.rawValue,
+                                    isActive: colorSpace != .sRGB
+                                )
+                            }
+                            .menuStyle(.button)
+                            .buttonStyle(.plain)
+                            .menuIndicator(.hidden)
+                            .fixedSize()
+                        }
+
+                        ExportTicketDivider()
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text(settings.t(.jpegQuality))
+                                    .font(BlixType.body)
+                                    .foregroundStyle(BlixTheme.paperIvory.opacity(0.94))
+                                Spacer()
+                                Text("\(Int((quality * 100).rounded()))%")
+                                    .blixEngraving(size: 11, tracking: 0.4)
+                                    .contentTransition(.numericText(value: quality))
+                                    .foregroundStyle(BlixTheme.paperIvory)
+                            }
+
+                            BlixMiniSlider(
+                                value: Binding(
+                                    get: { CGFloat(quality) },
+                                    set: { quality = Double($0) }
+                                ),
+                                range: 0.5...1.0
+                            )
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+
+                        ExportTicketDivider()
+
+                        ExportTicketToggleRow(
+                            title: settings.t(.limitFileSizeLabel),
+                            isOn: $limitFileSize
+                        )
+
+                        if limitFileSize {
+                            ExportTicketDivider()
+
+                            ExportTicketRow(title: settings.t(.maxFileSizeMBLabel)) {
+                                ExportDoubleField(value: $maxFileSizeMB, unit: "MB")
+                            }
+                        }
+                    }
+
+                    // 3. Companion Export
+                    ExportTicketPlate(title: settings.t(.settingsCompanionSection)) {
+                        ExportTicketToggleRow(
+                            title: settings.t(.companionExportToggle),
+                            isOn: $enableCompanionExport
+                        )
+
+                        if enableCompanionExport {
+                            ExportTicketDivider()
+
+                            ExportTicketRow(title: settings.t(.companionResolutionLabel)) {
+                                let companionOptions = ExportResolutionOption.allCases.filter { $0 != .custom && $0 != .original }
+                                Menu {
+                                    ForEach(companionOptions) { opt in
+                                        Button {
+                                            companionResolution = opt
+                                        } label: {
+                                            if companionResolution == opt {
+                                                Label(settings.t(opt.l10nKey), systemImage: "checkmark")
+                                            } else {
+                                                Text(settings.t(opt.l10nKey))
+                                            }
+                                        }
+                                    }
+                                } label: {
+                                    BlixMenuLabel(
+                                        title: settings.t(companionResolution.l10nKey),
+                                        isActive: true
+                                    )
+                                }
+                                .menuStyle(.button)
+                                .buttonStyle(.plain)
+                                .menuIndicator(.hidden)
+                                .fixedSize()
+                            }
+
+                            ExportTicketDivider()
+
+                            ExportTicketToggleRow(
+                                title: settings.t(.companionLimitSizeLabel),
+                                isOn: $companionLimitFileSize
+                            )
+
+                            if companionLimitFileSize {
+                                ExportTicketDivider()
+
+                                ExportTicketRow(title: settings.t(.maxFileSizeMBLabel)) {
+                                    ExportDoubleField(value: $companionMaxFileSizeMB, unit: "MB")
+                                }
+                            }
+                        }
+                    }
+
+                    // 4. Metadata & Privacy
+                    ExportTicketPlate(title: settings.t(.settingsMetadataSection)) {
+                        ExportTicketToggleRow(
+                            title: settings.t(.preserveEXIF),
+                            isOn: $preserveEXIF
+                        )
+
+                        if preserveEXIF {
+                            ExportTicketDivider()
+
+                            ExportTicketToggleRow(
+                                title: settings.t(.stripGPS),
+                                isOn: $stripGPS
+                            )
+                        }
+                    }
+                }
+                .padding(.top, 10)
+                .padding(.bottom, 4)
+            }
+            .frame(maxHeight: 268)
+        } label: {
+            HStack(spacing: 8) {
+                Text(settings.t(.printAdvancedSection))
+                    .font(BlixType.body.weight(.semibold))
+                    .foregroundStyle(BlixTheme.paperIvory)
+
+                Text("\(settings.t(.colorSpace)) · \(settings.t(.resolution)) · \(settings.t(.jpegQuality)) · EXIF")
+                    .font(BlixType.caption)
+                    .foregroundStyle(BlixTheme.warmStone)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Spacer()
+            }
+            .contentShape(Rectangle())
+            .blixCursor(.pointingHand)
+        }
+        .tint(BlixTheme.silverInk)
     }
 
     // MARK: - Developing Bath Progress
@@ -327,28 +827,38 @@ struct ExportSheetView: View {
             settings.t(.bathStop),
             settings.t(.bathFixing)
         ]
+        let stageText = stages[min(bathStageIndex, stages.count - 1)]
         return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
+            HStack(alignment: .center, spacing: 8) {
                 Circle()
-                    .fill(BlixTheme.safelightAmber)
-                    .frame(width: 7, height: 7)
-                    .shadow(color: BlixTheme.safelightAmber.opacity(0.8), radius: 4)
-                Text(stages[min(bathStageIndex, stages.count - 1)])
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(BlixTheme.safelightAmber)
+                    .fill(BlixTheme.vermilion)
+                    .frame(width: 6.5, height: 6.5)
+                    .shadow(color: BlixTheme.vermilion.opacity(0.75), radius: 3)
+                Group {
+                    if stageText.containsCJK {
+                        Text(stageText)
+                            .font(BlixType.bodySmall.weight(.semibold))
+                    } else {
+                        Text(stageText)
+                            .blixEngraving(size: 11, tracking: 0.5)
+                    }
+                }
+                .foregroundStyle(BlixTheme.paperIvory)
                 Spacer()
             }
             ProgressView()
                 .progressViewStyle(.linear)
-                .tint(BlixTheme.safelightAmber)
+                .tint(BlixTheme.paperIvory)
         }
         .padding(10)
-        .background(BlixTheme.cardBg)
-        .clipShape(RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(BlixTheme.safelightAmber.opacity(0.3), lineWidth: 1))
+        .background(BlixTheme.recessBg, in: RoundedRectangle(cornerRadius: BlixTheme.radiusControl))
+        .overlay(
+            RoundedRectangle(cornerRadius: BlixTheme.radiusControl)
+                .stroke(BlixTheme.subtleBorder, lineWidth: 0.75)
+        )
     }
 
-    // MARK: - One-of-One Print Reveal Card (4-Process Physical Metal Developing Tray)
+    // MARK: - One-of-One Print Reveal Card (5-Process Physical Metal Developing Tray)
 
     private struct TrayStageMeta {
         let stageIndex: Int
@@ -497,7 +1007,11 @@ struct ExportSheetView: View {
             isTrayDeveloping = false
             trayRevealCompleted = true
             stampSettled = true
-            BlixFeedback.shared.play(.editionStamp)
+            if (revealedRecipe?.editionNumber ?? 0) > 0 {
+                BlixFeedback.shared.play(.editionStamp)
+            } else {
+                BlixFeedback.shared.play(.loupeClick)
+            }
             return
         }
 
@@ -509,98 +1023,93 @@ struct ExportSheetView: View {
 
         switch process {
         case .bwNegative:
-            // 38.0s B&W Silver Gelatin darkroom audio timeline
             BlixFeedback.shared.play(.trayDip)
             trayTimelineTask = Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 11_000_000_000) // 11.0s: gentle agitation
+                try? await Task.sleep(nanoseconds: 11_000_000_000)
                 guard !Task.isCancelled else { return }
                 BlixFeedback.shared.play(.trayAgitate)
 
-                try? await Task.sleep(nanoseconds: 11_000_000_000) // 22.0s: transfer to Stop & Fix bath
+                try? await Task.sleep(nanoseconds: 11_000_000_000)
                 guard !Task.isCancelled else { return }
                 BlixFeedback.shared.play(.trayDip)
 
-                try? await Task.sleep(nanoseconds: 8_000_000_000)  // 30.0s: 5000K viewing lamp on
+                try? await Task.sleep(nanoseconds: 8_000_000_000)
                 guard !Task.isCancelled else { return }
                 BlixFeedback.shared.play(.lightSwitch)
 
-                try? await Task.sleep(nanoseconds: 6_500_000_000)  // 36.5s: Edition stamp lands
+                try? await Task.sleep(nanoseconds: 6_500_000_000)
                 guard !Task.isCancelled else { return }
                 finishTrayReveal()
             }
 
         case .colorNegative:
-            // 42.0s C-41 / RA-4 Color darkroom audio timeline
             BlixFeedback.shared.play(.trayDip)
             trayTimelineTask = Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 12_000_000_000) // 12.0s: gentle color-bath agitation
+                try? await Task.sleep(nanoseconds: 12_000_000_000)
                 guard !Task.isCancelled else { return }
                 BlixFeedback.shared.play(.trayAgitate)
 
-                try? await Task.sleep(nanoseconds: 9_500_000_000)  // 21.5s: enter Bleach-Fix
+                try? await Task.sleep(nanoseconds: 9_500_000_000)
                 guard !Task.isCancelled else { return }
                 BlixFeedback.shared.play(.trayDip)
 
-                try? await Task.sleep(nanoseconds: 12_500_000_000) // 34.0s: 5000K viewing lamp on
+                try? await Task.sleep(nanoseconds: 12_500_000_000)
                 guard !Task.isCancelled else { return }
                 BlixFeedback.shared.play(.lightSwitch)
 
-                try? await Task.sleep(nanoseconds: 6_500_000_000)  // 40.5s: Edition stamp lands
+                try? await Task.sleep(nanoseconds: 6_500_000_000)
                 guard !Task.isCancelled else { return }
                 finishTrayReveal()
             }
 
         case .cinemaNegative:
-            // 45.0s ECN-2 Cinema darkroom audio timeline (Alkaline Remjet Pre-Bath -> CD-3 -> Bleach-Fix -> 5000K)
             BlixFeedback.shared.play(.trayDip)
             trayTimelineTask = Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 5_500_000_000)  // 5.5s: pre-bath agitation washing off carbon Remjet
+                try? await Task.sleep(nanoseconds: 5_500_000_000)
                 guard !Task.isCancelled else { return }
                 BlixFeedback.shared.play(.trayAgitate)
 
-                try? await Task.sleep(nanoseconds: 5_500_000_000)  // 11.0s: transfer to CD-3 cinema color developer
+                try? await Task.sleep(nanoseconds: 5_500_000_000)
                 guard !Task.isCancelled else { return }
                 BlixFeedback.shared.play(.trayDip)
 
-                try? await Task.sleep(nanoseconds: 13_500_000_000) // 24.5s: enter Bleach-Fix
+                try? await Task.sleep(nanoseconds: 13_500_000_000)
                 guard !Task.isCancelled else { return }
                 BlixFeedback.shared.play(.trayDip)
 
-                try? await Task.sleep(nanoseconds: 12_500_000_000) // 37.0s: 5000K cinema inspection light on
+                try? await Task.sleep(nanoseconds: 12_500_000_000)
                 guard !Task.isCancelled else { return }
                 BlixFeedback.shared.play(.lightSwitch)
 
-                try? await Task.sleep(nanoseconds: 6_500_000_000)  // 43.5s: Edition stamp lands
+                try? await Task.sleep(nanoseconds: 6_500_000_000)
                 guard !Task.isCancelled else { return }
                 finishTrayReveal()
             }
 
         case .slide:
-            // 44.0s E-6 Slide Reversal audio timeline
             BlixFeedback.shared.play(.trayDip)
             trayTimelineTask = Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 11_400_000_000) // 11.4s: Reversal Exposure flash
+                try? await Task.sleep(nanoseconds: 11_400_000_000)
                 guard !Task.isCancelled else { return }
                 BlixFeedback.shared.play(.loupeClick)
 
-                try? await Task.sleep(nanoseconds: 4_100_000_000)  // 15.5s: E-6 color developer bath
+                try? await Task.sleep(nanoseconds: 4_100_000_000)
                 guard !Task.isCancelled else { return }
                 BlixFeedback.shared.play(.trayAgitate)
 
-                try? await Task.sleep(nanoseconds: 18_500_000_000) // 34.0s: 5000K Light Table backlight on
+                try? await Task.sleep(nanoseconds: 18_500_000_000)
                 guard !Task.isCancelled else { return }
                 BlixFeedback.shared.play(.lightSwitch)
 
-                try? await Task.sleep(nanoseconds: 8_500_000_000)  // 42.5s: Edition stamp lands
+                try? await Task.sleep(nanoseconds: 8_500_000_000)
                 guard !Task.isCancelled else { return }
                 finishTrayReveal()
             }
 
         case .instant:
-            // 38.0s Instant Diffusion audio timeline (roller eject -> quiet self-development -> stamp)
             BlixFeedback.shared.play(.filmAdvance)
             trayTimelineTask = Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 36_500_000_000) // 36.5s: Edition stamp lands
+                try? await Task.sleep(nanoseconds: 36_500_000_000)
                 guard !Task.isCancelled else { return }
                 finishTrayReveal()
             }
@@ -615,7 +1124,7 @@ struct ExportSheetView: View {
         pendingStagedMasterURL = nil
         pendingFinalDestURL = nil
         pendingRawURL = nil
-        if rollbackEdition, let recipe = revealedRecipe {
+        if rollbackEdition, let recipe = revealedRecipe, recipe.editionNumber > 0 {
             settings.rollbackPrintEditionNumber(ifCurrentEquals: recipe.editionNumber)
         }
     }
@@ -634,13 +1143,11 @@ struct ExportSheetView: View {
         do {
             try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
 
-            // Move master print first
             if fm.fileExists(atPath: finalMasterURL.path) {
                 try fm.removeItem(at: finalMasterURL)
             }
             try fm.moveItem(at: stagedMaster, to: finalMasterURL)
 
-            // Move any companion export files (e.g. *_2048px.jpg) written into stagingDir
             if let remaining = try? fm.contentsOfDirectory(at: stagingDir, includingPropertiesForKeys: nil) {
                 let stagedStem = stagedMaster.deletingPathExtension().lastPathComponent
                 let finalStem = finalMasterURL.deletingPathExtension().lastPathComponent
@@ -692,8 +1199,12 @@ struct ExportSheetView: View {
         trayTimelineTask = nil
         commitStagedPrintIfNeeded()
         isTrayDeveloping = false
-        BlixFeedback.shared.play(.editionStamp)
-        withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) {
+        if (revealedRecipe?.editionNumber ?? 0) > 0 {
+            BlixFeedback.shared.play(.editionStamp)
+        } else {
+            BlixFeedback.shared.play(.loupeClick)
+        }
+        withAnimation(BlixMotion.resolve(.spring(response: 0.42, dampingFraction: 0.78), reduceMotion: reduceMotion)) {
             trayRevealCompleted = true
             stampSettled = true
         }
@@ -716,7 +1227,6 @@ struct ExportSheetView: View {
             VStack(alignment: .leading, spacing: 16) {
                 // Darkroom Enlarger Timer Header
                 HStack(spacing: 12) {
-                    // Physical recessed safelight indicator jewel
                     ZStack {
                         Circle()
                             .fill(BlixTheme.obsidianBg)
@@ -731,28 +1241,35 @@ struct ExportSheetView: View {
 
                     VStack(alignment: .leading, spacing: 3) {
                         Text(meta.stageTitle)
-                            .font(.system(size: 14.5, weight: .bold, design: .serif))
+                            .font(BlixType.title)
                             .foregroundStyle(BlixTheme.paperIvory)
                             .contentTransition(.opacity)
 
-                        HStack(spacing: 8) {
-                            Text(meta.processBadge)
-                                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(BlixTheme.warmStone.opacity(0.85))
-                                .tracking(1.0)
+                        HStack(alignment: .center, spacing: 8) {
+                            Group {
+                                if meta.processBadge.containsCJK {
+                                    Text(meta.processBadge)
+                                        .font(BlixType.caption.weight(.semibold))
+                                        .tracking(0.4)
+                                } else {
+                                    Text(meta.processBadge)
+                                        .blixEngraving(size: 10, tracking: 0.6)
+                                }
+                            }
+                            .foregroundStyle(BlixTheme.warmStone.opacity(0.85))
 
-                            HStack(spacing: 4.5) {
+                            HStack(alignment: .center, spacing: 4) {
                                 ForEach(0..<4, id: \.self) { idx in
-                                    Capsule()
+                                    RoundedRectangle(cornerRadius: 1)
                                         .fill(
                                             idx < meta.stageIndex || trayRevealCompleted
-                                                ? BlixTheme.safelightAmber.opacity(0.85)
+                                                ? BlixTheme.paperIvory.opacity(0.85)
                                                 : (idx == meta.stageIndex
                                                    ? meta.indicatorColor
-                                                   : BlixTheme.warmStone.opacity(0.22))
+                                                   : BlixTheme.mutedStone.opacity(0.45))
                                         )
-                                        .frame(width: idx == meta.stageIndex && !trayRevealCompleted ? 12 : 5, height: 4)
-                                        .animation(.easeInOut(duration: 0.35), value: meta.stageIndex)
+                                        .frame(width: idx == meta.stageIndex && !trayRevealCompleted ? 12 : 5, height: 3.5)
+                                        .animation(BlixMotion.resolve(.easeInOut(duration: 0.35), reduceMotion: reduceMotion), value: meta.stageIndex)
                                 }
                             }
                         }
@@ -761,36 +1278,49 @@ struct ExportSheetView: View {
                     Spacer()
 
                     if stampSettled {
-                        HStack(spacing: 6) {
-                            Image(systemName: "seal.fill")
-                                .font(.system(size: 10))
-                            Text("\(settings.t(.editionStamp)) \(recipe.formattedEdition)")
-                                .font(.system(size: 11.5, weight: .bold, design: .monospaced))
-                                .tracking(0.6)
+                        if recipe.editionNumber > 0 {
+                            let stampLabel = settings.t(.editionStamp)
+                            HStack(alignment: .center, spacing: 5) {
+                                Image(systemName: "seal.fill")
+                                    .font(BlixType.caption)
+                                    .foregroundStyle(BlixTheme.rebateInk)
+                                Group {
+                                    if stampLabel.containsCJK {
+                                        Text(stampLabel)
+                                            .font(BlixType.caption.weight(.semibold))
+                                    } else {
+                                        Text(stampLabel)
+                                            .blixEngraving(size: 10, tracking: 0.5)
+                                    }
+                                }
+                                .foregroundStyle(BlixTheme.silverInk)
+                                .fixedSize()
+                                Text(recipe.formattedEdition)
+                                    .blixEngraving(size: 11, tracking: 0.5)
+                                    .foregroundStyle(BlixTheme.paperIvory)
+                                    .fixedSize()
+                            }
+                            .padding(.horizontal, 10)
+                            .frame(height: 24)
+                            .background(BlixTheme.recessBg, in: RoundedRectangle(cornerRadius: BlixTheme.radiusTight))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: BlixTheme.radiusTight)
+                                    .stroke(BlixTheme.rebateInk.opacity(0.55), lineWidth: 1)
+                            )
+                            .transition(reduceMotion ? .opacity : .scale(scale: 1.12).combined(with: .opacity))
                         }
-                        .foregroundStyle(BlixTheme.safelightAmber)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 5)
-                        .background(BlixTheme.safelightAmber.opacity(0.14), in: Capsule())
-                        .overlay(
-                            Capsule().stroke(BlixTheme.safelightAmber.opacity(0.42), lineWidth: 1)
-                        )
-                        .transition(.scale(scale: 1.22).combined(with: .opacity))
                     } else {
-                        // Recessed darkroom LED timer readout (GraLab / Ilford style)
                         Text(formatDarkroomTimer(elapsed))
-                            .font(.system(size: 14, weight: .bold, design: .monospaced))
-                            .monospacedDigit()
-                            .tracking(1.2)
+                            .blixEngraving(size: 14, tracking: 0.8)
                             .foregroundStyle(meta.indicatorColor)
                             .shadow(color: meta.indicatorColor.opacity(0.55), radius: 5)
                             .padding(.horizontal, 12)
-                            .padding(.vertical, 5)
+                            .frame(height: 26)
                             .background(
-                                RoundedRectangle(cornerRadius: 6)
+                                RoundedRectangle(cornerRadius: BlixTheme.radiusPanel)
                                     .fill(Color(red: 0.045, green: 0.042, blue: 0.042))
                                     .overlay(
-                                        RoundedRectangle(cornerRadius: 6)
+                                        RoundedRectangle(cornerRadius: BlixTheme.radiusPanel)
                                             .stroke(Color.white.opacity(0.08), lineWidth: 1)
                                     )
                             )
@@ -835,49 +1365,64 @@ struct ExportSheetView: View {
 
                 if trayRevealCompleted {
                     // Darkroom Provenance Slip (only revealed once print is fixed and committed)
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text("EDITION \(recipe.formattedEdition)  •  SEED \(recipe.formattedSeed)")
-                            .font(.system(size: 11.5, weight: .bold, design: .monospaced))
-                            .foregroundStyle(BlixTheme.paperIvory)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(
+                            recipe.editionNumber > 0
+                                ? "EDITION \(recipe.formattedEdition)  ·  SEED \(recipe.formattedSeed)"
+                                : "SEED \(recipe.formattedSeed)"
+                        )
+                        .blixEngraving(size: 11, tracking: 0.4)
+                        .foregroundStyle(BlixTheme.paperIvory)
 
                         Text(recipe.summary(isChinese: settings.language == .zhHans))
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(BlixTheme.warmStone)
+                            .font(BlixType.bodySmall)
+                            .foregroundStyle(BlixTheme.silverInk)
                     }
-                    .padding(12)
+                    .padding(.leading, 14)
+                    .padding(.trailing, 12)
+                    .padding(.vertical, 10)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(BlixTheme.cardBg)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(BlixTheme.hairline, lineWidth: 1))
-                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+                    .background(BlixTheme.recessBg)
+                    .overlay(alignment: .leading) {
+                        Rectangle()
+                            .fill(BlixTheme.rebateInk)
+                            .frame(width: 2)
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: BlixTheme.radiusControl))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: BlixTheme.radiusControl)
+                            .stroke(BlixTheme.subtleBorder, lineWidth: 0.75)
+                    )
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .bottom)))
 
                     HStack {
-                        Button {
+                        BlixPillButton(
+                            settings.t(.showInFinder),
+                            icon: "folder",
+                            style: .subtle
+                        ) {
                             NSWorkspace.shared.activateFileViewerSelecting([url])
-                        } label: {
-                            Label(settings.t(.showInFinder), systemImage: "folder")
                         }
-                        .buttonStyle(.bordered)
 
                         Spacer()
 
-                        Button(settings.t(.done)) {
+                        BlixPillButton(
+                            settings.t(.done),
+                            style: .prominent
+                        ) {
                             dismiss()
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(BlixTheme.safelightAmber)
                         .keyboardShortcut(.defaultAction)
                     }
                     .transition(.opacity)
                 } else {
-                    // Immersive darkroom footer: hide export actions; keep a whisper-quiet abort control (Esc)
                     HStack {
                         Spacer()
                         Button {
                             abortTrayDevelop()
                         } label: {
                             Text(settings.t(.abortPrint))
-                                .font(.system(size: 11, weight: .medium))
+                                .font(BlixType.bodySmall.weight(.medium))
                                 .foregroundStyle(
                                     BlixTheme.warmStone.opacity(isHoveringAbort ? 0.85 : 0.38)
                                 )
@@ -885,6 +1430,7 @@ struct ExportSheetView: View {
                                 .padding(.vertical, 4)
                         }
                         .buttonStyle(.plain)
+                        .blixCursor(.pointingHand)
                         .onHover { hovering in
                             isHoveringAbort = hovering
                         }
@@ -896,7 +1442,7 @@ struct ExportSheetView: View {
         }
     }
 
-    // MARK: - Actions
+    // MARK: - Actions (Preserved 100% Atomic Staging, Abort, & Rollback Pipeline)
 
     private func buildExportSpec() -> JPEGExportSpec {
         let compSuffix: String
@@ -920,31 +1466,65 @@ struct ExportSheetView: View {
             preserveEXIF: preserveEXIF,
             stripGPS: stripGPS,
             oneOfOnePrint: oneOfOnePrint,
+            numberedPrint: numberedPrint,
             conflictPolicy: conflictPolicy,
             maxFileSizeMB: limitFileSize ? max(0.1, maxFileSizeMB) : nil,
             companion: comp
         )
     }
 
-    private func startSingleExport() {
-        guard let meta = viewModel.metadata else { return }
+    private func resolveExportDestinationURL(for meta: RAWMetadata) -> URL? {
         let baseName = meta.fileURL.deletingPathExtension().lastPathComponent
-        let destURL: URL
 
         var isDir: ObjCBool = false
         if !exportFolderPath.isEmpty,
            FileManager.default.fileExists(atPath: exportFolderPath, isDirectory: &isDir),
            isDir.boolValue {
-            destURL = URL(fileURLWithPath: exportFolderPath).appendingPathComponent("\(baseName)_blix.jpg")
-        } else {
-            let panel = NSSavePanel()
-            panel.title = settings.t(.printOrderTitle)
-            panel.allowedContentTypes = [.jpeg]
-            panel.nameFieldStringValue = "\(baseName)_blix.jpg"
-            guard panel.runModal() == .OK, let url = panel.url else { return }
-            destURL = url
+            return URL(fileURLWithPath: exportFolderPath).appendingPathComponent("\(baseName)_blix.jpg")
         }
 
+        let panel = NSSavePanel()
+        panel.title = settings.t(.printBenchTitle)
+        panel.allowedContentTypes = [.jpeg]
+        panel.nameFieldStringValue = "\(baseName)_blix.jpg"
+        guard panel.runModal() == .OK, let url = panel.url else { return nil }
+        return url
+    }
+
+    private func triggerPrintWithShutterBlink() {
+        guard let meta = viewModel.metadata, !isShutterBlinking else { return }
+        guard let destURL = resolveExportDestinationURL(for: meta) else { return }
+
+        BlixFeedback.shared.shutterRelease()
+
+        Task { @MainActor in
+            isShutterBlinking = true
+            if reduceMotion {
+                withAnimation(BlixMotion.reduced) {
+                    reducedBlinkOpacity = 0.35
+                }
+                try? await Task.sleep(nanoseconds: 70_000_000)
+                withAnimation(BlixMotion.reduced) {
+                    reducedBlinkOpacity = 0.0
+                }
+                try? await Task.sleep(nanoseconds: 70_000_000)
+            } else {
+                shutterBladeClosure = 0.0
+                withAnimation(BlixMotion.shutterClose) {
+                    shutterBladeClosure = 1.0
+                }
+                try? await Task.sleep(nanoseconds: 65_000_000)
+                withAnimation(BlixMotion.shutterOpen) {
+                    shutterBladeClosure = 0.0
+                }
+                try? await Task.sleep(nanoseconds: 95_000_000)
+            }
+            isShutterBlinking = false
+            startSingleExport(meta: meta, destURL: destURL)
+        }
+    }
+
+    private func startSingleExport(meta: RAWMetadata, destURL: URL) {
         let spec = buildExportSpec()
         if oneOfOnePrint {
             let useStagingForTray = settings.enableDevelopingTrayAnimation && !reduceMotion
@@ -1020,5 +1600,248 @@ struct ExportSheetView: View {
                 }
             }
         }
+    }
+}
+
+// MARK: - Print Bench Ritual Card & Neutral Mechanical Toggle (Zero Vermilion)
+
+private struct PrintBenchRitualCard: View {
+    let title: String
+    let subtitle: String
+    let icon: String
+    @Binding var isOn: Bool
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Image(systemName: icon)
+                        .font(BlixType.bodySmall.weight(.semibold))
+                        .foregroundStyle(isOn ? BlixTheme.paperIvory : BlixTheme.warmStone)
+                    Text(title)
+                        .font(BlixType.body.weight(.semibold))
+                        .foregroundStyle(BlixTheme.paperIvory)
+                }
+
+                Text(subtitle)
+                    .font(BlixType.caption)
+                    .foregroundStyle(BlixTheme.warmStone)
+                    .lineSpacing(1.5)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Spacer(minLength: 6)
+
+            PrintBenchToggle(isOn: $isOn, accessibilityLabel: title)
+                .padding(.top, 1)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(isOn ? BlixTheme.elevatedBg : BlixTheme.cardBg, in: RoundedRectangle(cornerRadius: BlixTheme.radiusPanel))
+        .overlay(
+            RoundedRectangle(cornerRadius: BlixTheme.radiusPanel)
+                .stroke(isOn ? BlixTheme.strongBorder : BlixTheme.hairline, lineWidth: 0.75)
+        )
+        .animation(BlixMotion.resolve(BlixMotion.panel, reduceMotion: reduceMotion), value: isOn)
+    }
+}
+
+private struct PrintBenchToggle: View {
+    @Binding var isOn: Bool
+    let accessibilityLabel: String
+
+    var body: some View {
+        Toggle(accessibilityLabel, isOn: $isOn)
+            .labelsHidden()
+            .toggleStyle(PrintBenchMechanicalToggleStyle())
+            .accessibilityLabel(accessibilityLabel)
+    }
+}
+
+private struct PrintBenchMechanicalToggleStyle: ToggleStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        ToggleBody(isOn: configuration.$isOn)
+    }
+
+    private struct ToggleBody: View {
+        @Binding var isOn: Bool
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        @State private var isHovered = false
+
+        var body: some View {
+            Button {
+                withAnimation(BlixMotion.resolve(BlixMotion.lever, reduceMotion: reduceMotion)) {
+                    isOn.toggle()
+                }
+                BlixFeedback.shared.dialDetent()
+            } label: {
+                ZStack(alignment: isOn ? .trailing : .leading) {
+                    Capsule()
+                        .fill(isOn ? BlixTheme.paperIvory.opacity(0.24) : BlixTheme.recessBg)
+                        .overlay(
+                            Capsule()
+                                .stroke(
+                                    isOn
+                                        ? BlixTheme.paperIvory.opacity(0.55)
+                                        : (isHovered ? BlixTheme.strongBorder : BlixTheme.subtleBorder),
+                                    lineWidth: 0.75
+                                )
+                        )
+
+                    Circle()
+                        .fill(isOn ? BlixTheme.paperBright : BlixTheme.silverInk.opacity(0.72))
+                        .frame(width: 12, height: 12)
+                        .padding(3)
+                }
+                .frame(width: 32, height: 18)
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .blixCursor(.pointingHand)
+            .onHover { hovering in
+                isHovered = hovering
+            }
+        }
+    }
+}
+
+// MARK: - Export Ticket Primitives
+
+private struct ExportTicketPlate<Content: View>: View {
+    let title: String
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Group {
+                if title.containsCJK {
+                    Text(title)
+                        .font(BlixType.caption.weight(.semibold))
+                        .tracking(0.5)
+                } else {
+                    Text(title)
+                        .blixEngraving(size: 10, tracking: 0.6, uppercase: true)
+                }
+            }
+            .foregroundStyle(BlixTheme.warmStone)
+            .padding(.horizontal, 4)
+
+            VStack(spacing: 0) {
+                content()
+            }
+            .background(BlixTheme.cardBg, in: RoundedRectangle(cornerRadius: BlixTheme.radiusPanel))
+            .overlay(
+                RoundedRectangle(cornerRadius: BlixTheme.radiusPanel)
+                    .stroke(BlixTheme.hairline, lineWidth: 0.75)
+            )
+        }
+    }
+}
+
+private struct ExportTicketRow<Control: View>: View {
+    let title: String
+    var subtitle: String? = nil
+    @ViewBuilder let control: () -> Control
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(BlixType.body)
+                    .foregroundStyle(BlixTheme.paperIvory.opacity(0.94))
+
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(BlixType.caption)
+                        .foregroundStyle(BlixTheme.warmStone)
+                        .lineSpacing(1.5)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            Spacer(minLength: 10)
+
+            control()
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+    }
+}
+
+private struct ExportTicketToggleRow: View {
+    let title: String
+    var subtitle: String? = nil
+    @Binding var isOn: Bool
+
+    var body: some View {
+        ExportTicketRow(title: title, subtitle: subtitle) {
+            PrintBenchToggle(isOn: $isOn, accessibilityLabel: title)
+        }
+    }
+}
+
+private struct ExportTicketDivider: View {
+    var body: some View {
+        BlixHairline()
+            .padding(.horizontal, 12)
+    }
+}
+
+private struct ExportIntField: View {
+    @Binding var value: Int
+    let unit: String
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 5) {
+            TextField("", value: $value, format: .number.grouping(.never))
+                .textFieldStyle(.plain)
+                .labelsHidden()
+                .blixEngraving(size: 11, tracking: 0.3)
+                .multilineTextAlignment(.trailing)
+                .foregroundStyle(BlixTheme.paperIvory)
+                .frame(width: 68)
+
+            Text(unit)
+                .blixEngraving(size: 10, tracking: 0.3)
+                .foregroundStyle(BlixTheme.warmStone)
+        }
+        .padding(.horizontal, 8)
+        .frame(height: BlixTheme.controlHeightCompact)
+        .background(BlixTheme.recessBg, in: RoundedRectangle(cornerRadius: BlixTheme.radiusControl))
+        .overlay(
+            RoundedRectangle(cornerRadius: BlixTheme.radiusControl)
+                .stroke(BlixTheme.subtleBorder, lineWidth: 0.75)
+        )
+    }
+}
+
+private struct ExportDoubleField: View {
+    @Binding var value: Double
+    let unit: String
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 5) {
+            TextField("", value: $value, format: .number.precision(.fractionLength(0...1)))
+                .textFieldStyle(.plain)
+                .labelsHidden()
+                .blixEngraving(size: 11, tracking: 0.3)
+                .multilineTextAlignment(.trailing)
+                .foregroundStyle(BlixTheme.paperIvory)
+                .frame(width: 60)
+
+            Text(unit)
+                .blixEngraving(size: 10, tracking: 0.3)
+                .foregroundStyle(BlixTheme.warmStone)
+        }
+        .padding(.horizontal, 8)
+        .frame(height: BlixTheme.controlHeightCompact)
+        .background(BlixTheme.recessBg, in: RoundedRectangle(cornerRadius: BlixTheme.radiusControl))
+        .overlay(
+            RoundedRectangle(cornerRadius: BlixTheme.radiusControl)
+                .stroke(BlixTheme.subtleBorder, lineWidth: 0.75)
+        )
     }
 }

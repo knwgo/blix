@@ -187,7 +187,8 @@ public final class JPEGExporter: @unchecked Sendable {
         destinationURL: URL,
         blindRecipe: BlindDevelopRecipe? = nil,
         grainPhysics: GrainPhysicsOptions = GrainPhysicsOptions(),
-        grainSeed: UInt32 = 0
+        grainSeed: UInt32 = 0,
+        editionNumber: Int? = nil
     ) throws -> (primaryURL: URL, companionURL: URL?) {
         let maxTargetEdge = Self.maxRequestedLongEdge(for: spec)
 
@@ -214,6 +215,24 @@ public final class JPEGExporter: @unchecked Sendable {
         if let recipe = blindRecipe {
             let stockName = lut?.title ?? CuratedFilmCatalog.stock(for: params.filmLUT.selectedPresetID)?.name
             let stamp = recipe.exifStamp(filmStockName: stockName)
+
+            var exifDict = (baseProperties[kCGImagePropertyExifDictionary] as? [CFString: Any]) ?? [:]
+            exifDict[kCGImagePropertyExifUserComment] = stamp
+            baseProperties[kCGImagePropertyExifDictionary] = exifDict
+
+            var tiffDict = (baseProperties[kCGImagePropertyTIFFDictionary] as? [CFString: Any]) ?? [:]
+            tiffDict[kCGImagePropertyTIFFImageDescription] = stamp
+            baseProperties[kCGImagePropertyTIFFDictionary] = tiffDict
+        } else if let ed = editionNumber, ed > 0 {
+            let stockName = lut?.title ?? CuratedFilmCatalog.stock(for: params.filmLUT.selectedPresetID)?.name
+            var fields: [String] = [
+                "BLIX LAB",
+                "Edition #\(String(format: "%04d", ed))"
+            ]
+            if let stock = stockName, !stock.isEmpty {
+                fields.append("Stock: \(stock)")
+            }
+            let stamp = fields.joined(separator: " | ")
 
             var exifDict = (baseProperties[kCGImagePropertyExifDictionary] as? [CFString: Any]) ?? [:]
             exifDict[kCGImagePropertyExifUserComment] = stamp
@@ -340,7 +359,8 @@ public final class JPEGExporter: @unchecked Sendable {
         renderEngine: RenderEngine,
         destinationURL: URL,
         blindRecipe: BlindDevelopRecipe? = nil,
-        grainPhysics: GrainPhysicsOptions = GrainPhysicsOptions()
+        grainPhysics: GrainPhysicsOptions = GrainPhysicsOptions(),
+        editionNumber: Int? = nil
     ) throws -> URL {
         return try autoreleasepool {
             let maxTargetEdge = Self.maxRequestedLongEdge(for: spec)
@@ -368,7 +388,8 @@ public final class JPEGExporter: @unchecked Sendable {
                 destinationURL: destinationURL,
                 blindRecipe: blindRecipe,
                 grainPhysics: grainPhysics,
-                grainSeed: RenderEngine.grainSeed(for: rawURL)
+                grainSeed: RenderEngine.grainSeed(for: rawURL),
+                editionNumber: editionNumber
             )
             return result.primaryURL
         }

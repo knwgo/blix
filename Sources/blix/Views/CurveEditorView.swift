@@ -11,10 +11,10 @@ enum CurveChannel: String, CaseIterable, Identifiable {
 
     var color: Color {
         switch self {
-        case .master: return BlixTheme.safelightAmber
-        case .red: return Color(red: 0.90, green: 0.34, blue: 0.30)
-        case .green: return Color(red: 0.36, green: 0.78, blue: 0.48)
-        case .blue: return Color(red: 0.34, green: 0.62, blue: 0.94)
+        case .master: return BlixTheme.paperIvory
+        case .red: return Color(red: 0.84, green: 0.35, blue: 0.33)
+        case .green: return Color(red: 0.35, green: 0.74, blue: 0.49)
+        case .blue: return Color(red: 0.38, green: 0.60, blue: 0.87)
         }
     }
 }
@@ -22,10 +22,17 @@ enum CurveChannel: String, CaseIterable, Identifiable {
 struct CurveEditorView: View {
     @Binding var curves: ToneCurves
     @ObservedObject var settings: AppSettings
+    var onEditingChanged: ((Bool) -> Void)? = nil
+    var onDiscreteEdit: (() -> Void)? = nil
+
     @State private var selectedChannel: CurveChannel = .master
     @State private var activePointID: UUID?
+    @State private var isDraggingCurve = false
 
-    private let size: CGFloat = 248
+    private static let linearPoints: [CurvePoint] = [
+        CurvePoint(x: 0, y: 0),
+        CurvePoint(x: 1, y: 1)
+    ]
 
     private var currentPoints: [CurvePoint] {
         switch selectedChannel {
@@ -34,6 +41,10 @@ struct CurveEditorView: View {
         case .green: return curves.green
         case .blue: return curves.blue
         }
+    }
+
+    private var isCurrentChannelModified: Bool {
+        currentPoints != Self.linearPoints
     }
 
     private func setPoints(_ newPoints: [CurvePoint]) {
@@ -61,124 +72,184 @@ struct CurveEditorView: View {
                 BlixPillButton(
                     settings.t(.reset),
                     style: .ghost,
+                    isDisabled: !isCurrentChannelModified,
                     compact: true
                 ) {
+                    guard isCurrentChannelModified else { return }
+                    onDiscreteEdit?()
                     setPoints([CurvePoint(x: 0, y: 0), CurvePoint(x: 1, y: 1)])
+                    BlixFeedback.shared.dialDetent()
                 }
             }
 
-            ZStack {
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(BlixTheme.recessBg)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8)
-                            .stroke(Color.white.opacity(0.05), lineWidth: 0.75)
-                    )
+            Color.clear
+                .aspectRatio(1, contentMode: .fit)
+                .frame(maxWidth: .infinity)
+                .overlay {
+                    GeometryReader { geo in
+                        let side = max(1, min(geo.size.width, geo.size.height))
 
-                Canvas { ctx, canvasSize in
-                    let w = canvasSize.width
-                    let h = canvasSize.height
+                        ZStack {
+                            // Flat recessed matte curve grid well (zero gradients)
+                            RoundedRectangle(cornerRadius: BlixTheme.radiusControl)
+                                .fill(BlixTheme.recessBg)
+                                .overlay(alignment: .top) {
+                                    Rectangle()
+                                        .fill(Color.black.opacity(0.45))
+                                        .frame(height: 1)
+                                        .padding(.horizontal, 1)
+                                        .allowsHitTesting(false)
+                                }
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: BlixTheme.radiusControl)
+                                        .stroke(BlixTheme.subtleBorder, lineWidth: 0.75)
+                                )
 
-                    // 4x4 grid
-                    var gridPath = Path()
-                    for i in 1...3 {
-                        let f = CGFloat(i) / 4.0
-                        gridPath.move(to: CGPoint(x: w * f, y: 0))
-                        gridPath.addLine(to: CGPoint(x: w * f, y: h))
-                        gridPath.move(to: CGPoint(x: 0, y: h * f))
-                        gridPath.addLine(to: CGPoint(x: w, y: h * f))
-                    }
-                    ctx.stroke(gridPath, with: .color(.white.opacity(0.045)), lineWidth: 0.75)
+                            Canvas { ctx, canvasSize in
+                                let w = canvasSize.width
+                                let h = canvasSize.height
 
-                    // Diagonal reference
-                    var diag = Path()
-                    diag.move(to: CGPoint(x: 0, y: h))
-                    diag.addLine(to: CGPoint(x: w, y: 0))
-                    ctx.stroke(diag, with: .color(.white.opacity(0.11)), style: StrokeStyle(lineWidth: 0.75, dash: [4, 4]))
+                                // Zone-System 4x4 grid (subtle quarter rules + crisper Zone V crosshair)
+                                var outerGrid = Path()
+                                for i in [1, 3] {
+                                    let f = CGFloat(i) / 4.0
+                                    outerGrid.move(to: CGPoint(x: w * f, y: 0))
+                                    outerGrid.addLine(to: CGPoint(x: w * f, y: h))
+                                    outerGrid.move(to: CGPoint(x: 0, y: h * f))
+                                    outerGrid.addLine(to: CGPoint(x: w, y: h * f))
+                                }
+                                ctx.stroke(outerGrid, with: .color(.white.opacity(0.05)), lineWidth: 0.75)
 
-                    // Spline curve
-                    let pts = currentPoints
-                    var curvePath = Path()
-                    let samples = 80
-                    for i in 0...samples {
-                        let x = Float(i) / Float(samples)
-                        let y = SplineCurve.evaluate(points: pts, at: x)
-                        let pt = CGPoint(x: CGFloat(x) * w, y: (1.0 - CGFloat(y)) * h)
-                        if i == 0 {
-                            curvePath.move(to: pt)
-                        } else {
-                            curvePath.addLine(to: pt)
-                        }
-                    }
-                    ctx.stroke(curvePath, with: .color(selectedChannel.color), lineWidth: 1.75)
+                                var centerGrid = Path()
+                                centerGrid.move(to: CGPoint(x: w * 0.5, y: 0))
+                                centerGrid.addLine(to: CGPoint(x: w * 0.5, y: h))
+                                centerGrid.move(to: CGPoint(x: 0, y: h * 0.5))
+                                centerGrid.addLine(to: CGPoint(x: w, y: h * 0.5))
+                                ctx.stroke(centerGrid, with: .color(.white.opacity(0.085)), lineWidth: 0.75)
 
-                    // Control points with subtle halo ring
-                    for p in pts {
-                        let cx = CGFloat(p.x) * w
-                        let cy = (1.0 - CGFloat(p.y)) * h
-                        let haloRect = CGRect(x: cx - 6, y: cy - 6, width: 12, height: 12)
-                        ctx.fill(Path(ellipseIn: haloRect), with: .color(selectedChannel.color.opacity(0.22)))
-                        let rect = CGRect(x: cx - 4, y: cy - 4, width: 8, height: 8)
-                        ctx.fill(Path(ellipseIn: rect), with: .color(selectedChannel.color))
-                        ctx.stroke(Path(ellipseIn: rect), with: .color(BlixTheme.paperIvory.opacity(0.85)), lineWidth: 1)
-                    }
-                }
-                .gesture(
-                    DragGesture(minimumDistance: 0)
-                        .onChanged { value in
-                            let nx = Float(max(0, min(1, value.location.x / size)))
-                            let ny = Float(max(0, min(1, 1.0 - value.location.y / size)))
-                            var pts = currentPoints
+                                // Engraved edge registration ticks along bottom & left axes
+                                var edgeTicks = Path()
+                                for i in 1...7 {
+                                    let f = CGFloat(i) / 8.0
+                                    let len: CGFloat = (i % 2 == 0) ? 4.0 : 2.0
+                                    edgeTicks.move(to: CGPoint(x: w * f, y: h))
+                                    edgeTicks.addLine(to: CGPoint(x: w * f, y: h - len))
+                                    edgeTicks.move(to: CGPoint(x: 0, y: h * f))
+                                    edgeTicks.addLine(to: CGPoint(x: len, y: h * f))
+                                }
+                                ctx.stroke(edgeTicks, with: .color(.white.opacity(0.10)), lineWidth: 0.75)
 
-                            if activePointID == nil {
-                                if let nearest = pts.min(by: {
-                                    hypot($0.x - nx, $0.y - ny) < hypot($1.x - nx, $1.y - ny)
-                                }), hypot(nearest.x - nx, nearest.y - ny) < 0.06 {
-                                    activePointID = nearest.id
-                                } else {
-                                    let newPt = CurvePoint(x: nx, y: ny)
-                                    pts.append(newPt)
-                                    activePointID = newPt.id
+                                // Clean diagonal identity reference line
+                                var diag = Path()
+                                diag.move(to: CGPoint(x: 0, y: h))
+                                diag.addLine(to: CGPoint(x: w, y: 0))
+                                ctx.stroke(diag, with: .color(.white.opacity(0.14)), style: StrokeStyle(lineWidth: 0.75, dash: [3, 3]))
+
+                                // Spline curve
+                                let pts = currentPoints
+                                var curvePath = Path()
+                                let samples = 80
+                                for i in 0...samples {
+                                    let x = Float(i) / Float(samples)
+                                    let y = SplineCurve.evaluate(points: pts, at: x)
+                                    let pt = CGPoint(x: CGFloat(x) * w, y: (1.0 - CGFloat(y)) * h)
+                                    if i == 0 {
+                                        curvePath.move(to: pt)
+                                    } else {
+                                        curvePath.addLine(to: pt)
+                                    }
+                                }
+                                ctx.stroke(curvePath, with: .color(selectedChannel.color), lineWidth: 1.5)
+
+                                // Precision ringed control points (6.5pt crisp ring, obsidian core, zero halo blob)
+                                for p in pts {
+                                    let cx = CGFloat(p.x) * w
+                                    let cy = (1.0 - CGFloat(p.y)) * h
+                                    let diameter: CGFloat = (activePointID == p.id) ? 7.5 : 6.5
+                                    let radius = diameter * 0.5
+                                    let rect = CGRect(x: cx - radius, y: cy - radius, width: diameter, height: diameter)
+                                    ctx.fill(Path(ellipseIn: rect), with: .color(BlixTheme.obsidianBg))
+                                    ctx.stroke(Path(ellipseIn: rect), with: .color(selectedChannel.color), lineWidth: 1.5)
                                 }
                             }
+                            .contentShape(Rectangle())
+                            .blixCursor(.crosshair)
+                            .gesture(
+                                DragGesture(minimumDistance: 0)
+                                    .onChanged { value in
+                                        if !isDraggingCurve {
+                                            isDraggingCurve = true
+                                            onEditingChanged?(true)
+                                        }
 
-                            if let id = activePointID, let idx = pts.firstIndex(where: { $0.id == id }) {
-                                let sorted = pts.sorted { $0.x < $1.x }
-                                let isFirst = sorted.first?.id == id
-                                let isLast = sorted.last?.id == id
-                                if isFirst {
-                                    pts[idx].x = min(0.95, nx)
-                                } else if isLast {
-                                    pts[idx].x = max(0.05, nx)
-                                } else {
-                                    pts[idx].x = nx
+                                        let nx = Float(max(0, min(1, value.location.x / side)))
+                                        let ny = Float(max(0, min(1, 1.0 - value.location.y / side)))
+                                        var pts = currentPoints
+
+                                        if activePointID == nil {
+                                            if let nearest = pts.min(by: {
+                                                hypot($0.x - nx, $0.y - ny) < hypot($1.x - nx, $1.y - ny)
+                                            }), hypot(nearest.x - nx, nearest.y - ny) < 0.06 {
+                                                activePointID = nearest.id
+                                            } else {
+                                                let newPt = CurvePoint(x: nx, y: ny)
+                                                pts.append(newPt)
+                                                activePointID = newPt.id
+                                            }
+                                        }
+
+                                        if let id = activePointID, let idx = pts.firstIndex(where: { $0.id == id }) {
+                                            let sorted = pts.sorted { $0.x < $1.x }
+                                            let isFirst = sorted.first?.id == id
+                                            let isLast = sorted.last?.id == id
+                                            if isFirst {
+                                                pts[idx].x = min(0.95, nx)
+                                            } else if isLast {
+                                                pts[idx].x = max(0.05, nx)
+                                            } else {
+                                                pts[idx].x = nx
+                                            }
+                                            pts[idx].y = ny
+                                            setPoints(pts)
+                                        }
+                                    }
+                                    .onEnded { _ in
+                                        activePointID = nil
+                                        if isDraggingCurve {
+                                            isDraggingCurve = false
+                                            onEditingChanged?(false)
+                                        }
+                                    }
+                            )
+                            .onTapGesture(count: 2) { location in
+                                let nx = Float(location.x / side)
+                                let ny = Float(1.0 - location.y / side)
+                                var pts = currentPoints.sorted { $0.x < $1.x }
+                                guard pts.count > 2 else { return }
+                                if let idx = pts.enumerated().dropFirst().dropLast().min(by: {
+                                    hypot($0.element.x - nx, $0.element.y - ny) < hypot($1.element.x - nx, $1.element.y - ny)
+                                })?.offset, hypot(pts[idx].x - nx, pts[idx].y - ny) < 0.08 {
+                                    onDiscreteEdit?()
+                                    pts.remove(at: idx)
+                                    setPoints(pts)
+                                    BlixFeedback.shared.dialDetent()
                                 }
-                                pts[idx].y = ny
-                                setPoints(pts)
                             }
                         }
-                        .onEnded { _ in
-                            activePointID = nil
-                        }
-                )
-                .onTapGesture(count: 2) { location in
-                    let nx = Float(location.x / size)
-                    let ny = Float(1.0 - location.y / size)
-                    var pts = currentPoints.sorted { $0.x < $1.x }
-                    guard pts.count > 2 else { return }
-                    if let idx = pts.enumerated().dropFirst().dropLast().min(by: {
-                        hypot($0.element.x - nx, $0.element.y - ny) < hypot($1.element.x - nx, $1.element.y - ny)
-                    })?.offset, hypot(pts[idx].x - nx, pts[idx].y - ny) < 0.08 {
-                        pts.remove(at: idx)
-                        setPoints(pts)
+                        .frame(width: side, height: side)
                     }
                 }
-            }
-            .frame(width: size, height: size)
 
             Text(settings.t(.curveHint))
-                .font(.caption2)
-                .foregroundStyle(BlixTheme.warmStone.opacity(0.8))
+                .font(BlixType.caption)
+                .foregroundStyle(BlixTheme.warmStone.opacity(0.85))
+        }
+        .onDisappear {
+            activePointID = nil
+            if isDraggingCurve {
+                isDraggingCurve = false
+                onEditingChanged?(false)
+            }
         }
     }
 }
