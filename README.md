@@ -80,6 +80,19 @@ curl -fsSL https://blixfilm.app/install.sh | bash
 
 ---
 
+### 银盐浸润（三段耦合乳剂与相纸光学）
+取代传统数码「清晰度」与高斯模糊，专为消解高像素无低通 CMOS 传感器的干涩 1 像素锐边与「颗粒浮于画面之上」的分离感而设计。单枚无级滑块驱动三段物理耦合管线，并按 35mm 画幅尺度锚定（从预览到 45MP 导出完全一致）：
+- **乳剂线性光学漫射（Frieser PSF）**：在线性光强空间模拟银盐乳剂直射核心与米氏散射拖尾，让雪面、瓷釉等高光柔和漫入邻近暗缝，全程零白边光晕与反相断层；
+- **银盐晶粒咬边融合**：与静止银盐晶格锁相联动，将生硬的数码细毛与轮廓随机打散为多像素染料云，让边缘与银盐颗粒真正融为一体；
+- **晶粒柔化与相纸漫反射**：柔化晶粒多边形硬角，并以 Yule-Nielsen 反射相纸模型还原暗部染料在纸基纤维中的微漫射；全部 70 款胶片均按官方技术手册的工艺层级、ISO 与晶体形态预设独立默认值（Blix 中性卷 `0%`，经典乳剂 `6%–44%`）。
+
+<p align="center">
+  <img src="docs/screenshots/silver-diffusion.jpg" width="820" alt="银盐浸润前后对比：晶粒咬边融合、乳剂线性漫射与零光晕经典锐度" /><br />
+  <sub>Nikon Z7 II 45MP RAW 实机局部对照 · 关闭 (0%) 与银盐浸润 (25%) · Fuji Superia 1600 / Fuji Eterna Vivid 500T / Kodak Vericolor III 160</sub>
+</p>
+
+---
+
 ### 模拟真实冲印与物理暗房显影盘
 导出时可开启<strong>「模拟真实冲印」</strong>——无实时预览，且每一次冲印都不可复刻。导出瞬间会随机结合物理漏光、微尘、微纤维、显影不均与过片划痕，并为每张成片写入专属冲印编号与 EXIF 记录。
 
@@ -98,8 +111,8 @@ curl -fsSL https://blixfilm.app/install.sh | bash
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/sample-print.jpg" width="820" alt="Blix 冲印样片 Edition #0058" /><br />
-  <sub>冲印样片 · Nikon Z7 II RAW · Kodak Portra 800 · Edition #0058（后盖密封条漏光 · 过片拖影）</sub>
+  <img src="docs/screenshots/sample-print.jpg" width="820" alt="Blix 冲印样片 Edition #0077" /><br />
+  <sub>冲印样片 · Nikon Z7 II RAW · Kodak Portra 800 · Edition #0077（后盖密封条漏光 · 微尘）</sub>
 </p>
 
 ---
