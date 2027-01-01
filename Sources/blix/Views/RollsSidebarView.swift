@@ -37,8 +37,7 @@ struct RollsSidebarView: View {
                     Button(settings.t(.openFolder)) { viewModel.openFolderDialog() }
                     Button(settings.t(.openRAW)) { viewModel.openRAWFilesDialog() }
                 } label: {
-                    Image(systemName: "plus")
-                        .font(BlixType.caption.weight(.semibold))
+                    BlixIconView(icon: .plus, size: 12, weight: .semibold)
                         .foregroundStyle(BlixTheme.paperIvory)
                         .frame(width: BlixTheme.controlHeightCompact, height: BlixTheme.controlHeightCompact)
                         .background(
@@ -127,8 +126,7 @@ struct RollsSidebarView: View {
                 viewModel.openFolderDialog()
             } label: {
                 HStack(spacing: 6) {
-                    Image(systemName: "folder.badge.plus")
-                        .font(BlixType.bodySmall.weight(.medium))
+                    BlixIconView(icon: .folderAdd, size: 13, weight: .medium)
                     Text(settings.t(.addRoll))
                         .font(BlixType.bodySmall.weight(.medium))
                         .lineLimit(1)
@@ -220,8 +218,7 @@ private struct RollSidebarRow: View {
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 5) {
                             if !isAvailable {
-                                Image(systemName: "exclamationmark.triangle.fill")
-                                    .font(BlixType.caption)
+                                BlixIconView(icon: .warningTriangle, size: 11, isActive: true)
                                     .foregroundStyle(BlixTheme.safelightCrimson)
                             }
                             Text(roll.title)

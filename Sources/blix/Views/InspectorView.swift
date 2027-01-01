@@ -10,13 +10,13 @@ enum DarkroomStage: Int, CaseIterable, Identifiable {
 
     var id: Int { rawValue }
 
-    var icon: String {
+    var icon: BlixIcon {
         switch self {
-        case .emulsion: return "film"
-        case .tone: return "dial.medium"
-        case .color: return "paintpalette"
-        case .optics: return "camera.aperture"
-        case .easel: return "crop.rotate"
+        case .emulsion: return .stageFilm
+        case .tone: return .stageTone
+        case .color: return .stageColor
+        case .optics: return .stageOptics
+        case .easel: return .stageEasel
         }
     }
 
@@ -162,7 +162,7 @@ struct InspectorView: View {
                     ModeDialItem(
                         id: stage,
                         title: stage.title(settings: settings),
-                        systemImage: stage.icon
+                        icon: stage.icon
                     )
                 },
                 style: .inspector
@@ -261,7 +261,12 @@ struct InspectorView: View {
                 selection: $viewModel.filmShelfFilter,
                 options: [
                     BlixSegmentOption(value: FilmShelfFilter.all, title: settings.t(.haldCategoryAll)),
-                    BlixSegmentOption(value: FilmShelfFilter.favorites, title: "★ \(settings.t(.favoritesFilter))"),
+                    BlixSegmentOption(
+                        value: FilmShelfFilter.favorites,
+                        title: settings.t(.favoritesFilter),
+                        icon: .star,
+                        activeIcon: .starFilled
+                    ),
                     BlixSegmentOption(value: FilmShelfFilter.color, title: settings.t(.haldCategoryColor)),
                     BlixSegmentOption(value: FilmShelfFilter.bw, title: settings.t(.haldCategoryBW))
                 ],
@@ -433,7 +438,6 @@ struct InspectorView: View {
                                 defaultValue: 1.0,
                                 format: "%.0f%%",
                                 multiplier: 100,
-                                icon: "drop.halffull",
                                 visual: .standard,
                                 onEditingChanged: { viewModel.recordContinuousEditChanged($0) }
                             )
@@ -444,7 +448,7 @@ struct InspectorView: View {
                                 Spacer()
                                 BlixPillButton(
                                     settings.t(.resetStockRecipe),
-                                    icon: "arrow.counterclockwise",
+                                    icon: .reset,
                                     style: .ghost,
                                     compact: true
                                 ) {
@@ -492,7 +496,6 @@ struct InspectorView: View {
                     range: -4...4,
                     defaultValue: 0,
                     format: "%+.2f EV",
-                    icon: "plusminus.circle",
                     visual: .exposureDial,
                     onEditingChanged: { viewModel.recordContinuousEditChanged($0) }
                 )
@@ -502,7 +505,6 @@ struct InspectorView: View {
                     range: -1...1,
                     defaultValue: 0,
                     format: "%+.2f",
-                    icon: "circle.lefthalf.filled",
                     visual: .contrast,
                     onEditingChanged: { viewModel.recordContinuousEditChanged($0) }
                 )
@@ -512,7 +514,6 @@ struct InspectorView: View {
                     range: -1...1,
                     defaultValue: 0,
                     format: "%+.2f",
-                    icon: "sun.max",
                     visual: .highlights,
                     onEditingChanged: { viewModel.recordContinuousEditChanged($0) }
                 )
@@ -522,7 +523,6 @@ struct InspectorView: View {
                     range: -1...1,
                     defaultValue: 0,
                     format: "%+.2f",
-                    icon: "circle.bottomhalf.filled",
                     visual: .shadows,
                     onEditingChanged: { viewModel.recordContinuousEditChanged($0) }
                 )
@@ -537,7 +537,6 @@ struct InspectorView: View {
                     defaultValue: 0,
                     format: "%.0f%%",
                     multiplier: 100,
-                    icon: "aqi.low",
                     visual: .shadowLift,
                     onEditingChanged: { viewModel.recordContinuousEditChanged($0) }
                 )
@@ -548,7 +547,6 @@ struct InspectorView: View {
                     defaultValue: 0,
                     format: "%.0f%%",
                     multiplier: 100,
-                    icon: "smoke",
                     visual: .filmFade,
                     onEditingChanged: { viewModel.recordContinuousEditChanged($0) }
                 )
@@ -652,7 +650,6 @@ struct InspectorView: View {
                         format: "%+.2f",
                         accentColor: Color(red: 0.95, green: 0.74, blue: 0.28),
                         negativeAccentColor: Color(red: 0.38, green: 0.64, blue: 0.96),
-                        icon: "thermometer.medium",
                         onEditingChanged: { viewModel.recordContinuousEditChanged($0) }
                     )
                     BlixSlider(
@@ -663,7 +660,6 @@ struct InspectorView: View {
                         format: "%+.2f",
                         accentColor: Color(red: 0.88, green: 0.36, blue: 0.74),
                         negativeAccentColor: Color(red: 0.34, green: 0.82, blue: 0.48),
-                        icon: "drop",
                         onEditingChanged: { viewModel.recordContinuousEditChanged($0) }
                     )
                 }
@@ -677,7 +673,6 @@ struct InspectorView: View {
                     range: -1...1,
                     defaultValue: 0,
                     format: "%+.2f",
-                    icon: "dial.low",
                     visual: .saturation,
                     onEditingChanged: { viewModel.recordContinuousEditChanged($0) }
                 )
@@ -809,7 +804,6 @@ struct InspectorView: View {
                     defaultValue: recipe.lensCharacter,
                     format: "%.0f%%",
                     multiplier: 100,
-                    icon: "camera.aperture",
                     visual: .lensVignette,
                     onEditingChanged: { viewModel.recordContinuousEditChanged($0) }
                 )
@@ -820,7 +814,6 @@ struct InspectorView: View {
                     defaultValue: recipe.vignette,
                     format: "%.0f%%",
                     multiplier: 100,
-                    icon: "circle.dashed",
                     visual: .lensVignette,
                     onEditingChanged: { viewModel.recordContinuousEditChanged($0) }
                 )
@@ -832,7 +825,6 @@ struct InspectorView: View {
                     defaultValue: recipe.halation.intensity,
                     format: "%.0f%%",
                     multiplier: 100,
-                    icon: "sparkle",
                     visual: .halation,
                     onEditingChanged: { viewModel.recordContinuousEditChanged($0) }
                 )
@@ -895,7 +887,6 @@ struct InspectorView: View {
                     defaultValue: recipe.mist,
                     format: "%.0f%%",
                     multiplier: 100,
-                    icon: "sun.haze",
                     visual: .blackMist,
                     onEditingChanged: { viewModel.recordContinuousEditChanged($0) }
                 )
@@ -910,7 +901,6 @@ struct InspectorView: View {
                     defaultValue: recipe.silverDiffusion,
                     format: "%.0f%%",
                     multiplier: 100,
-                    icon: "aqi.medium",
                     visual: .microContrast,
                     onEditingChanged: { viewModel.recordContinuousEditChanged($0) }
                 )
@@ -969,7 +959,6 @@ struct InspectorView: View {
                         defaultValue: grainDefaults.intensity,
                         format: "%.0f%%",
                         multiplier: 100,
-                        icon: "circle.dotted",
                         visual: .silverGrain,
                         onEditingChanged: { viewModel.recordContinuousEditChanged($0) }
                     )
@@ -981,8 +970,7 @@ struct InspectorView: View {
                         BlixFeedback.shared.dialDetent()
                     } label: {
                         HStack(spacing: 6) {
-                            Image(systemName: "chevron.right")
-                                .font(BlixType.caption.weight(.semibold))
+                            BlixIconView(icon: .chevronRight, size: 10, weight: .semibold)
                                 .foregroundStyle(
                                     isHoveringGrainFineTune
                                         ? BlixTheme.paperIvory
@@ -1116,23 +1104,23 @@ struct InspectorView: View {
             HStack(spacing: 8) {
                 BlixPillButton(
                     settings.t(.rotateCCW),
-                    icon: "rotate.left",
+                    icon: .rotateLeft,
                     style: .subtle,
-                    compact: true
+                    compact: true,
+                    expandWidth: true
                 ) {
                     viewModel.rotate90(clockwise: false)
                 }
-                .frame(maxWidth: .infinity)
 
                 BlixPillButton(
                     settings.t(.rotateCW),
-                    icon: "rotate.right",
+                    icon: .rotateRight,
                     style: .subtle,
-                    compact: true
+                    compact: true,
+                    expandWidth: true
                 ) {
                     viewModel.rotate90(clockwise: true)
                 }
-                .frame(maxWidth: .infinity)
             }
 
             BlixSlider(
@@ -1141,7 +1129,6 @@ struct InspectorView: View {
                 range: -45...45,
                 defaultValue: 0,
                 format: "%+.1f°",
-                icon: "level",
                 visual: .straightenDial,
                 onEditingChanged: { editing in
                     viewModel.isStraightening = editing
@@ -1189,7 +1176,7 @@ struct InspectorView: View {
                 // Restrained ivory active pill (never vermilion — sole Red Dot CTA stays ShutterButton)
                 BlixPillButton(
                     viewModel.isCropping ? settings.t(.doneCrop) : settings.t(.cropFrame),
-                    icon: "crop",
+                    icon: .crop,
                     style: .subtle,
                     isActive: viewModel.isCropping,
                     compact: true
@@ -1366,8 +1353,7 @@ private struct LoadedFilmWindow: View {
 
                         Spacer(minLength: 4)
 
-                        Image(systemName: "film")
-                            .font(BlixType.caption)
+                        BlixIconView(icon: .stageFilm, size: 12)
                             .foregroundStyle(BlixTheme.mutedStone)
                             .padding(.trailing, 8)
                     }
@@ -1503,8 +1489,7 @@ private struct AspectRatioPopoverView: View {
                     }
                 } label: {
                     HStack(spacing: 6) {
-                        Image(systemName: "plus")
-                            .font(BlixType.caption.weight(.semibold))
+                        BlixIconView(icon: .plus, size: 11, weight: .semibold)
                             .foregroundStyle(BlixTheme.paperIvory)
                         Text(settings.t(.addCustomAspect))
                             .font(BlixType.bodySmall.weight(.medium))
@@ -1723,8 +1708,7 @@ private struct AspectRatioOptionRow: View {
                     Spacer(minLength: 4)
 
                     if isSelected {
-                        Image(systemName: "checkmark")
-                            .font(BlixType.caption.weight(.semibold))
+                        BlixIconView(icon: .checkmark, size: 11, weight: .semibold)
                             .foregroundStyle(BlixTheme.paperIvory)
                     }
                 }
@@ -1738,8 +1722,7 @@ private struct AspectRatioOptionRow: View {
 
             if let onDelete {
                 Button(action: onDelete) {
-                    Image(systemName: "xmark")
-                        .font(BlixType.caption.weight(.semibold))
+                    BlixIconView(icon: .close, size: 11, weight: .semibold)
                         .foregroundStyle(
                             isDeleteHovered
                                 ? BlixTheme.safelightCrimson
@@ -1879,8 +1862,7 @@ private struct FilmBoxCard: View {
 
             if let fav = isFavorite, let toggleFav = onToggleFavorite {
                 Button(action: toggleFav) {
-                    Image(systemName: fav ? "star.fill" : "star")
-                        .font(BlixType.caption)
+                    BlixIconView(icon: fav ? .starFilled : .star, size: 11)
                         .foregroundStyle(
                             fav
                                 ? BlixTheme.rebateInk

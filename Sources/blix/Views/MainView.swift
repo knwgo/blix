@@ -3,13 +3,6 @@ import AppKit
 import UniformTypeIdentifiers
 import BlixCore
 
-private struct MainWindowWidthPreferenceKey: PreferenceKey {
-    static let defaultValue: CGFloat = 1440
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = nextValue()
-    }
-}
-
 struct MainView: View {
     @ObservedObject var viewModel: EditorViewModel
     @ObservedObject var settings: AppSettings
@@ -28,8 +21,12 @@ struct MainView: View {
     @State private var transitionFadeTask: Task<Void, Never>?
     @State private var darkroomKeyUpMonitor: Any?
 
-    private var isCompactWidth: Bool {
-        windowWidth < 1240
+    private var isTightSpacingWidth: Bool {
+        windowWidth < 1200
+    }
+
+    private var isCompactIconOnlyWidth: Bool {
+        windowWidth < 960
     }
 
     private var isCurrentEventKeyRepeat: Bool {
@@ -86,14 +83,19 @@ struct MainView: View {
         .background(BlixTheme.obsidianBg)
         .background(
             GeometryReader { geo in
-                Color.clear.preference(key: MainWindowWidthPreferenceKey.self, value: geo.size.width)
+                Color.clear
+                    .onAppear {
+                        if abs(windowWidth - geo.size.width) > 0.5 {
+                            windowWidth = geo.size.width
+                        }
+                    }
+                    .onChange(of: geo.size.width) { _, newWidth in
+                        if abs(windowWidth - newWidth) > 0.5 {
+                            windowWidth = newWidth
+                        }
+                    }
             }
         )
-        .onPreferenceChange(MainWindowWidthPreferenceKey.self) { width in
-            if abs(windowWidth - width) > 0.5 {
-                windowWidth = width
-            }
-        }
         .ignoresSafeArea(.container, edges: .top)
         .onChange(of: viewModel.workspaceMode) { oldMode, newMode in
             viewModel.showShortcutsPopover = false
@@ -212,7 +214,7 @@ struct MainView: View {
     }
 
     private var topBar: some View {
-        HStack(alignment: .center, spacing: isCompactWidth ? 8 : 12) {
+        HStack(alignment: .center, spacing: isTightSpacingWidth ? 8 : 12) {
             // Top-Plate Nameplate: preserved canister mark + engraved uppercase BLIX
             HStack(alignment: .center, spacing: 7) {
                 if let icon = Self.appIconImage {
@@ -221,8 +223,7 @@ struct MainView: View {
                         .aspectRatio(contentMode: .fit)
                         .frame(width: 18, height: 18)
                 } else {
-                    Image(systemName: "film.stack")
-                        .font(BlixType.body)
+                    BlixIconView(icon: .stageFilm, size: 15)
                         .foregroundStyle(BlixTheme.silverInk)
                 }
                 Text("BLIX")
@@ -240,25 +241,25 @@ struct MainView: View {
                         ModeDialItem(
                             id: WorkspaceMode.contactSheet,
                             title: settings.t(.contactSheet),
-                            systemImage: "light.panel"
+                            icon: .lightTable
                         ),
                         ModeDialItem(
                             id: WorkspaceMode.darkroom,
                             title: settings.t(.darkroom),
-                            systemImage: "camera.filters"
+                            icon: .darkroom
                         )
                     ],
-                    compactIconOnly: isCompactWidth,
+                    compactIconOnly: isCompactIconOnlyWidth,
                     style: .topBar
                 )
                 .accessibilityLabel(settings.t(.modeDialWorkspaceLabel))
 
-                // Fixed-position compact film-reminder capsule visible in BOTH Light Table & Darkroom
+                // Fixed-position compact film-reminder chip visible in BOTH Light Table & Darkroom
                 if let roll = viewModel.activeRoll {
                     TopBarFilmReminderCapsule(
                         title: roll.title,
                         isOffline: !roll.isAvailable,
-                        maxWidth: isCompactWidth ? 116 : 168,
+                        maxWidth: isTightSpacingWidth ? 120 : 168,
                         helpText: viewModel.workspaceMode == .darkroom
                             ? settings.t(.contactSheet)
                             : settings.t(.toggleSidebar)
@@ -278,12 +279,12 @@ struct MainView: View {
 
             Spacer(minLength: 8)
 
-            HStack(spacing: isCompactWidth ? 6 : 8) {
+            HStack(spacing: isTightSpacingWidth ? 6 : 8) {
                 if viewModel.workspaceMode == .darkroom && viewModel.metadata != nil {
                     HStack(spacing: 4) {
                         BlixPillButton(
                             nil,
-                            icon: "arrow.uturn.backward",
+                            icon: .undo,
                             style: .ghost,
                             isDisabled: !viewModel.canUndoDarkroomEdit,
                             compact: true
@@ -295,7 +296,7 @@ struct MainView: View {
 
                         BlixPillButton(
                             nil,
-                            icon: "arrow.uturn.forward",
+                            icon: .redo,
                             style: .ghost,
                             isDisabled: !viewModel.canRedoDarkroomEdit,
                             compact: true
@@ -310,8 +311,8 @@ struct MainView: View {
                         .frame(height: 14)
 
                     BlixPillButton(
-                        isCompactWidth ? nil : (viewModel.showBefore ? settings.t(.before) : settings.t(.after)),
-                        icon: "eye",
+                        isCompactIconOnlyWidth ? nil : (viewModel.showBefore ? settings.t(.before) : settings.t(.after)),
+                        icon: .beforeAfter,
                         style: .subtle,
                         isActive: viewModel.showBefore,
                         compact: true
@@ -321,8 +322,8 @@ struct MainView: View {
                     .help("\(settings.t(.before)) / \(settings.t(.after)) (\\)")
 
                     BlixPillButton(
-                        isCompactWidth ? nil : settings.t(.reset),
-                        icon: "arrow.counterclockwise",
+                        isCompactIconOnlyWidth ? nil : settings.t(.reset),
+                        icon: .reset,
                         style: .ghost,
                         compact: true
                     ) {
@@ -337,7 +338,7 @@ struct MainView: View {
                 if !viewModel.libraryItems.isEmpty {
                     BlixPillButton(
                         nil,
-                        icon: "keyboard",
+                        icon: .shortcuts,
                         style: .ghost,
                         isActive: viewModel.showShortcutsPopover,
                         compact: true,
@@ -353,7 +354,7 @@ struct MainView: View {
 
                 BlixPillButton(
                     nil,
-                    icon: "gearshape",
+                    icon: .settings,
                     style: .ghost,
                     compact: true
                 ) {
@@ -588,117 +589,140 @@ struct MainView: View {
 
     // MARK: - Darkroom Bottom Status Bar (Fixed Height, Lens-Barrel Engraving, Sole Vermilion ShutterButton)
 
-    private var darkroomBottomStatusBar: some View {
-        HStack(alignment: .center, spacing: 10) {
-            if let meta = viewModel.activeDarkroomMetadata {
-                HStack(alignment: .center, spacing: 6) {
-                    Image(systemName: "camera.aperture")
-                        .font(BlixType.caption)
-                        .foregroundStyle(BlixTheme.mutedStone)
-                        .frame(height: 16)
-                    Text(meta.summaryLine)
-                        .blixEngraving(size: 10, tracking: 0.35)
-                        .foregroundStyle(BlixTheme.warmStone)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                }
-                .layoutPriority(0)
-            }
-
-            Spacer(minLength: 8)
-
-            HStack(alignment: .center, spacing: 10) {
-                if let item = viewModel.selectedLibraryItem {
-                    HStack(alignment: .center, spacing: 8) {
-                        Button {
-                            viewModel.setFlag(item.flag == .picked ? .unflagged : .picked)
-                        } label: {
-                            Image(systemName: "flag.fill")
-                                .font(BlixType.caption)
-                                .foregroundStyle(item.flag == .picked ? BlixTheme.pickEmerald : BlixTheme.mutedStone)
-                                .frame(width: 14, height: 16)
-                        }
-                        .buttonStyle(.plain)
-                        .blixCursor(.pointingHand)
-                        .help(settings.t(.pickAction))
-
-                        Button {
-                            viewModel.setFlag(item.flag == .rejected ? .unflagged : .rejected)
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(BlixType.caption)
-                                .foregroundStyle(item.flag == .rejected ? BlixTheme.safelightCrimson : BlixTheme.mutedStone)
-                                .frame(width: 14, height: 16)
-                        }
-                        .buttonStyle(.plain)
-                        .blixCursor(.pointingHand)
-                        .help(settings.t(.rejectAction))
-
-                        HStack(alignment: .center, spacing: 2.5) {
-                            ForEach(1...5, id: \.self) { star in
-                                Image(systemName: star <= item.rating ? "star.fill" : "star")
-                                    .font(BlixType.caption)
-                                    .foregroundStyle(star <= item.rating ? BlixTheme.rebateInk : BlixTheme.mutedStone)
-                                    .frame(height: 16)
-                                    .onTapGesture {
-                                        viewModel.setRating(item.rating == star ? 0 : star)
-                                    }
-                                    .blixCursor(.pointingHand)
-                            }
-                        }
-                    }
-                }
-
-                if let lut = viewModel.activeLUT {
-                    if viewModel.selectedLibraryItem != nil {
-                        BlixHairline(axis: .vertical)
-                            .frame(height: 12)
-                    }
-
-                    HStack(alignment: .center, spacing: 5) {
-                        RoundedRectangle(cornerRadius: 1)
-                            .fill(BlixTheme.silverInk.opacity(0.75))
-                            .frame(width: 4, height: 4)
-                        Group {
-                            if lut.title.containsCJK {
-                                Text(lut.title)
-                                    .font(BlixType.caption.weight(.semibold))
-                            } else {
-                                Text(lut.title)
-                                    .blixEngraving(size: 10, tracking: 0.4)
-                            }
-                        }
-                        .foregroundStyle(BlixTheme.paperIvory)
-                        .lineLimit(1)
-                    }
-                    .frame(maxWidth: isCompactWidth ? 128 : 188, minHeight: 16, alignment: .leading)
-                }
-
-                if viewModel.activeDarkroomMetadata != nil || viewModel.metadata != nil {
-                    BlixHairline(axis: .vertical)
-                        .frame(height: 12)
-
-                    inlineZoomControls
-
-                    BlixHairline(axis: .vertical)
-                        .frame(height: 12)
-
-                    // Sole vermilion element in Darkroom
-                    ShutterButton(
-                        title: settings.t(.printAction),
-                        systemImage: "photo.artframe",
-                        sound: .shutterRelease,
-                        isDisabled: viewModel.metadata == nil,
-                        compact: true
-                    ) {
-                        viewModel.showExportSheet = true
-                    }
-                    .help(settings.t(.shutterPrintTooltip))
-                }
-            }
-            .layoutPriority(1)
+    private func formattedDarkroomEXIF(_ meta: RAWMetadata, barWidth: CGFloat) -> String {
+        guard barWidth < 1200 else {
+            return meta.summaryLine
         }
-        .padding(.horizontal, 14)
+        var parts: [String] = []
+        if let model = meta.cameraModel { parts.append(model) }
+        if let fl = meta.focalLength { parts.append("\(Int(fl.rounded()))mm") }
+        if let ap = meta.aperture { parts.append(String(format: "f/%.1f", ap)) }
+        if let ss = meta.formattedShutterSpeed { parts.append(ss) }
+        if let iso = meta.iso { parts.append("ISO \(iso)") }
+        if barWidth >= 1120 || parts.isEmpty {
+            parts.append("\(meta.width)×\(meta.height)")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private var darkroomBottomStatusBar: some View {
+        GeometryReader { geo in
+            let barWidth = geo.size.width
+            let isTightBottomBar = barWidth < 1200
+            let clusterSpacing: CGFloat = isTightBottomBar ? 6 : 10
+
+            HStack(alignment: .center, spacing: clusterSpacing) {
+                if let meta = viewModel.activeDarkroomMetadata {
+                    HStack(alignment: .center, spacing: 6) {
+                        BlixIconView(icon: .cameraBody, size: 12)
+                            .foregroundStyle(BlixTheme.mutedStone)
+                        Text(formattedDarkroomEXIF(meta, barWidth: barWidth))
+                            .blixEngraving(size: 10, tracking: 0.35)
+                            .foregroundStyle(BlixTheme.warmStone)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    .layoutPriority(0)
+                }
+
+                Spacer(minLength: 8)
+
+                HStack(alignment: .center, spacing: clusterSpacing) {
+                    if let item = viewModel.selectedLibraryItem {
+                        if viewModel.activeDarkroomMetadata != nil {
+                            BlixHairline(axis: .vertical)
+                                .frame(height: 14)
+                        }
+
+                        HStack(alignment: .center, spacing: isTightBottomBar ? 4 : 6) {
+                            HStack(alignment: .center, spacing: 3) {
+                                DarkroomFlagIconButton(
+                                    idleIcon: .pick,
+                                    activeIcon: .pickFilled,
+                                    isActive: item.flag == .picked,
+                                    activeColor: BlixTheme.pickEmerald,
+                                    helpText: settings.t(.pickAction),
+                                    accessibilityLabel: settings.t(.pickAction)
+                                ) {
+                                    viewModel.setFlag(item.flag == .picked ? .unflagged : .picked)
+                                }
+
+                                DarkroomFlagIconButton(
+                                    idleIcon: .reject,
+                                    activeIcon: .rejectFilled,
+                                    isActive: item.flag == .rejected,
+                                    activeColor: BlixTheme.safelightCrimson,
+                                    helpText: settings.t(.rejectAction),
+                                    accessibilityLabel: settings.t(.rejectAction)
+                                ) {
+                                    viewModel.setFlag(item.flag == .rejected ? .unflagged : .rejected)
+                                }
+                            }
+
+                            DarkroomStarRatingControl(
+                                rating: item.rating,
+                                starWidth: isTightBottomBar ? 16 : 18
+                            ) { newRating in
+                                viewModel.setRating(newRating)
+                            }
+                        }
+                    }
+
+                    if let lut = viewModel.activeLUT {
+                        if viewModel.selectedLibraryItem != nil {
+                            BlixHairline(axis: .vertical)
+                                .frame(height: 14)
+                        }
+
+                        MaxWidthHuggingLayout(maxWidth: isTightBottomBar ? 136 : 188) {
+                            HStack(alignment: .center, spacing: 5) {
+                                RoundedRectangle(cornerRadius: 1)
+                                    .fill(BlixTheme.silverInk.opacity(0.75))
+                                    .frame(width: 4, height: 4)
+                                Group {
+                                    if lut.title.containsCJK {
+                                        Text(lut.title)
+                                            .font(BlixType.caption.weight(.semibold))
+                                    } else {
+                                        Text(lut.title)
+                                            .blixEngraving(size: 10, tracking: 0.4)
+                                    }
+                                }
+                                .foregroundStyle(BlixTheme.paperIvory)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            }
+                            .frame(minHeight: 16, alignment: .leading)
+                        }
+                    }
+
+                    if viewModel.activeDarkroomMetadata != nil || viewModel.metadata != nil {
+                        BlixHairline(axis: .vertical)
+                            .frame(height: 14)
+
+                        inlineZoomControls
+
+                        BlixHairline(axis: .vertical)
+                            .frame(height: 14)
+
+                        // Sole vermilion element in Darkroom
+                        ShutterButton(
+                            title: settings.t(.printAction),
+                            icon: .printFiber,
+                            sound: .shutterRelease,
+                            isDisabled: viewModel.metadata == nil,
+                            compact: true
+                        ) {
+                            viewModel.showExportSheet = true
+                        }
+                        .help(settings.t(.shutterPrintTooltip))
+                    }
+                }
+                .layoutPriority(1)
+            }
+            .padding(.horizontal, 14)
+            .frame(width: barWidth, height: 36)
+        }
         .frame(height: 36)
         .blixTopPlate()
     }
@@ -768,7 +792,7 @@ struct MainView: View {
                     HStack(spacing: 12) {
                         ShutterButton(
                             title: settings.t(.emptyLoadFirstRollBtn),
-                            systemImage: "folder.badge.plus",
+                            icon: .folderAdd,
                             shortcutHint: "⇧⌘O",
                             sound: .leverWind
                         ) {
@@ -777,7 +801,7 @@ struct MainView: View {
 
                         BlixPillButton(
                             settings.t(.openSingleRAWBtn),
-                            icon: "photo",
+                            icon: .photoPlaceholder,
                             style: .subtle
                         ) {
                             BlixFeedback.shared.play(.loupeClick)
@@ -873,24 +897,21 @@ struct MainView: View {
         let isHQAvailable = viewModel.isFullResReady && viewModel.fullResOutputTexture != nil
 
         return HStack(alignment: .center, spacing: 6) {
-            TelemetryLoupeButton(
-                label: viewModel.loupeMagnification.label,
+            BlixLoupeToggleButton(
+                magnification: viewModel.loupeMagnification,
                 isActive: viewModel.isOpticalLoupeActive && !viewModel.isCropping,
                 isDisabled: viewModel.isCropping,
-                helpText: settings.t(.opticalLoupeHint)
-            ) {
-                viewModel.toggleOpticalLoupe()
-            }
-            .contextMenu {
-                ForEach(LoupeMagnification.allCases) { mag in
-                    Button(mag.label) {
-                        viewModel.loupeMagnification = mag
-                        if !viewModel.isCropping {
-                            viewModel.isOpticalLoupeActive = true
-                        }
+                helpText: settings.t(.opticalLoupeHint),
+                onToggle: {
+                    viewModel.toggleOpticalLoupe()
+                },
+                onSelectMagnification: { mag in
+                    viewModel.loupeMagnification = mag
+                    if !viewModel.isCropping {
+                        viewModel.isOpticalLoupeActive = true
                     }
                 }
-            }
+            )
 
             // Fixed-width zoom indicator slot (sized for "1200%" in Courier-Bold)
             Button {
@@ -909,7 +930,7 @@ struct MainView: View {
             .buttonStyle(.plain)
             .disabled(!isZoomed)
             .blixCursor(.pointingHand, isEnabled: isZoomed)
-            .frame(width: 50, height: 20, alignment: .center)
+            .frame(width: 50, height: 24, alignment: .center)
             .help(settings.t(.zoomReset))
 
             // Fixed-size HQ badge / upgrading spinner slot (dimmed rather than removed during Crop)
@@ -928,7 +949,7 @@ struct MainView: View {
                     .opacity(isHQAvailable ? (viewModel.isCropping ? 0.35 : 1.0) : 0.0)
                 }
             }
-            .frame(width: 32, height: 20, alignment: .center)
+            .frame(width: 32, height: 24, alignment: .center)
         }
     }
 
@@ -1145,7 +1166,27 @@ private struct WindowTitlebarInteractionView: NSViewRepresentable {
     }
 }
 
-// MARK: - Top-Bar Fixed Film Reminder Capsule (§3.1)
+// MARK: - Top-Bar Content-Hugging Film Reminder Chip (§3.1)
+
+/// Caps child width at `maxWidth` without stretching narrow content to fill `maxWidth`.
+private struct MaxWidthHuggingLayout: Layout {
+    let maxWidth: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let subview = subviews.first else { return .zero }
+        let cappedWidth = proposal.width.map { min($0, maxWidth) } ?? maxWidth
+        return subview.sizeThatFits(ProposedViewSize(width: cappedWidth, height: proposal.height))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard let subview = subviews.first else { return }
+        subview.place(
+            at: bounds.origin,
+            anchor: .topLeading,
+            proposal: ProposedViewSize(width: bounds.width, height: bounds.height)
+        )
+    }
+}
 
 private struct TopBarFilmReminderCapsule: View {
     let title: String
@@ -1158,36 +1199,44 @@ private struct TopBarFilmReminderCapsule: View {
     @State private var isHovered = false
 
     var body: some View {
-        Button(action: action) {
-            HStack(spacing: 6) {
-                // Compact upright 35mm canister glyph (flat geometry, zero vermilion)
-                TopBarMiniCanisterIcon(isHovered: isHovered, isOffline: isOffline)
+        let shape = RoundedRectangle(cornerRadius: BlixTheme.radiusControl)
 
-                Text(title)
-                    .font(BlixType.bodySmall.weight(.medium))
+        Button(action: action) {
+            MaxWidthHuggingLayout(maxWidth: maxWidth) {
+                HStack(spacing: 6) {
+                    BlixIconView(
+                        icon: .filmCanister,
+                        size: 13,
+                        isActive: isHovered,
+                        weight: .medium
+                    )
                     .foregroundStyle(
                         isOffline
                             ? BlixTheme.safelightCrimson
                             : (isHovered ? BlixTheme.paperIvory : BlixTheme.silverInk)
                     )
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-            }
-            .padding(.horizontal, 9)
-            .frame(height: BlixTheme.controlHeightCompact)
-            .frame(maxWidth: maxWidth, alignment: .leading)
-            .background(
-                isHovered ? BlixTheme.elevatedBg : BlixTheme.recessBg,
-                in: Capsule()
-            )
-            .overlay(
-                Capsule()
-                    .stroke(
+
+                    Text(title)
+                        .font(BlixType.bodySmall.weight(.medium))
+                        .foregroundStyle(
+                            isOffline
+                                ? BlixTheme.safelightCrimson
+                                : (isHovered ? BlixTheme.paperIvory : BlixTheme.silverInk)
+                        )
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                .padding(.horizontal, 8)
+                .frame(height: BlixTheme.controlHeightCompact)
+                .background(isHovered ? BlixTheme.elevatedBg : BlixTheme.recessBg, in: shape)
+                .overlay(
+                    shape.stroke(
                         isHovered ? BlixTheme.strongBorder : BlixTheme.subtleBorder,
                         lineWidth: 0.75
                     )
-            )
-            .contentShape(Capsule())
+                )
+                .contentShape(shape)
+            }
         }
         .buttonStyle(.plain)
         .blixCursor(.pointingHand)
@@ -1200,79 +1249,106 @@ private struct TopBarFilmReminderCapsule: View {
     }
 }
 
-private struct TopBarMiniCanisterIcon: View {
-    let isHovered: Bool
-    let isOffline: Bool
+// MARK: - Darkroom Bottom Bar Flag & Star Controls
 
-    var body: some View {
-        VStack(spacing: 0) {
-            Rectangle()
-                .fill(isHovered ? BlixTheme.silverInk : BlixTheme.warmStone)
-                .frame(width: 4, height: 1.5)
-            RoundedRectangle(cornerRadius: 1)
-                .fill(isOffline ? BlixTheme.safelightCrimson.opacity(0.8) : (isHovered ? BlixTheme.paperIvory.opacity(0.85) : BlixTheme.silverInk.opacity(0.65)))
-                .frame(width: 8, height: 9.5)
-                .overlay(
-                    Rectangle()
-                        .fill(BlixTheme.recessBg.opacity(0.75))
-                        .frame(width: 5, height: 2)
-                        .offset(y: -1.5)
-                )
-        }
-        .frame(width: 9, height: 12)
-    }
-}
-
-// MARK: - Telemetry Bar Optical Loupe Toggle (Neutral Active State, Zero Vermilion)
-
-private struct TelemetryLoupeButton: View {
-    let label: String
+private struct DarkroomFlagIconButton: View {
+    let idleIcon: BlixIcon
+    let activeIcon: BlixIcon
     let isActive: Bool
-    let isDisabled: Bool
+    let activeColor: Color
     let helpText: String
+    let accessibilityLabel: String
     let action: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovered = false
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: BlixTheme.radiusControl)
+
         Button(action: action) {
-            HStack(alignment: .center, spacing: 4) {
-                Image(systemName: "magnifyingglass")
-                    .font(BlixType.caption.weight(isActive ? .semibold : .medium))
-                Text(label)
-                    .blixEngraving(size: 10, tracking: 0.3)
-            }
-            .foregroundStyle(
-                isDisabled
-                    ? BlixTheme.mutedStone
-                    : (isActive
-                        ? BlixTheme.paperIvory
-                        : (isHovered ? BlixTheme.silverInk : BlixTheme.warmStone))
+            BlixIconView(
+                icon: isActive ? activeIcon : idleIcon,
+                size: 13,
+                isActive: isActive,
+                weight: isActive ? .semibold : .medium
             )
-            .padding(.horizontal, 7)
-            .frame(height: 20)
+            .foregroundStyle(
+                isActive
+                    ? activeColor
+                    : (isHovered ? BlixTheme.paperIvory : BlixTheme.warmStone)
+            )
+            .frame(width: 24, height: 24)
             .background(
-                isActive && !isDisabled
-                    ? (isHovered ? BlixTheme.controlHoverBg : BlixTheme.elevatedBg)
-                    : (isHovered && !isDisabled ? BlixTheme.hoverFill : Color.clear),
-                in: RoundedRectangle(cornerRadius: BlixTheme.radiusControl)
+                isActive
+                    ? activeColor.opacity(isHovered ? 0.18 : 0.12)
+                    : (isHovered ? BlixTheme.hoverFill : Color.clear),
+                in: shape
             )
             .overlay(
-                RoundedRectangle(cornerRadius: BlixTheme.radiusControl)
-                    .stroke(isActive && !isDisabled ? BlixTheme.strongBorder : Color.clear, lineWidth: 0.75)
+                shape.stroke(
+                    isActive ? activeColor.opacity(0.36) : Color.clear,
+                    lineWidth: 0.75
+                )
             )
-            .contentShape(RoundedRectangle(cornerRadius: BlixTheme.radiusControl))
+            .contentShape(shape)
         }
         .buttonStyle(.plain)
-        .disabled(isDisabled)
-        .opacity(isDisabled ? 0.35 : 1.0)
-        .blixCursor(.pointingHand, isEnabled: !isDisabled)
+        .blixCursor(.pointingHand)
         .help(helpText)
+        .accessibilityLabel(accessibilityLabel)
+        .accessibilityAddTraits(isActive ? .isSelected : [])
         .onHover { hovering in
             withAnimation(BlixMotion.resolve(.easeOut(duration: 0.10), reduceMotion: reduceMotion)) {
                 isHovered = hovering
             }
+        }
+    }
+}
+
+private struct DarkroomStarRatingControl: View {
+    let rating: Int
+    var starWidth: CGFloat = 18
+    let onSelect: (Int) -> Void
+
+    @State private var hoveredStar: Int?
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 0) {
+            ForEach(1...5, id: \.self) { star in
+                let isRated = star <= rating
+                let isPreviewed = hoveredStar.map { star <= $0 } ?? false
+                let isFilled = isRated || isPreviewed
+                let color: Color = isRated
+                    ? BlixTheme.rebateInk
+                    : (isPreviewed ? BlixTheme.rebateInk.opacity(0.65) : BlixTheme.warmStone.opacity(0.85))
+
+                Button {
+                    onSelect(rating == star ? 0 : star)
+                } label: {
+                    BlixIconView(
+                        icon: isFilled ? .starFilled : .star,
+                        size: 11,
+                        isActive: isRated,
+                        weight: .medium
+                    )
+                    .foregroundStyle(color)
+                    .frame(width: starWidth, height: 24)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .blixCursor(.pointingHand)
+                .onHover { hovering in
+                    if hovering {
+                        hoveredStar = star
+                    } else if hoveredStar == star {
+                        hoveredStar = nil
+                    }
+                }
+            }
+        }
+        .onDisappear {
+            hoveredStar = nil
         }
     }
 }
@@ -1717,8 +1793,7 @@ private struct BlixShortcutsOverlay: View {
     private var headerBar: some View {
         HStack(alignment: .center, spacing: 12) {
             HStack(alignment: .center, spacing: 8) {
-                Image(systemName: "keyboard")
-                    .font(BlixType.body.weight(.medium))
+                BlixIconView(icon: .shortcuts, size: 14)
                     .foregroundStyle(BlixTheme.silverInk)
                 Text(settings.t(.shortcutsOverlayTitle))
                     .font(BlixType.titleSmall)
@@ -1773,7 +1848,7 @@ private struct BlixShortcutsOverlay: View {
 
             BlixPillButton(
                 nil,
-                icon: "xmark",
+                icon: .close,
                 style: .ghost,
                 compact: true
             ) {
@@ -1828,8 +1903,7 @@ private struct BlixShortcutsOverlay: View {
     private var footerBar: some View {
         HStack(alignment: .center, spacing: 12) {
             HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .font(BlixType.caption)
+                BlixIconView(icon: .opticalLoupe, size: 12)
                     .foregroundStyle(BlixTheme.mutedStone)
                 Text(settings.t(.shortcutFooterLoupeTip))
                     .font(BlixType.caption)

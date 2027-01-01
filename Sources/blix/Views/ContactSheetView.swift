@@ -544,144 +544,154 @@ struct ContactSheetView: View {
         let counts = viewModel.flagCounts
         let list = viewModel.filteredItems
         let currentIndex = list.firstIndex(where: { $0.url == viewModel.selectedItemURL }).map { $0 + 1 } ?? 0
+        let isGridMode = !viewModel.isLoupeMode && !viewModel.isCompareMode
 
         return GeometryReader { geo in
             let availableWidth = geo.size.width
-            let compactThreshold: CGFloat = counts.rejected > 0 ? 1240 : 1200
-            let isCompact = availableWidth < compactThreshold
-            let isUltraCompact = availableWidth < 1020
-            let sliderSlotWidth: CGFloat = isCompact ? 60 : 72
+            // Mode-independent breakpoints guarantee 0.0pt X-shift on ModeDial, Quick Cull,
+            // and Clean Rejected across Grid <-> Loupe switches while keeping 1440x900 expanded
+            // even with sidebar open + rejected > 0, keeping Quick Cull labeled at 1080x720 (847pt)
+            // when rejected == 0, and guaranteeing zero overflow in CN & EN.
+            let isCompact = availableWidth < (counts.rejected > 0 ? 1192 : 1050)
+            let isUltraCompact = availableWidth < 960
+            let showQuickCullLabel = (counts.rejected == 0 && availableWidth >= 780) || availableWidth >= 920
+            let showCleanRejectedLabel = availableWidth >= 975
+            let outerSpacing: CGFloat = isUltraCompact ? 5 : (isCompact ? 7 : 8)
+            let sliderSlotWidth: CGFloat = isUltraCompact ? 50 : (isCompact ? 54 : 64)
 
-            HStack(spacing: isUltraCompact ? 6 : 8) {
-                if !viewModel.rolls.isEmpty {
-                    BlixPillButton(
-                        nil,
-                        icon: "sidebar.left",
-                        style: .ghost,
-                        isActive: viewModel.showRollsSidebar,
-                        compact: true,
-                        showActiveDot: false
-                    ) {
-                        withAnimation(BlixMotion.resolve(BlixMotion.panel, reduceMotion: reduceMotion)) {
-                            viewModel.showRollsSidebar.toggle()
+            HStack(spacing: outerSpacing) {
+                // Group 1: Sidebar toggle + mechanical FrameCounter
+                HStack(spacing: isUltraCompact ? 6 : 8) {
+                    if !viewModel.rolls.isEmpty {
+                        BlixPillButton(
+                            nil,
+                            icon: .sidebarLeft,
+                            style: .ghost,
+                            isActive: viewModel.showRollsSidebar,
+                            compact: true,
+                            showActiveDot: false
+                        ) {
+                            withAnimation(BlixMotion.resolve(BlixMotion.panel, reduceMotion: reduceMotion)) {
+                                viewModel.showRollsSidebar.toggle()
+                            }
                         }
+                        .help(settings.t(.toggleSidebar))
+                        .accessibilityLabel(settings.t(.toggleSidebar))
                     }
-                    .help(settings.t(.toggleSidebar))
+
+                    // Mechanical rolling frame counter window (§2.3)
+                    FrameCounter(current: currentIndex, total: list.count, compact: true)
+                        .accessibilityLabel(
+                            String(format: settings.t(.frameCounterAccessibility), currentIndex, list.count)
+                        )
+                }
+
+                BlixHairline(axis: .vertical)
+                    .frame(height: 14)
+
+                // Group 2: 4 Filter Tabs | Rating Filter + Search Trigger
+                HStack(spacing: isUltraCompact ? 6 : 8) {
+                    HStack(spacing: isUltraCompact ? 6 : (isCompact ? 8 : 9)) {
+                        filterTab(
+                            title: settings.t(.filterAll),
+                            count: counts.all,
+                            filter: .all,
+                            indicator: BlixTheme.paperIvory.opacity(0.85),
+                            dotColor: nil
+                        )
+                        filterTab(
+                            title: settings.t(.filterPicked),
+                            count: counts.picked,
+                            filter: .picked,
+                            indicator: BlixTheme.pickEmerald,
+                            dotColor: BlixTheme.pickEmerald
+                        )
+                        filterTab(
+                            title: settings.t(.filterUnflagged),
+                            count: counts.unflagged,
+                            filter: .unflagged,
+                            indicator: BlixTheme.paperIvory.opacity(0.85),
+                            dotColor: nil
+                        )
+                        filterTab(
+                            title: settings.t(.filterRejected),
+                            count: counts.rejected,
+                            filter: .rejected,
+                            indicator: BlixTheme.safelightCrimson,
+                            dotColor: BlixTheme.safelightCrimson
+                        )
+                    }
+                    .frame(maxHeight: .infinity)
 
                     BlixHairline(axis: .vertical)
-                        .frame(height: 16)
+                        .frame(height: 14)
+
+                    HStack(spacing: isUltraCompact ? 4 : 6) {
+                        ratingFilterControl(compact: isCompact)
+                        searchControl(compact: isCompact)
+                    }
                 }
-
-                // Mechanical rolling frame counter window (§2.3)
-                FrameCounter(current: currentIndex, total: list.count, compact: true)
-                    .accessibilityLabel(
-                        String(format: settings.t(.frameCounterAccessibility), currentIndex, list.count)
-                    )
-
-                BlixHairline(axis: .vertical)
-                    .frame(height: 16)
-
-                // Flush editorial filter tabs
-                HStack(spacing: isUltraCompact ? 8 : 12) {
-                    filterTab(
-                        title: settings.t(.filterAll),
-                        count: counts.all,
-                        filter: .all,
-                        indicator: BlixTheme.paperIvory.opacity(0.85),
-                        dotColor: nil
-                    )
-                    filterTab(
-                        title: settings.t(.filterPicked),
-                        count: counts.picked,
-                        filter: .picked,
-                        indicator: BlixTheme.pickEmerald,
-                        dotColor: BlixTheme.pickEmerald
-                    )
-                    filterTab(
-                        title: settings.t(.filterUnflagged),
-                        count: counts.unflagged,
-                        filter: .unflagged,
-                        indicator: BlixTheme.paperIvory.opacity(0.85),
-                        dotColor: nil
-                    )
-                    filterTab(
-                        title: settings.t(.filterRejected),
-                        count: counts.rejected,
-                        filter: .rejected,
-                        indicator: BlixTheme.safelightCrimson,
-                        dotColor: BlixTheme.safelightCrimson
-                    )
-                }
-                .frame(maxHeight: .infinity)
-
-                BlixHairline(axis: .vertical)
-                    .frame(height: 16)
-
-                // Star rating filter: collapses to compact ★ icon menu below 1240pt (P0-1)
-                ratingFilterControl(compact: isCompact)
-
-                // Search trigger: opens the integrated docked Light Table search bar (⌘F)
-                searchControl(compact: isCompact)
 
                 Spacer(minLength: 4)
 
-                // Lightbox / Grid ModeDial + fixed reserved Grid-size slider slot (P0-2 zero X shift!)
-                HStack(spacing: 8) {
+                // Group 3: Grid-only BlixMiniSlider (LEFT of ModeDial so Loupe/Compare has zero ghost gap
+                // while ModeDial, Quick Cull, and Clean Rejected stay at 0.0pt X-shift) + ModeDial
+                HStack(spacing: isUltraCompact ? 6 : 8) {
+                    if isGridMode {
+                        BlixMiniSlider(value: $viewModel.gridColumnSize, range: 150...340)
+                            .frame(width: sliderSlotWidth)
+                            .accessibilityLabel(settings.t(.toolbarGridSizeLabel))
+                    }
+
                     ModeDial(
                         selection: loupeModeBinding,
                         items: [
-                            ModeDialItem(id: true, title: settings.t(.loupeView), systemImage: "light.panel"),
-                            ModeDialItem(id: false, title: settings.t(.gridView), systemImage: "square.grid.2x2")
+                            ModeDialItem(id: true, title: settings.t(.loupeView), icon: .singleFrame),
+                            ModeDialItem(id: false, title: settings.t(.gridView), icon: .contactGrid)
                         ],
                         compactIconOnly: isCompact,
                         style: .topBar
                     )
                     .accessibilityLabel(settings.t(.toolbarViewModeToggle))
-
-                    BlixMiniSlider(value: $viewModel.gridColumnSize, range: 150...340)
-                        .frame(width: sliderSlotWidth)
-                        .opacity(viewModel.isLoupeMode ? 0 : 1)
-                        .disabled(viewModel.isLoupeMode)
-                        .allowsHitTesting(!viewModel.isLoupeMode)
-                        .accessibilityLabel(settings.t(.toolbarGridSizeLabel))
-                        .accessibilityHidden(viewModel.isLoupeMode)
                 }
 
                 if !viewModel.libraryItems.isEmpty || counts.rejected > 0 {
                     BlixHairline(axis: .vertical)
-                        .frame(height: 16)
-                        .opacity(viewModel.isLoupeMode ? 0 : 1)
+                        .frame(height: 14)
                 }
 
-                if !viewModel.libraryItems.isEmpty {
-                    BlixPillButton(
-                        isUltraCompact ? nil : settings.t(.quickCullBtn),
-                        icon: "viewfinder",
-                        style: .subtle,
-                        compact: true
-                    ) {
-                        viewModel.enterFocusCulling()
+                // Group 4: Quick Cull + Clean Rejected
+                HStack(spacing: isUltraCompact ? 4 : 6) {
+                    if !viewModel.libraryItems.isEmpty {
+                        BlixPillButton(
+                            showQuickCullLabel ? settings.t(.quickCullBtn) : nil,
+                            icon: .quickCull,
+                            style: .subtle,
+                            compact: true
+                        ) {
+                            viewModel.enterFocusCulling()
+                        }
+                        .help(settings.t(.quickCullBtn))
+                        .accessibilityLabel(settings.t(.quickCullBtn))
                     }
-                    .help(settings.t(.quickCullBtn))
-                    .accessibilityLabel(settings.t(.quickCullBtn))
-                }
 
-                if counts.rejected > 0 {
-                    BlixPillButton(
-                        isUltraCompact
-                            ? "\(counts.rejected)"
-                            : "\(settings.t(.cleanRejectedBtn)) (\(counts.rejected))",
-                        icon: "trash",
-                        style: .destructive,
-                        compact: true
-                    ) {
-                        viewModel.showRejectReviewSheet = true
+                    if counts.rejected > 0 {
+                        BlixPillButton(
+                            showCleanRejectedLabel
+                                ? "\(settings.t(.cleanRejectedBtn)) (\(counts.rejected))"
+                                : "\(counts.rejected)",
+                            icon: .trash,
+                            style: .destructive,
+                            compact: true
+                        ) {
+                            viewModel.showRejectReviewSheet = true
+                        }
+                        .help("\(settings.t(.cleanRejectedBtn)) (\(counts.rejected))")
+                        .accessibilityLabel("\(settings.t(.cleanRejectedBtn)) (\(counts.rejected))")
                     }
-                    .help("\(settings.t(.cleanRejectedBtn)) (\(counts.rejected))")
-                    .accessibilityLabel("\(settings.t(.cleanRejectedBtn)) (\(counts.rejected))")
                 }
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, isUltraCompact ? 10 : 12)
             .frame(width: geo.size.width, height: BlixTheme.subToolbarHeight)
         }
         .frame(height: BlixTheme.subToolbarHeight)
@@ -699,32 +709,16 @@ struct ContactSheetView: View {
             }
         } label: {
             if compact {
-                HStack(spacing: 3) {
-                    Image(systemName: "star.fill")
-                        .font(BlixType.caption)
-                        .foregroundStyle(active ? BlixTheme.rebateInk : BlixTheme.silverInk)
-                    if active {
-                        Text("\(viewModel.filter.minRating)")
-                            .blixEngraving(size: 10, tracking: 0.2)
-                            .foregroundStyle(BlixTheme.paperIvory)
-                    }
-                }
-                .padding(.horizontal, active ? 7 : 8)
-                .frame(height: BlixTheme.controlHeightCompact)
-                .background(
-                    active ? BlixTheme.elevatedBg : BlixTheme.recessBg,
-                    in: RoundedRectangle(cornerRadius: BlixTheme.radiusControl)
+                CompactRatingMenuLabel(
+                    minRating: viewModel.filter.minRating,
+                    isActive: active
                 )
-                .overlay(
-                    RoundedRectangle(cornerRadius: BlixTheme.radiusControl)
-                        .stroke(active ? BlixTheme.strongBorder : BlixTheme.subtleBorder, lineWidth: 0.75)
-                )
-                .blixCursor(.pointingHand)
             } else {
                 BlixMenuLabel(
-                    title: active ? "≥ \(viewModel.filter.minRating)★" : settings.t(.minRatingAll),
-                    icon: "star.fill",
-                    isActive: active
+                    title: active ? "≥ \(viewModel.filter.minRating)" : settings.t(.minRatingAll),
+                    icon: active ? .starFilled : .star,
+                    isActive: active,
+                    iconTint: active ? BlixTheme.rebateInk : BlixTheme.warmStone
                 )
             }
         }
@@ -745,7 +739,7 @@ struct ContactSheetView: View {
         if compact {
             BlixPillButton(
                 nil,
-                icon: "magnifyingglass",
+                icon: .search,
                 style: .subtle,
                 isActive: isOpen,
                 isDisabled: !canSearch,
@@ -801,13 +795,16 @@ struct ContactSheetView: View {
             HStack(alignment: .center, spacing: 10) {
                 // Machined recessed search input well
                 HStack(spacing: 7) {
-                    Image(systemName: "magnifyingglass")
-                        .font(BlixType.bodySmall.weight(.medium))
-                        .foregroundStyle(
-                            isSearchFieldFocused || hasQuery
-                                ? BlixTheme.paperIvory
-                                : BlixTheme.warmStone
-                        )
+                    BlixIconView(
+                        icon: .search,
+                        size: 12,
+                        isActive: isSearchFieldFocused || hasQuery
+                    )
+                    .foregroundStyle(
+                        isSearchFieldFocused || hasQuery
+                            ? BlixTheme.paperIvory
+                            : BlixTheme.warmStone
+                    )
 
                     TextField(settings.t(.searchPlaceholder), text: $viewModel.filter.searchText)
                         .textFieldStyle(.plain)
@@ -827,8 +824,7 @@ struct ContactSheetView: View {
                             viewModel.filter.searchText = ""
                             isSearchFieldFocused = true
                         } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(BlixType.bodySmall)
+                            BlixIconView(icon: .clearInput, size: 12)
                                 .foregroundStyle(BlixTheme.warmStone)
                         }
                         .buttonStyle(.plain)
@@ -899,7 +895,7 @@ struct ContactSheetView: View {
                                 allFramesMatchCount > 0
                                     ? String(format: settings.t(.searchInAllWithCountFmt), allFramesMatchCount)
                                     : settings.t(.searchInAllAction),
-                                icon: "line.3.horizontal.decrease.circle",
+                                icon: .filterReset,
                                 style: .subtle,
                                 isActive: allFramesMatchCount > 0,
                                 compact: true,
@@ -948,7 +944,7 @@ struct ContactSheetView: View {
 
                 BlixPillButton(
                     nil,
-                    icon: "xmark",
+                    icon: .close,
                     style: .ghost,
                     compact: true
                 ) {
@@ -975,28 +971,28 @@ struct ContactSheetView: View {
         let currentIndex = list.firstIndex(where: { $0.url == viewModel.selectedItemURL }).map { $0 + 1 } ?? 0
 
         return GeometryReader { geo in
-            let isCompact = geo.size.width < 1120
+            let isCompact = geo.size.width < 980
 
             HStack(spacing: isCompact ? 8 : 10) {
                 // Rolling FrameCounter + clearly labeled Picked / Rejected counters
                 HStack(spacing: 10) {
-                    FrameCounter(current: currentIndex, total: list.count, compact: false)
+                    FrameCounter(current: currentIndex, total: list.count, compact: true)
                         .accessibilityLabel(
                             String(format: settings.t(.frameCounterAccessibility), currentIndex, list.count)
                         )
 
                     BlixHairline(axis: .vertical)
-                        .frame(height: 16)
+                        .frame(height: 14)
 
                     HStack(spacing: 12) {
                         cullingStatusCounter(
-                            icon: "flag.fill",
+                            icon: .pickFilled,
                             label: settings.t(.cullPickedLabel),
                             count: counts.picked,
                             color: BlixTheme.pickEmerald
                         )
                         cullingStatusCounter(
-                            icon: "xmark.circle.fill",
+                            icon: .rejectFilled,
                             label: settings.t(.cullRejectedLabel),
                             count: counts.rejected,
                             color: BlixTheme.safelightCrimson
@@ -1008,19 +1004,21 @@ struct ContactSheetView: View {
 
                 BlixPillButton(
                     isCompact ? nil : settings.t(.autoAdvanceLabel),
-                    icon: "forward.end",
+                    icon: .autoAdvance,
                     style: .subtle,
                     isActive: viewModel.autoAdvanceOnFlag,
-                    compact: true
+                    compact: true,
+                    activeIndicator: BlixTheme.paperIvory
                 ) {
                     viewModel.autoAdvanceOnFlag.toggle()
                     BlixFeedback.shared.play(.loupeClick)
                 }
                 .help(settings.t(.autoAdvanceLabel))
+                .accessibilityLabel(settings.t(.autoAdvanceLabel))
 
                 BlixPillButton(
                     isCompact ? nil : settings.t(.undoCullBtn),
-                    icon: "arrow.uturn.backward",
+                    icon: .undo,
                     style: .ghost,
                     isDisabled: !viewModel.canUndoCull,
                     compact: true
@@ -1028,14 +1026,15 @@ struct ContactSheetView: View {
                     viewModel.undoLastCull()
                 }
                 .help(settings.t(.undoCullBtn))
+                .accessibilityLabel(settings.t(.undoCullBtn))
 
                 BlixHairline(axis: .vertical)
-                    .frame(height: 16)
+                    .frame(height: 14)
 
                 if viewModel.isCompareMode {
                     BlixPillButton(
                         isCompact ? nil : settings.t(.addToCompareBtn),
-                        icon: "plus",
+                        icon: .plus,
                         style: .subtle,
                         isDisabled: viewModel.compareURLs.count >= 4,
                         compact: true
@@ -1043,21 +1042,23 @@ struct ContactSheetView: View {
                         viewModel.addNextToCompare()
                     }
                     .help(settings.t(.addToCompareBtn))
+                    .accessibilityLabel(settings.t(.addToCompareBtn))
 
                     // Restrained ivory active toggle (Red Dot rule: NO vermilion on active toggle!)
                     BlixPillButton(
                         settings.t(.exitCompareBtn),
-                        icon: "rectangle.split.2x1",
+                        icon: .compareStrip,
                         style: .subtle,
                         isActive: true,
-                        compact: true
+                        compact: true,
+                        activeIndicator: BlixTheme.paperIvory
                     ) {
                         viewModel.exitCompareMode()
                     }
                 } else if list.count >= 2 {
                     BlixPillButton(
                         settings.t(.compareBtn),
-                        icon: "rectangle.split.2x1",
+                        icon: .compareStrip,
                         style: .subtle,
                         compact: true
                     ) {
@@ -1065,16 +1066,22 @@ struct ContactSheetView: View {
                     }
                 }
 
-                BlixPillButton(
-                    viewModel.loupeMagnification.label,
-                    icon: "magnifyingglass",
-                    style: .subtle,
+                BlixLoupeToggleButton(
+                    magnification: viewModel.loupeMagnification,
                     isActive: viewModel.isOpticalLoupeActive,
-                    compact: true
-                ) {
-                    viewModel.toggleOpticalLoupe()
-                }
-                .help(settings.t(.opticalLoupeHint))
+                    helpText: settings.t(.opticalLoupeHint),
+                    onToggle: {
+                        viewModel.toggleOpticalLoupe()
+                    },
+                    onSelectMagnification: { mag in
+                        viewModel.loupeMagnification = mag
+                        viewModel.isOpticalLoupeActive = true
+                        if let url = viewModel.selectedItemURL, !viewModel.isCompareMode {
+                            viewModel.scheduleLightTableFullResUpgrade(for: url, immediate: true)
+                        }
+                        BlixFeedback.shared.play(.loupeClick)
+                    }
+                )
 
                 if !viewModel.isCompareMode && !viewModel.isLightTableLit && viewModel.lightTableZoomScale > 1.01 {
                     Button {
@@ -1107,11 +1114,11 @@ struct ContactSheetView: View {
                 }
 
                 BlixHairline(axis: .vertical)
-                    .frame(height: 16)
+                    .frame(height: 14)
 
                 BlixPillButton(
                     settings.t(.exitQuickCullBtn),
-                    icon: "xmark",
+                    icon: .close,
                     style: .ghost,
                     compact: true
                 ) {
@@ -1125,10 +1132,9 @@ struct ContactSheetView: View {
         .blixTopPlate()
     }
 
-    private func cullingStatusCounter(icon: String, label: String, count: Int, color: Color) -> some View {
+    private func cullingStatusCounter(icon: BlixIcon, label: String, count: Int, color: Color) -> some View {
         HStack(alignment: .center, spacing: 5) {
-            Image(systemName: icon)
-                .font(BlixType.caption)
+            BlixIconView(icon: icon, size: 11, isActive: count > 0)
                 .foregroundStyle(color)
             Text(label)
                 .font(BlixType.bodySmall)
@@ -1258,8 +1264,7 @@ struct ContactSheetView: View {
                                         VStack {
                                             HStack {
                                                 Spacer()
-                                                Image(systemName: "flag.fill")
-                                                    .font(BlixType.caption)
+                                                BlixIconView(icon: .pickFilled, size: 11, isActive: true)
                                                     .foregroundStyle(BlixTheme.pickEmerald)
                                                     .frame(width: 22, height: 22)
                                                     .background(
@@ -1338,51 +1343,29 @@ struct ContactSheetView: View {
 
                                     Spacer(minLength: 4)
 
-                                    Button {
-                                        viewModel.eliminateFromCompare(at: idx)
-                                    } label: {
-                                        Image(systemName: "xmark")
-                                            .font(BlixType.caption.weight(.bold))
-                                            .foregroundStyle(BlixTheme.safelightCrimson)
-                                            .frame(width: 22, height: 20)
-                                            .background(
-                                                BlixTheme.obsidianBg.opacity(0.88),
-                                                in: RoundedRectangle(cornerRadius: BlixTheme.radiusTight)
-                                            )
-                                            .overlay(
-                                                RoundedRectangle(cornerRadius: BlixTheme.radiusTight)
-                                                    .stroke(BlixTheme.safelightCrimson.opacity(0.45), lineWidth: 0.75)
-                                            )
-                                    }
-                                    .buttonStyle(.plain)
-                                    .blixCursor(.pointingHand)
-                                    .help(settings.t(.rejectAction))
+                                    HStack(spacing: 4) {
+                                        CompareSlotActionButton(
+                                            idleIcon: .reject,
+                                            activeIcon: .rejectFilled,
+                                            isActive: frameItem?.flag == .rejected,
+                                            accentColor: BlixTheme.safelightCrimson,
+                                            helpText: settings.t(.rejectAction),
+                                            accessibilityLabel: settings.t(.rejectAction)
+                                        ) {
+                                            viewModel.eliminateFromCompare(at: idx)
+                                        }
 
-                                    Button {
-                                        viewModel.pickInCompare(at: idx)
-                                    } label: {
-                                        Image(systemName: "flag.fill")
-                                            .font(BlixType.caption.weight(.bold))
-                                            .foregroundStyle(
-                                                frameItem?.flag == .picked
-                                                    ? BlixTheme.obsidianBg
-                                                    : BlixTheme.pickEmerald
-                                            )
-                                            .frame(width: 22, height: 20)
-                                            .background(
-                                                frameItem?.flag == .picked
-                                                    ? BlixTheme.pickEmerald
-                                                    : BlixTheme.obsidianBg.opacity(0.88),
-                                                in: RoundedRectangle(cornerRadius: BlixTheme.radiusTight)
-                                            )
-                                            .overlay(
-                                                RoundedRectangle(cornerRadius: BlixTheme.radiusTight)
-                                                    .stroke(BlixTheme.pickEmerald.opacity(0.5), lineWidth: 0.75)
-                                            )
+                                        CompareSlotActionButton(
+                                            idleIcon: .pick,
+                                            activeIcon: .pickFilled,
+                                            isActive: frameItem?.flag == .picked,
+                                            accentColor: BlixTheme.pickEmerald,
+                                            helpText: settings.t(.pickAction),
+                                            accessibilityLabel: settings.t(.pickAction)
+                                        ) {
+                                            viewModel.pickInCompare(at: idx)
+                                        }
                                     }
-                                    .buttonStyle(.plain)
-                                    .blixCursor(.pointingHand)
-                                    .help(settings.t(.pickAction))
                                 }
                                 .frame(width: slotSize.width, height: bottomRebateH - 21)
                             }
@@ -1413,8 +1396,7 @@ struct ContactSheetView: View {
                             .stroke(BlixTheme.strongBorder, lineWidth: 0.75)
                     )
                     .overlay(
-                        Image(systemName: "checkmark")
-                            .font(BlixType.title)
+                        BlixIconView(icon: .checkmark, size: 18, weight: .semibold)
                             .foregroundStyle(BlixTheme.pickEmerald)
                     )
 
@@ -1443,7 +1425,7 @@ struct ContactSheetView: View {
                     if counts.rejected > 0 {
                         BlixPillButton(
                             "\(settings.t(.cleanRejectedBtn)) (\(counts.rejected))",
-                            icon: "trash",
+                            icon: .trash,
                             style: .destructive
                         ) {
                             viewModel.showRejectReviewSheet = true
@@ -1453,7 +1435,7 @@ struct ContactSheetView: View {
                     if counts.picked > 0 {
                         ShutterButton(
                             title: settings.t(.openPickedInDarkroom),
-                            systemImage: "camera.filters",
+                            icon: .darkroom,
                             sound: .leverWind
                         ) {
                             viewModel.filter.flagFilter = .picked
@@ -1830,8 +1812,7 @@ struct ContactSheetView: View {
                     }
 
                     if item.flag == .rejected {
-                        Image(systemName: "xmark")
-                            .font(BlixType.display)
+                        BlixIconView(icon: .close, size: 22, weight: .semibold)
                             .foregroundStyle(BlixTheme.safelightCrimson.opacity(0.85))
                     }
                 }
@@ -1872,7 +1853,7 @@ struct ContactSheetView: View {
                 // Top & bottom mount engravings (overlaid cleanly in mount margins)
                 VStack(spacing: 0) {
                     // Top mount edge: frame code engraving + flag + corner stamp
-                    HStack(spacing: 4) {
+                    HStack(alignment: .center, spacing: 4) {
                         Text(item.frameCode)
                             .blixRebate(
                                 size: 9,
@@ -1883,13 +1864,13 @@ struct ContactSheetView: View {
                         Spacer(minLength: 4)
 
                         if item.flag == .picked {
-                            Image(systemName: "flag.fill")
-                                .font(BlixType.caption)
+                            BlixIconView(icon: .pickFilled, size: 10, isActive: true)
                                 .foregroundStyle(mountStampEmerald)
+                                .frame(width: 14, height: 14, alignment: .center)
                         } else if item.flag == .rejected {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(BlixType.caption)
+                            BlixIconView(icon: .rejectFilled, size: 10, isActive: true)
                                 .foregroundStyle(mountStampCrimson)
+                                .frame(width: 14, height: 14, alignment: .center)
                         }
 
                         if item.isPrinted {
@@ -1914,13 +1895,14 @@ struct ContactSheetView: View {
                                 )
                         }
                     }
+                    .frame(minHeight: 14)
                     .padding(.horizontal, 8)
                     .padding(.top, 5)
 
                     Spacer(minLength: 0)
 
                     // Bottom mount edge: filename ONLY on hover + star rating
-                    HStack(spacing: 4) {
+                    HStack(alignment: .center, spacing: 4) {
                         if isHovered {
                             Text(item.fileName)
                                 .blixEngraving(size: 10, tracking: 0.2)
@@ -1933,24 +1915,21 @@ struct ContactSheetView: View {
                         Spacer(minLength: 2)
 
                         if item.rating > 0 || isHovered {
-                            HStack(spacing: 1.5) {
-                                ForEach(1...5, id: \.self) { star in
-                                    Image(systemName: star <= item.rating ? "star.fill" : "star")
-                                        .font(BlixType.caption)
-                                        .foregroundStyle(
-                                            star <= item.rating
-                                                ? mountStampAmber
-                                                : mountInkSecondary.opacity(0.45)
-                                        )
-                                        .onTapGesture {
-                                            viewModel.setRating(item.rating == star ? 0 : star, for: item.url)
-                                        }
-                                }
+                            LightTableStarRatingControl(
+                                rating: item.rating,
+                                starWidth: 16,
+                                starHeight: 20,
+                                iconSize: 10,
+                                activeColor: mountStampAmber,
+                                previewColor: mountStampAmber.opacity(0.62),
+                                inactiveColor: mountInkSecondary.opacity(0.45)
+                            ) { newRating in
+                                viewModel.setRating(newRating, for: item.url)
                             }
                         }
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.bottom, 5)
+                    .padding(.horizontal, 6)
+                    .padding(.bottom, 2)
                 }
             }
             .frame(width: mountW, height: mountW)
@@ -2137,8 +2116,12 @@ struct ContactSheetView: View {
                                 HStack {
                                     Spacer()
                                     HStack(spacing: 6) {
-                                        Image(systemName: feedbackFlag == .picked ? "flag.fill" : "xmark.circle.fill")
-                                            .font(BlixType.body.weight(.bold))
+                                        BlixIconView(
+                                            icon: feedbackFlag == .picked ? .pickFilled : .rejectFilled,
+                                            size: 13,
+                                            isActive: true,
+                                            weight: .bold
+                                        )
                                         Text(feedbackFlag == .picked ? settings.t(.filterPicked) : settings.t(.filterRejected))
                                             .font(BlixType.body.weight(.semibold))
                                     }
@@ -2268,7 +2251,10 @@ struct ContactSheetView: View {
     // MARK: - Bottom Action Bar (Fixed Slots, P0-2, TopPlate, Single Vermilion ShutterButton)
 
     private func lightTableActionBar(item: FilmFrame) -> some View {
-        GeometryReader { geo in
+        let showingDeveloped = item.hasEdits && viewModel.isLightTableShowDeveloped
+        let showingOriginal = item.hasEdits && !viewModel.isLightTableShowDeveloped
+
+        return GeometryReader { geo in
             let isTight = geo.size.width < 1044
 
             HStack(alignment: .center, spacing: isTight ? 6 : 10) {
@@ -2285,16 +2271,16 @@ struct ContactSheetView: View {
                         .truncationMode(.middle)
                 }
 
-                HStack(alignment: .center, spacing: 3) {
-                    ForEach(1...5, id: \.self) { star in
-                        Image(systemName: star <= item.rating ? "star.fill" : "star")
-                            .font(BlixType.caption)
-                            .foregroundStyle(star <= item.rating ? BlixTheme.rebateInk : BlixTheme.mutedStone.opacity(0.75))
-                            .blixCursor(.pointingHand)
-                            .onTapGesture {
-                                viewModel.setRating(item.rating == star ? 0 : star, for: item.url)
-                            }
-                    }
+                LightTableStarRatingControl(
+                    rating: item.rating,
+                    starWidth: 18,
+                    starHeight: 24,
+                    iconSize: 11,
+                    activeColor: BlixTheme.rebateInk,
+                    previewColor: BlixTheme.rebateInk.opacity(0.65),
+                    inactiveColor: BlixTheme.warmStone.opacity(0.85)
+                ) { newRating in
+                    viewModel.setRating(newRating, for: item.url)
                 }
 
                 Spacer(minLength: 6)
@@ -2330,61 +2316,55 @@ struct ContactSheetView: View {
                     }
                 }
 
-                // Fixed Viewing Tools Group — Developed toggle ALWAYS remains in its slot (disabled on undeveloped frames)
-                HStack(spacing: 6) {
-                    BlixPillButton(
-                        (item.hasEdits && viewModel.isLightTableShowDeveloped)
+                // Recessed Viewing Bay — groups Before/After, 5000K Backlight, Optical Loupe, and Filmstrip Tray
+                BlixRecessedBay {
+                    BlixBayButton(
+                        showingDeveloped
                             ? settings.t(.lightTableShowDeveloped)
                             : settings.t(.lightTableShowOriginal),
-                        icon: (item.hasEdits && viewModel.isLightTableShowDeveloped) ? "circle.lefthalf.filled" : "circle",
-                        style: .subtle,
-                        isActive: item.hasEdits && viewModel.isLightTableShowDeveloped,
+                        icon: .beforeAfter,
+                        isActive: showingOriginal,
                         isDisabled: !item.hasEdits,
-                        compact: true
+                        iconIsActive: showingOriginal
                     ) {
                         viewModel.isLightTableShowDeveloped.toggle()
                         BlixFeedback.shared.play(.loupeClick)
                     }
+                    .help("\(settings.t(.lightTableShowOriginal)) / \(settings.t(.lightTableShowDeveloped))")
 
-                    BlixPillButton(
-                        nil,
-                        icon: viewModel.isLightTableLit ? "light.panel.fill" : "light.panel",
-                        style: .subtle,
+                    BlixBayButton(
+                        icon: .backlight,
                         isActive: viewModel.isLightTableLit,
-                        compact: true
+                        activeIndicator: BlixTheme.rebateInk,
+                        showActiveLED: true,
+                        iconTint: viewModel.isLightTableLit ? BlixTheme.rebateInk : nil
                     ) {
                         viewModel.isLightTableLit.toggle()
                         BlixFeedback.shared.play(.lightSwitch)
                     }
                     .help(settings.t(.lightTableBacklightHint))
+                    .accessibilityLabel(settings.t(.lightTableBacklightHint))
 
-                    BlixPillButton(
-                        viewModel.loupeMagnification.label,
-                        icon: "magnifyingglass",
-                        style: .subtle,
+                    BlixLoupeToggleButton(
+                        magnification: viewModel.loupeMagnification,
                         isActive: viewModel.isOpticalLoupeActive,
-                        compact: true
-                    ) {
-                        viewModel.toggleOpticalLoupe()
-                    }
-                    .help(settings.t(.opticalLoupeHint))
-                    .contextMenu {
-                        ForEach(LoupeMagnification.allCases) { mag in
-                            Button(mag.label) {
-                                viewModel.loupeMagnification = mag
-                                viewModel.isOpticalLoupeActive = true
-                                viewModel.scheduleLightTableFullResUpgrade(for: item.url, immediate: true)
-                                BlixFeedback.shared.play(.loupeClick)
-                            }
+                        compactBay: true,
+                        helpText: settings.t(.opticalLoupeHint),
+                        onToggle: {
+                            viewModel.toggleOpticalLoupe()
+                        },
+                        onSelectMagnification: { mag in
+                            viewModel.loupeMagnification = mag
+                            viewModel.isOpticalLoupeActive = true
+                            viewModel.scheduleLightTableFullResUpgrade(for: item.url, immediate: true)
+                            BlixFeedback.shared.play(.loupeClick)
                         }
-                    }
+                    )
 
-                    BlixPillButton(
-                        nil,
-                        icon: "film",
-                        style: .subtle,
+                    BlixBayButton(
+                        icon: .filmstripTray,
                         isActive: settings.showLightTableFilmstrip,
-                        compact: true
+                        showActiveLED: false
                     ) {
                         withAnimation(BlixMotion.resolve(BlixMotion.panel, reduceMotion: reduceMotion)) {
                             settings.showLightTableFilmstrip.toggle()
@@ -2396,13 +2376,13 @@ struct ContactSheetView: View {
                 }
 
                 BlixHairline(axis: .vertical)
-                    .frame(height: 16)
+                    .frame(height: 14)
 
                 // Fixed Culling & Develop Actions Group
                 HStack(spacing: 6) {
                     BlixPillButton(
                         isTight ? nil : settings.t(.filterPicked),
-                        icon: item.flag == .picked ? "flag.fill" : "flag",
+                        icon: item.flag == .picked ? .pickFilled : .pick,
                         style: .subtle,
                         isActive: item.flag == .picked,
                         compact: true,
@@ -2411,21 +2391,24 @@ struct ContactSheetView: View {
                         viewModel.setFlag(item.flag == .picked ? .unflagged : .picked, for: item.url)
                     }
                     .help(settings.t(.pickAction))
+                    .accessibilityLabel(settings.t(.pickAction))
 
                     BlixPillButton(
                         isTight ? nil : settings.t(.filterRejected),
-                        icon: item.flag == .rejected ? "xmark.circle.fill" : "xmark.circle",
+                        icon: item.flag == .rejected ? .rejectFilled : .reject,
                         style: item.flag == .rejected ? .destructive : .subtle,
+                        isActive: item.flag == .rejected,
                         compact: true
                     ) {
                         viewModel.setFlag(item.flag == .rejected ? .unflagged : .rejected, for: item.url)
                     }
                     .help(settings.t(.rejectAction))
+                    .accessibilityLabel(settings.t(.rejectAction))
 
                     // Sole vermilion Red Dot element in Light Table
                     ShutterButton(
                         title: settings.t(.openInDarkroom),
-                        systemImage: "camera.filters",
+                        icon: .darkroom,
                         sound: .leverWind,
                         isDisabled: item.flag == .rejected,
                         compact: true
@@ -2445,8 +2428,7 @@ struct ContactSheetView: View {
 
     private func offlineRollState(_ roll: FilmRoll) -> some View {
         VStack(spacing: 14) {
-            Image(systemName: "externaldrive.badge.xmark")
-                .font(BlixType.display)
+            BlixIconView(icon: .offlineDrive, size: 24)
                 .foregroundStyle(BlixTheme.safelightCrimson.opacity(0.85))
             Text(settings.t(.rollOffline))
                 .font(BlixType.title)
@@ -2473,8 +2455,7 @@ struct ContactSheetView: View {
         let hasOtherFilters = (viewModel.filter.flagFilter != .all || viewModel.filter.minRating > 0)
 
         return VStack(spacing: 12) {
-            Image(systemName: hasQuery ? "magnifyingglass" : "film")
-                .font(BlixType.display)
+            BlixIconView(icon: hasQuery ? .search : .stageFilm, size: 24)
                 .foregroundStyle(BlixTheme.warmStone)
             Text(
                 hasQuery
@@ -2489,7 +2470,7 @@ struct ContactSheetView: View {
                     if hasQuery {
                         BlixPillButton(
                             settings.t(.clearSearchBtn),
-                            icon: "xmark",
+                            icon: .close,
                             style: .subtle,
                             compact: true
                         ) {
@@ -2503,7 +2484,7 @@ struct ContactSheetView: View {
                     if hasOtherFilters {
                         BlixPillButton(
                             settings.t(.resetFiltersBtn),
-                            icon: "arrow.counterclockwise",
+                            icon: .reset,
                             style: .ghost,
                             compact: true
                         ) {
@@ -2727,7 +2708,167 @@ struct ContactSheetView: View {
     }
 }
 
-// MARK: - Machined Toolbar Search Trigger & Dock Shortcut Button
+// MARK: - Machined Toolbar Search Trigger, Rating Dropdown, Compare Actions & Star Bar
+
+private struct CompactRatingMenuLabel: View {
+    let minRating: Int
+    let isActive: Bool
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovering = false
+
+    var body: some View {
+        HStack(spacing: 3) {
+            BlixIconView(
+                icon: isActive ? .starFilled : .star,
+                size: 12,
+                isActive: isActive,
+                weight: .medium
+            )
+            .foregroundStyle(
+                isActive
+                    ? BlixTheme.rebateInk
+                    : (isHovering ? BlixTheme.paperIvory : BlixTheme.warmStone)
+            )
+            if isActive {
+                Text("\(minRating)")
+                    .blixEngraving(size: 10, tracking: 0.2)
+                    .foregroundStyle(BlixTheme.paperIvory)
+            }
+            BlixIconView(
+                icon: .chevronUpDown,
+                size: 9,
+                isActive: false,
+                weight: .semibold
+            )
+            .foregroundStyle(BlixTheme.warmStone.opacity(0.85))
+        }
+        .padding(.horizontal, 7)
+        .frame(height: BlixTheme.controlHeightCompact)
+        .background(
+            (isActive || isHovering) ? BlixTheme.elevatedBg : BlixTheme.recessBg,
+            in: RoundedRectangle(cornerRadius: BlixTheme.radiusControl)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: BlixTheme.radiusControl)
+                .stroke(
+                    (isActive || isHovering) ? BlixTheme.strongBorder : BlixTheme.subtleBorder,
+                    lineWidth: 0.75
+                )
+        )
+        .blixCursor(.pointingHand)
+        .onHover { hovering in
+            withAnimation(BlixMotion.resolve(.easeOut(duration: 0.10), reduceMotion: reduceMotion)) {
+                isHovering = hovering
+            }
+        }
+    }
+}
+
+private struct CompareSlotActionButton: View {
+    let idleIcon: BlixIcon
+    let activeIcon: BlixIcon
+    let isActive: Bool
+    let accentColor: Color
+    let helpText: String
+    let accessibilityLabel: String
+    let action: () -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovered = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: BlixTheme.radiusTight)
+
+        Button(action: action) {
+            BlixIconView(
+                icon: isActive ? activeIcon : idleIcon,
+                size: 12,
+                isActive: isActive,
+                weight: .semibold
+            )
+            .foregroundStyle(
+                isActive
+                    ? BlixTheme.obsidianBg
+                    : (isHovered ? BlixTheme.paperBright : accentColor)
+            )
+            .frame(width: 24, height: 22)
+            .background(
+                isActive
+                    ? accentColor
+                    : (isHovered ? accentColor.opacity(0.24) : BlixTheme.obsidianBg.opacity(0.88)),
+                in: shape
+            )
+            .overlay(
+                shape.stroke(
+                    accentColor.opacity(isActive || isHovered ? 0.85 : 0.48),
+                    lineWidth: 0.75
+                )
+            )
+            .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .blixCursor(.pointingHand)
+        .help(helpText)
+        .accessibilityLabel(accessibilityLabel)
+        .accessibilityAddTraits(isActive ? .isSelected : [])
+        .onHover { hovering in
+            withAnimation(BlixMotion.resolve(.easeOut(duration: 0.10), reduceMotion: reduceMotion)) {
+                isHovered = hovering
+            }
+        }
+    }
+}
+
+private struct LightTableStarRatingControl: View {
+    let rating: Int
+    let starWidth: CGFloat
+    let starHeight: CGFloat
+    let iconSize: CGFloat
+    let activeColor: Color
+    let previewColor: Color
+    let inactiveColor: Color
+    let onSelect: (Int) -> Void
+
+    @State private var hoveredStar: Int?
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 0) {
+            ForEach(1...5, id: \.self) { star in
+                let isRated = star <= rating
+                let isPreviewed = hoveredStar.map { star <= $0 } ?? false
+                let isFilled = isRated || isPreviewed
+                let color = isRated ? activeColor : (isPreviewed ? previewColor : inactiveColor)
+
+                Button {
+                    onSelect(rating == star ? 0 : star)
+                } label: {
+                    BlixIconView(
+                        icon: isFilled ? .starFilled : .star,
+                        size: iconSize,
+                        isActive: isRated,
+                        weight: .medium
+                    )
+                    .foregroundStyle(color)
+                    .frame(width: starWidth, height: starHeight)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .blixCursor(.pointingHand)
+                .onHover { hovering in
+                    if hovering {
+                        hoveredStar = star
+                    } else if hoveredStar == star {
+                        hoveredStar = nil
+                    }
+                }
+            }
+        }
+        .onDisappear {
+            hoveredStar = nil
+        }
+    }
+}
 
 private struct LightTableSearchTriggerButton: View {
     let title: String
@@ -2748,13 +2889,16 @@ private struct LightTableSearchTriggerButton: View {
                         .frame(width: 4.5, height: 4.5)
                 }
 
-                Image(systemName: "magnifyingglass")
-                    .font(BlixType.caption.weight(.medium))
-                    .foregroundStyle(
-                        isDisabled
-                            ? BlixTheme.mutedStone
-                            : (isOpen || isHovered ? BlixTheme.paperIvory : BlixTheme.warmStone)
-                    )
+                BlixIconView(
+                    icon: .search,
+                    size: 12,
+                    isActive: isOpen && !isDisabled
+                )
+                .foregroundStyle(
+                    isDisabled
+                        ? BlixTheme.mutedStone
+                        : (isOpen || isHovered ? BlixTheme.paperIvory : BlixTheme.warmStone)
+                )
 
                 Text(title)
                     .font(BlixType.bodySmall.weight(.medium))

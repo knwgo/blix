@@ -336,7 +336,7 @@ struct ExportSheetView: View {
 
                 ShutterButton(
                     title: settings.t(.printAction),
-                    systemImage: "photo.artframe",
+                    icon: .printFiber,
                     sound: .none,
                     isDisabled: viewModel.isExporting || isBathAnimating || isShutterBlinking || viewModel.metadata == nil
                 ) {
@@ -369,8 +369,7 @@ struct ExportSheetView: View {
                             .controlSize(.small)
                             .tint(BlixTheme.paperIvory)
                     } else {
-                        Image(systemName: "photo")
-                            .font(BlixType.title)
+                        BlixIconView(icon: .photoPlaceholder, size: 18)
                             .foregroundStyle(BlixTheme.mutedStone)
                     }
 
@@ -380,8 +379,7 @@ struct ExportSheetView: View {
                         VStack {
                             Spacer()
                             HStack(spacing: 5) {
-                                Image(systemName: "drop.halffull")
-                                    .font(BlixType.caption)
+                                BlixIconView(icon: .analogTray, size: 12, isActive: true)
                                 Text(settings.t(.printDevelopsInTrayHint))
                                     .font(BlixType.caption.weight(.medium))
                                     .lineLimit(1)
@@ -476,7 +474,7 @@ struct ExportSheetView: View {
             PrintBenchRitualCard(
                 title: settings.t(.oneOfOneToggle),
                 subtitle: settings.t(.oneOfOneSubtitle),
-                icon: "seal",
+                icon: .analogTray,
                 isOn: $oneOfOnePrint
             )
 
@@ -484,7 +482,7 @@ struct ExportSheetView: View {
             PrintBenchRitualCard(
                 title: settings.t(.numberedPrintToggle),
                 subtitle: settings.t(.numberedPrintSubtitle),
-                icon: "number",
+                icon: .editionStamp,
                 isOn: $numberedPrint
             )
 
@@ -548,13 +546,15 @@ struct ExportSheetView: View {
                         ExportTicketRow(title: settings.t(.exportFolderLabel)) {
                             HStack(spacing: 6) {
                                 HStack(spacing: 5) {
-                                    Image(systemName: exportFolderPath.isEmpty ? "folder" : "folder.fill")
-                                        .font(BlixType.caption)
-                                        .foregroundStyle(
-                                            exportFolderPath.isEmpty
-                                                ? BlixTheme.warmStone
-                                                : BlixTheme.paperIvory
-                                        )
+                                    BlixIconView(
+                                        icon: exportFolderPath.isEmpty ? .folder : .folderFilled,
+                                        size: 12
+                                    )
+                                    .foregroundStyle(
+                                        exportFolderPath.isEmpty
+                                            ? BlixTheme.warmStone
+                                            : BlixTheme.paperIvory
+                                    )
                                     Text(
                                         exportFolderPath.isEmpty
                                             ? settings.t(.askEveryTime)
@@ -574,8 +574,7 @@ struct ExportSheetView: View {
                                         Button {
                                             exportFolderPath = ""
                                         } label: {
-                                            Image(systemName: "xmark.circle.fill")
-                                                .font(BlixType.caption)
+                                            BlixIconView(icon: .clearInput, size: 12)
                                                 .foregroundStyle(BlixTheme.warmStone.opacity(0.8))
                                         }
                                         .buttonStyle(.plain)
@@ -1281,8 +1280,7 @@ struct ExportSheetView: View {
                         if recipe.editionNumber > 0 {
                             let stampLabel = settings.t(.editionStamp)
                             HStack(alignment: .center, spacing: 5) {
-                                Image(systemName: "seal.fill")
-                                    .font(BlixType.caption)
+                                BlixIconView(icon: .editionStamp, size: 12, isActive: true)
                                     .foregroundStyle(BlixTheme.rebateInk)
                                 Group {
                                     if stampLabel.containsCJK {
@@ -1398,7 +1396,7 @@ struct ExportSheetView: View {
                     HStack {
                         BlixPillButton(
                             settings.t(.showInFinder),
-                            icon: "folder",
+                            icon: .folder,
                             style: .subtle
                         ) {
                             NSWorkspace.shared.activateFileViewerSelecting([url])
@@ -1608,7 +1606,7 @@ struct ExportSheetView: View {
 private struct PrintBenchRitualCard: View {
     let title: String
     let subtitle: String
-    let icon: String
+    let icon: BlixIcon
     @Binding var isOn: Bool
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -1617,8 +1615,7 @@ private struct PrintBenchRitualCard: View {
         HStack(alignment: .top, spacing: 10) {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
-                    Image(systemName: icon)
-                        .font(BlixType.bodySmall.weight(.semibold))
+                    BlixIconView(icon: icon, size: 15, isActive: isOn)
                         .foregroundStyle(isOn ? BlixTheme.paperIvory : BlixTheme.warmStone)
                     Text(title)
                         .font(BlixType.body.weight(.semibold))
@@ -1656,55 +1653,8 @@ private struct PrintBenchToggle: View {
     var body: some View {
         Toggle(accessibilityLabel, isOn: $isOn)
             .labelsHidden()
-            .toggleStyle(PrintBenchMechanicalToggleStyle())
+            .toggleStyle(BlixMechanicalToggleStyle())
             .accessibilityLabel(accessibilityLabel)
-    }
-}
-
-private struct PrintBenchMechanicalToggleStyle: ToggleStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        ToggleBody(isOn: configuration.$isOn)
-    }
-
-    private struct ToggleBody: View {
-        @Binding var isOn: Bool
-        @Environment(\.accessibilityReduceMotion) private var reduceMotion
-        @State private var isHovered = false
-
-        var body: some View {
-            Button {
-                withAnimation(BlixMotion.resolve(BlixMotion.lever, reduceMotion: reduceMotion)) {
-                    isOn.toggle()
-                }
-                BlixFeedback.shared.dialDetent()
-            } label: {
-                ZStack(alignment: isOn ? .trailing : .leading) {
-                    Capsule()
-                        .fill(isOn ? BlixTheme.paperIvory.opacity(0.24) : BlixTheme.recessBg)
-                        .overlay(
-                            Capsule()
-                                .stroke(
-                                    isOn
-                                        ? BlixTheme.paperIvory.opacity(0.55)
-                                        : (isHovered ? BlixTheme.strongBorder : BlixTheme.subtleBorder),
-                                    lineWidth: 0.75
-                                )
-                        )
-
-                    Circle()
-                        .fill(isOn ? BlixTheme.paperBright : BlixTheme.silverInk.opacity(0.72))
-                        .frame(width: 12, height: 12)
-                        .padding(3)
-                }
-                .frame(width: 32, height: 18)
-                .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .blixCursor(.pointingHand)
-            .onHover { hovering in
-                isHovered = hovering
-            }
-        }
     }
 }
 

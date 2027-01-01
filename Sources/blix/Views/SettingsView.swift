@@ -10,12 +10,12 @@ private enum SettingsTab: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
-    var icon: String {
+    var icon: BlixIcon {
         switch self {
-        case .general: return "slider.horizontal.3"
-        case .darkroom: return "camera.aperture"
-        case .analogPrint: return "photo.artframe"
-        case .export: return "square.and.arrow.up"
+        case .general: return .generalSliders
+        case .darkroom: return .darkroom
+        case .analogPrint: return .analogTray
+        case .export: return .exportShare
         }
     }
 
@@ -79,20 +79,19 @@ struct SettingsView: View {
 
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
+            HStack(alignment: .center, spacing: 7) {
                 if let icon = Self.appIconImage {
                     Image(nsImage: icon)
                         .resizable()
                         .aspectRatio(contentMode: .fit)
                         .frame(width: 18, height: 18)
                 } else {
-                    Image(systemName: "slider.horizontal.3")
-                        .font(BlixType.body)
+                    BlixIconView(icon: .generalSliders, size: 14)
                         .foregroundStyle(BlixTheme.silverInk)
                 }
-                Text(settings.t(.settingsTitle))
-                    .font(BlixType.titleSmall)
-                    .foregroundStyle(BlixTheme.paperIvory)
+                Text("BLIX")
+                    .blixEngraving(size: 12, tracking: 2.5, uppercase: true)
+                    .foregroundStyle(BlixTheme.silverInk)
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 16)
@@ -236,8 +235,7 @@ struct SettingsView: View {
                     HStack(spacing: 8) {
                         if cacheClearedNotice {
                             HStack(spacing: 4) {
-                                Image(systemName: "checkmark.circle.fill")
-                                    .font(BlixType.bodySmall)
+                                BlixIconView(icon: .checkmarkCircleFilled, size: 13)
                                 Text(settings.t(.cacheClearedMsg))
                                     .font(BlixType.bodySmall.weight(.medium))
                             }
@@ -402,13 +400,15 @@ struct SettingsView: View {
                 SettingsRow(title: settings.t(.defaultExportFolderLabel)) {
                     HStack(spacing: 6) {
                         HStack(spacing: 5) {
-                            Image(systemName: settings.defaultExportFolderPath.isEmpty ? "folder" : "folder.fill")
-                                .font(BlixType.caption)
-                                .foregroundStyle(
-                                    settings.defaultExportFolderPath.isEmpty
-                                        ? BlixTheme.warmStone
-                                        : BlixTheme.paperIvory
-                                )
+                            BlixIconView(
+                                icon: settings.defaultExportFolderPath.isEmpty ? .folder : .folderFilled,
+                                size: 12
+                            )
+                            .foregroundStyle(
+                                settings.defaultExportFolderPath.isEmpty
+                                    ? BlixTheme.warmStone
+                                    : BlixTheme.paperIvory
+                            )
                             Text(
                                 settings.defaultExportFolderPath.isEmpty
                                     ? settings.t(.askEveryTime)
@@ -428,8 +428,7 @@ struct SettingsView: View {
                                 Button {
                                     settings.defaultExportFolderPath = ""
                                 } label: {
-                                    Image(systemName: "xmark.circle.fill")
-                                        .font(BlixType.caption)
+                                    BlixIconView(icon: .clearInput, size: 12)
                                         .foregroundStyle(BlixTheme.warmStone.opacity(0.8))
                                 }
                                 .buttonStyle(.plain)
@@ -638,7 +637,7 @@ struct SettingsView: View {
 
 private struct SettingsSidebarRow: View {
     let title: String
-    let icon: String
+    let icon: BlixIcon
     let isSelected: Bool
     let action: () -> Void
 
@@ -652,10 +651,18 @@ private struct SettingsSidebarRow: View {
                     .fill(isSelected ? BlixTheme.paperIvory : Color.clear)
                     .frame(width: 2, height: 14)
 
-                Image(systemName: icon)
-                    .font(BlixType.body.weight(isSelected ? .semibold : .medium))
-                    .foregroundStyle(isSelected ? BlixTheme.paperIvory : BlixTheme.warmStone)
-                    .frame(width: 16)
+                BlixIconView(
+                    icon: icon,
+                    size: 14,
+                    isActive: isSelected,
+                    weight: isSelected ? .semibold : .medium
+                )
+                .foregroundStyle(
+                    isSelected
+                        ? BlixTheme.paperIvory
+                        : (isHovered ? BlixTheme.paperIvory.opacity(0.9) : BlixTheme.warmStone)
+                )
+                .frame(width: 18, height: 18)
 
                 Text(title)
                     .font(BlixType.body.weight(isSelected ? .semibold : .medium))
@@ -765,55 +772,8 @@ private struct SettingsMechanicalToggle: View {
     var body: some View {
         Toggle(accessibilityLabel, isOn: $isOn)
             .labelsHidden()
-            .toggleStyle(SettingsMechanicalToggleStyle())
+            .toggleStyle(BlixMechanicalToggleStyle())
             .accessibilityLabel(accessibilityLabel)
-    }
-}
-
-private struct SettingsMechanicalToggleStyle: ToggleStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        ToggleBody(isOn: configuration.$isOn)
-    }
-
-    private struct ToggleBody: View {
-        @Binding var isOn: Bool
-        @Environment(\.accessibilityReduceMotion) private var reduceMotion
-        @State private var isHovered = false
-
-        var body: some View {
-            Button {
-                withAnimation(BlixMotion.resolve(BlixMotion.lever, reduceMotion: reduceMotion)) {
-                    isOn.toggle()
-                }
-                BlixFeedback.shared.dialDetent()
-            } label: {
-                ZStack(alignment: isOn ? .trailing : .leading) {
-                    Capsule()
-                        .fill(isOn ? BlixTheme.paperIvory.opacity(0.24) : BlixTheme.recessBg)
-                        .overlay(
-                            Capsule()
-                                .stroke(
-                                    isOn
-                                        ? BlixTheme.paperIvory.opacity(0.55)
-                                        : (isHovered ? BlixTheme.strongBorder : BlixTheme.subtleBorder),
-                                    lineWidth: 0.75
-                                )
-                        )
-
-                    Circle()
-                        .fill(isOn ? BlixTheme.paperBright : BlixTheme.silverInk.opacity(0.72))
-                        .frame(width: 12, height: 12)
-                        .padding(3)
-                }
-                .frame(width: 32, height: 18)
-                .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .blixCursor(.pointingHand)
-            .onHover { hovering in
-                isHovered = hovering
-            }
-        }
     }
 }
 

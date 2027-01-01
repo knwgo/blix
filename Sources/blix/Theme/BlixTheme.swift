@@ -585,9 +585,29 @@ struct BlixMicroBadge: View {
 struct BlixSegmentOption<Selection: Hashable>: Identifiable {
     let value: Selection
     let title: String
-    var icon: String? = nil
+    var icon: BlixIcon? = nil
+    var activeIcon: BlixIcon? = nil
 
     var id: Selection { value }
+
+    init(
+        value: Selection,
+        title: String,
+        icon: BlixIcon? = nil,
+        activeIcon: BlixIcon? = nil
+    ) {
+        self.value = value
+        self.title = title
+        self.icon = icon
+        self.activeIcon = activeIcon
+    }
+
+    init(value: Selection, title: String, systemImage: String) {
+        self.value = value
+        self.title = title
+        self.icon = .sf(systemImage)
+        self.activeIcon = nil
+    }
 }
 
 struct BlixUnderlineTabs<Selection: Hashable>: View {
@@ -607,6 +627,7 @@ struct BlixUnderlineTabs<Selection: Hashable>: View {
             ForEach(options) { option in
                 let isSelected = selection == option.value
                 let isHovered = hoveredValue == option.value
+                let resolvedIcon = isSelected ? (option.activeIcon ?? option.icon) : option.icon
                 Button {
                     guard selection != option.value else { return }
                     withAnimation(BlixMotion.resolve(BlixMotion.detent, reduceMotion: reduceMotion)) {
@@ -617,9 +638,13 @@ struct BlixUnderlineTabs<Selection: Hashable>: View {
                     Group {
                         if verticalLayout {
                             VStack(spacing: 4) {
-                                if let icon = option.icon {
-                                    Image(systemName: icon)
-                                        .font(BlixType.body.weight(isSelected ? .semibold : .regular))
+                                if let resolvedIcon {
+                                    BlixIconView(
+                                        icon: resolvedIcon,
+                                        size: 14,
+                                        isActive: isSelected,
+                                        weight: isSelected ? .semibold : .regular
+                                    )
                                 }
                                 if !option.title.isEmpty {
                                     Text(option.title)
@@ -631,10 +656,14 @@ struct BlixUnderlineTabs<Selection: Hashable>: View {
                             .padding(.vertical, 8)
                             .padding(.horizontal, 2)
                         } else {
-                            HStack(spacing: 5) {
-                                if let icon = option.icon {
-                                    Image(systemName: icon)
-                                        .font((compact ? BlixType.bodySmall : BlixType.body).weight(isSelected ? .semibold : .regular))
+                            HStack(spacing: 4) {
+                                if let resolvedIcon {
+                                    BlixIconView(
+                                        icon: resolvedIcon,
+                                        size: compact ? 12 : 13,
+                                        isActive: isSelected,
+                                        weight: isSelected ? .semibold : .medium
+                                    )
                                 }
                                 if !option.title.isEmpty {
                                     Text(option.title)
@@ -688,6 +717,7 @@ struct BlixSegmentedControl<Selection: Hashable>: View {
             ForEach(options) { option in
                 let isSelected = selection == option.value
                 let isHovered = hoveredValue == option.value
+                let resolvedIcon = isSelected ? (option.activeIcon ?? option.icon) : option.icon
                 Button {
                     guard selection != option.value else { return }
                     withAnimation(BlixMotion.resolve(BlixMotion.detent, reduceMotion: reduceMotion)) {
@@ -696,9 +726,13 @@ struct BlixSegmentedControl<Selection: Hashable>: View {
                     BlixFeedback.shared.dialDetent()
                 } label: {
                     HStack(spacing: 4) {
-                        if let icon = option.icon {
-                            Image(systemName: icon)
-                                .font((compact ? BlixType.caption : BlixType.bodySmall).weight(isSelected ? .semibold : .regular))
+                        if let resolvedIcon {
+                            BlixIconView(
+                                icon: resolvedIcon,
+                                size: compact ? 12 : 13,
+                                isActive: isSelected,
+                                weight: isSelected ? .semibold : .medium
+                            )
                         }
                         if !option.title.isEmpty {
                             Text(option.title)
@@ -756,11 +790,12 @@ enum BlixButtonStyle {
 
 struct BlixPillButton: View {
     let title: String?
-    var icon: String? = nil
+    var icon: BlixIcon? = nil
     var style: BlixButtonStyle = .subtle
     var isActive: Bool = false
     var isDisabled: Bool = false
     var compact: Bool = false
+    var expandWidth: Bool = false
     var activeIndicator: Color? = nil
     var showActiveDot: Bool = true
     let action: () -> Void
@@ -770,11 +805,12 @@ struct BlixPillButton: View {
 
     init(
         _ title: String? = nil,
-        icon: String? = nil,
+        icon: BlixIcon? = nil,
         style: BlixButtonStyle = .subtle,
         isActive: Bool = false,
         isDisabled: Bool = false,
         compact: Bool = false,
+        expandWidth: Bool = false,
         activeIndicator: Color? = nil,
         showActiveDot: Bool = true,
         action: @escaping () -> Void
@@ -785,9 +821,36 @@ struct BlixPillButton: View {
         self.isActive = isActive
         self.isDisabled = isDisabled
         self.compact = compact
+        self.expandWidth = expandWidth
         self.activeIndicator = activeIndicator
         self.showActiveDot = showActiveDot
         self.action = action
+    }
+
+    init(
+        _ title: String? = nil,
+        icon: String,
+        style: BlixButtonStyle = .subtle,
+        isActive: Bool = false,
+        isDisabled: Bool = false,
+        compact: Bool = false,
+        expandWidth: Bool = false,
+        activeIndicator: Color? = nil,
+        showActiveDot: Bool = true,
+        action: @escaping () -> Void
+    ) {
+        self.init(
+            title,
+            icon: .sf(icon),
+            style: style,
+            isActive: isActive,
+            isDisabled: isDisabled,
+            compact: compact,
+            expandWidth: expandWidth,
+            activeIndicator: activeIndicator,
+            showActiveDot: showActiveDot,
+            action: action
+        )
     }
 
     private var isIconOnly: Bool {
@@ -855,22 +918,26 @@ struct BlixPillButton: View {
     }
 
     var body: some View {
-        let semanticIndicator = (isActive && showActiveDot && !isDisabled && (style == .subtle || style == .ghost))
-            ? activeIndicator
-            : nil
-        let showSideDot = semanticIndicator != nil && !isIconOnly
-        let showBottomLED = semanticIndicator != nil && isIconOnly
+        let canShowIndicator = isActive && showActiveDot && !isDisabled && (style == .subtle || style == .ghost)
+        let showSideDot = canShowIndicator && !isIconOnly && activeIndicator != nil
+        let showBottomLED = canShowIndicator && isIconOnly
+        let bottomLEDColor = activeIndicator ?? BlixTheme.paperIvory.opacity(0.85)
+        let iconSize: CGFloat = isIconOnly ? 14 : (compact ? 13 : 14)
 
         Button(action: action) {
             HStack(spacing: 5) {
-                if showSideDot, let dotColor = semanticIndicator {
+                if showSideDot, let dotColor = activeIndicator {
                     Circle()
                         .fill(dotColor)
                         .frame(width: 4, height: 4)
                 }
-                if let icon = icon {
-                    Image(systemName: icon)
-                        .font((compact ? BlixType.bodySmall : BlixType.body).weight(style == .prominent ? .semibold : .medium))
+                if let icon {
+                    BlixIconView(
+                        icon: icon,
+                        size: iconSize,
+                        isActive: isActive && !isDisabled,
+                        weight: style == .prominent ? .semibold : .medium
+                    )
                 }
                 if let title = title, !title.isEmpty {
                     Text(title)
@@ -879,13 +946,14 @@ struct BlixPillButton: View {
                 }
             }
             .foregroundStyle(foregroundColor)
-            .padding(.horizontal, isIconOnly ? (compact ? 7 : 8) : (compact ? 10 : 12))
-            .padding(.vertical, compact ? 4 : 6)
+            .padding(.horizontal, isIconOnly ? (compact ? 6 : 8) : (compact ? 10 : 12))
+            .frame(maxWidth: expandWidth ? .infinity : nil)
+            .frame(height: compact ? BlixTheme.controlHeightCompact : BlixTheme.controlHeightRegular)
             .background(backgroundColor, in: RoundedRectangle(cornerRadius: BlixTheme.radiusControl))
             .overlay(alignment: .bottom) {
-                if showBottomLED, let ledColor = semanticIndicator {
+                if showBottomLED {
                     Rectangle()
-                        .fill(ledColor)
+                        .fill(bottomLEDColor)
                         .frame(width: 12, height: 1.5)
                         .padding(.bottom, 1)
                 }
@@ -898,7 +966,7 @@ struct BlixPillButton: View {
         }
         .buttonStyle(.plain)
         .disabled(isDisabled)
-        .fixedSize()
+        .fixedSize(horizontal: !expandWidth, vertical: true)
         .blixCursor(.pointingHand, isEnabled: !isDisabled)
         .accessibilityAddTraits(isActive ? .isSelected : [])
         .onHover { hovering in
@@ -3061,7 +3129,7 @@ private struct ShutterPlungerStyle: ButtonStyle {
 
 struct ShutterButton: View {
     let title: String
-    var systemImage: String? = nil
+    var icon: BlixIcon? = nil
     var shortcutHint: String? = nil
     var sound: ShutterSound = .shutterRelease
     var isDisabled: Bool = false
@@ -3070,6 +3138,44 @@ struct ShutterButton: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovering = false
+
+    init(
+        title: String,
+        icon: BlixIcon? = nil,
+        shortcutHint: String? = nil,
+        sound: ShutterSound = .shutterRelease,
+        isDisabled: Bool = false,
+        compact: Bool = false,
+        action: @escaping () -> Void
+    ) {
+        self.title = title
+        self.icon = icon
+        self.shortcutHint = shortcutHint
+        self.sound = sound
+        self.isDisabled = isDisabled
+        self.compact = compact
+        self.action = action
+    }
+
+    init(
+        title: String,
+        systemImage: String,
+        shortcutHint: String? = nil,
+        sound: ShutterSound = .shutterRelease,
+        isDisabled: Bool = false,
+        compact: Bool = false,
+        action: @escaping () -> Void
+    ) {
+        self.init(
+            title: title,
+            icon: .sf(systemImage),
+            shortcutHint: shortcutHint,
+            sound: sound,
+            isDisabled: isDisabled,
+            compact: compact,
+            action: action
+        )
+    }
 
     var body: some View {
         Button {
@@ -3085,9 +3191,13 @@ struct ShutterButton: View {
             action()
         } label: {
             HStack(alignment: .center, spacing: 6) {
-                if let systemImage {
-                    Image(systemName: systemImage)
-                        .font((compact ? BlixType.bodySmall : BlixType.body).weight(.semibold))
+                if let icon {
+                    BlixIconView(
+                        icon: icon,
+                        size: compact ? 13 : 14,
+                        isActive: false,
+                        weight: .semibold
+                    )
                 }
                 Text(title)
                     .font((compact ? BlixType.bodySmall : BlixType.body).weight(.semibold))
@@ -3140,12 +3250,18 @@ enum ModeDialStyle {
 struct ModeDialItem<Selection: Hashable>: Identifiable {
     let id: Selection
     let title: String
-    var systemImage: String? = nil
+    var icon: BlixIcon? = nil
 
-    init(id: Selection, title: String, systemImage: String? = nil) {
+    init(id: Selection, title: String, icon: BlixIcon? = nil) {
         self.id = id
         self.title = title
-        self.systemImage = systemImage
+        self.icon = icon
+    }
+
+    init(id: Selection, title: String, systemImage: String) {
+        self.id = id
+        self.title = title
+        self.icon = .sf(systemImage)
     }
 }
 
@@ -3217,9 +3333,13 @@ struct ModeDial<Selection: Hashable>: View {
         switch style {
         case .topBar:
             HStack(spacing: 5) {
-                if let systemImage = item.systemImage {
-                    Image(systemName: systemImage)
-                        .font(BlixType.bodySmall.weight(isSelected ? .semibold : .regular))
+                if let icon = item.icon {
+                    BlixIconView(
+                        icon: icon,
+                        size: 14,
+                        isActive: isSelected,
+                        weight: isSelected ? .semibold : .medium
+                    )
                 }
                 if !compactIconOnly && !item.title.isEmpty {
                     Text(item.title)
@@ -3228,13 +3348,17 @@ struct ModeDial<Selection: Hashable>: View {
                 }
             }
             .padding(.horizontal, compactIconOnly ? 8 : 10)
-            .frame(height: BlixTheme.controlHeightCompact)
+            .frame(height: 22)
 
         case .inspector:
-            VStack(spacing: 3) {
-                if let systemImage = item.systemImage {
-                    Image(systemName: systemImage)
-                        .font(BlixType.body.weight(isSelected ? .semibold : .regular))
+            VStack(spacing: 4) {
+                if let icon = item.icon {
+                    BlixIconView(
+                        icon: icon,
+                        size: 15,
+                        isActive: isSelected,
+                        weight: isSelected ? .semibold : .medium
+                    )
                 }
                 if !compactIconOnly && !item.title.isEmpty {
                     Text(item.title)
@@ -3243,7 +3367,7 @@ struct ModeDial<Selection: Hashable>: View {
                         .minimumScaleFactor(0.85)
                 }
             }
-            .padding(.vertical, 6)
+            .padding(.vertical, 7)
             .padding(.horizontal, 4)
         }
     }
@@ -3330,29 +3454,66 @@ struct MeterLED: View {
 
 struct BlixMenuLabel: View {
     let title: String
-    var icon: String? = nil
+    var icon: BlixIcon? = nil
     var isActive: Bool = false
+    var iconTint: Color? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovering = false
 
+    init(
+        title: String,
+        icon: BlixIcon? = nil,
+        isActive: Bool = false,
+        iconTint: Color? = nil
+    ) {
+        self.title = title
+        self.icon = icon
+        self.isActive = isActive
+        self.iconTint = iconTint
+    }
+
+    init(
+        title: String,
+        icon: String,
+        isActive: Bool = false,
+        iconTint: Color? = nil
+    ) {
+        self.init(
+            title: title,
+            icon: .sf(icon),
+            isActive: isActive,
+            iconTint: iconTint
+        )
+    }
+
     var body: some View {
         HStack(spacing: 5) {
-            if let icon = icon {
-                Image(systemName: icon)
-                    .font(BlixType.caption)
-                    .foregroundStyle(isActive || isHovering ? BlixTheme.paperIvory : BlixTheme.warmStone)
+            if let icon {
+                BlixIconView(
+                    icon: icon,
+                    size: 12,
+                    isActive: isActive,
+                    weight: .medium
+                )
+                .foregroundStyle(iconTint ?? (isActive || isHovering ? BlixTheme.paperIvory : BlixTheme.warmStone))
             }
-            Text(title)
-                .font(BlixType.bodySmall.weight(.medium))
-                .foregroundStyle(isActive || isHovering ? BlixTheme.paperIvory : BlixTheme.silverInk)
-                .lineLimit(1)
-            Image(systemName: "chevron.up.chevron.down")
-                .font(BlixType.caption.weight(.semibold))
-                .foregroundStyle(BlixTheme.warmStone.opacity(0.85))
+            if !title.isEmpty {
+                Text(title)
+                    .font(BlixType.bodySmall.weight(.medium))
+                    .foregroundStyle(isActive || isHovering ? BlixTheme.paperIvory : BlixTheme.silverInk)
+                    .lineLimit(1)
+            }
+            BlixIconView(
+                icon: .chevronUpDown,
+                size: 10,
+                isActive: false,
+                weight: .semibold
+            )
+            .foregroundStyle(BlixTheme.warmStone.opacity(0.85))
         }
         .padding(.horizontal, 8)
-        .padding(.vertical, 4)
+        .frame(height: BlixTheme.controlHeightCompact)
         .background(
             (isActive || isHovering) ? BlixTheme.elevatedBg : BlixTheme.recessBg,
             in: RoundedRectangle(cornerRadius: BlixTheme.radiusControl)
@@ -3370,35 +3531,6 @@ struct BlixMenuLabel: View {
                 isHovering = hovering
             }
         }
-    }
-}
-
-// MARK: - 35mm Film Sprocket Perforations
-
-struct FilmSprocketStrip: View {
-    var holeWidth: CGFloat = 8.5
-    var holeHeight: CGFloat = 4.5
-    var spacing: CGFloat = 11
-
-    var body: some View {
-        GeometryReader { geo in
-            let step = holeWidth + spacing
-            let count = max(1, Int(geo.size.width / step) + 1)
-            HStack(spacing: spacing) {
-                ForEach(0..<count, id: \.self) { _ in
-                    RoundedRectangle(cornerRadius: 1)
-                        .fill(Color(white: 0.025))
-                        .frame(width: holeWidth, height: holeHeight)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 1)
-                                .stroke(Color.white.opacity(0.055), lineWidth: 0.5)
-                        )
-                }
-            }
-            .frame(width: geo.size.width, height: geo.size.height, alignment: .leading)
-            .clipped()
-        }
-        .frame(height: holeHeight + 4)
     }
 }
 

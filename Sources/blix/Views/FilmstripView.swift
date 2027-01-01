@@ -219,12 +219,10 @@ private struct FilmstripFrameCell: View {
                                 .frame(width: 4.5, height: 4.5)
                         }
                         if item.flag == .picked {
-                            Image(systemName: "flag.fill")
-                                .font(BlixType.caption)
+                            BlixIconView(icon: .pickFilled, size: 11, isActive: true)
                                 .foregroundStyle(BlixTheme.pickEmerald)
                         } else if item.flag == .rejected {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(BlixType.caption)
+                            BlixIconView(icon: .rejectFilled, size: 11, isActive: true)
                                 .foregroundStyle(BlixTheme.safelightCrimson)
                         }
                     }
@@ -270,8 +268,7 @@ private struct FilmstripFrameCell: View {
                     HStack(alignment: .center, spacing: 1.5) {
                         Text("\(item.rating)")
                             .blixEngraving(size: 10, tracking: 0.2)
-                        Image(systemName: "star.fill")
-                            .font(BlixType.caption)
+                        BlixIconView(icon: .starFilled, size: 10, isActive: true)
                     }
                     .foregroundStyle(BlixTheme.rebateInk)
                 }

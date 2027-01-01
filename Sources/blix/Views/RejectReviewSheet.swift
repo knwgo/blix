@@ -28,8 +28,7 @@ struct RejectReviewSheet: View {
         VStack(alignment: .leading, spacing: 0) {
             // Top Plate Header
             HStack(alignment: .center, spacing: 12) {
-                Image(systemName: "trash")
-                    .font(BlixType.titleSmall)
+                BlixIconView(icon: .trash, size: 14, weight: .semibold)
                     .foregroundStyle(BlixTheme.safelightCrimson)
                     .frame(width: 28, height: 28)
                     .background(BlixTheme.recessBg, in: RoundedRectangle(cornerRadius: BlixTheme.radiusControl))
@@ -57,8 +56,7 @@ struct RejectReviewSheet: View {
             VStack(alignment: .leading, spacing: 12) {
                 // Reassurance banner (macOS Trash — non-destructive)
                 HStack(spacing: 8) {
-                    Image(systemName: "shield.checkered")
-                        .font(BlixType.body)
+                    BlixIconView(icon: .recoverableTrash, size: 13)
                         .foregroundStyle(BlixTheme.pickEmerald)
                     Text(settings.t(.rejectReviewNotice))
                         .font(BlixType.bodySmall)
@@ -84,8 +82,7 @@ struct RejectReviewSheet: View {
                 // Grid of rejected frames (portrait-aware .fit)
                 if rejected.isEmpty {
                     VStack(spacing: 12) {
-                        Image(systemName: "checkmark.circle")
-                            .font(BlixType.display)
+                        BlixIconView(icon: .checkmarkCircle, size: 22)
                             .foregroundStyle(BlixTheme.pickEmerald)
                         Text(settings.t(.allRejectedRescued))
                             .font(BlixType.body)
@@ -135,7 +132,7 @@ struct RejectReviewSheet: View {
 
                 BlixPillButton(
                     "\(settings.t(.moveToTrashAction)) (\(rejected.count))",
-                    icon: "trash",
+                    icon: .trash,
                     style: .destructive,
                     isDisabled: rejected.isEmpty
                 ) {
@@ -174,8 +171,7 @@ struct RejectReviewSheet: View {
                             .clipShape(RoundedRectangle(cornerRadius: BlixTheme.radiusTight))
                             .padding(4)
                     } else {
-                        Image(systemName: "photo")
-                            .font(BlixType.title)
+                        BlixIconView(icon: .photoPlaceholder, size: 16)
                             .foregroundStyle(BlixTheme.mutedStone)
                     }
                 }
