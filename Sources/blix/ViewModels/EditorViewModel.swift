@@ -489,6 +489,40 @@ final class EditorViewModel: ObservableObject {
     @Published var showRollsSidebar: Bool = true
     @Published var showRejectReviewSheet: Bool = false
     @Published var showShortcutsPopover: Bool = false
+    @Published var isLightTableSearchPresented: Bool = false
+    @Published var lightTableSearchFocusToken: Int = 0
+    @Published var isSearchInputFocused: Bool = false
+
+    var canUseLightTableSearch: Bool {
+        workspaceMode == .contactSheet && !isFocusCullingMode && !isCompareMode && !libraryItems.isEmpty
+    }
+
+    var currentScopeTotalBeforeSearch: Int {
+        let scopeFilter = LibraryFilter(flagFilter: filter.flagFilter, minRating: filter.minRating, searchText: "")
+        return libraryItems.reduce(0) { $0 + (scopeFilter.matches($1) ? 1 : 0) }
+    }
+
+    var searchMatchesAcrossAllFramesCount: Int {
+        let q = filter.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return libraryItems.count }
+        let allFilter = LibraryFilter(flagFilter: .all, minRating: 0, searchText: q)
+        return libraryItems.reduce(0) { $0 + (allFilter.matches($1) ? 1 : 0) }
+    }
+
+    func openLightTableSearch() {
+        guard canUseLightTableSearch else { return }
+        showShortcutsPopover = false
+        isLightTableSearchPresented = true
+        lightTableSearchFocusToken &+= 1
+    }
+
+    func closeLightTableSearch(clearQuery: Bool = true) {
+        if clearQuery && !filter.searchText.isEmpty {
+            filter.searchText = ""
+        }
+        isLightTableSearchPresented = false
+        isSearchInputFocused = false
+    }
 
     /// Standalone window bridges wired by `BlixApp` (`Window(..., id: "settings" / "about")`).
     var openSettingsHandler: (() -> Void)?
@@ -2698,6 +2732,7 @@ final class EditorViewModel: ObservableObject {
     }
 
     func handlePickShortcut() {
+        guard !(NSApp.keyWindow?.firstResponder is NSTextView), !showShortcutsPopover else { return }
         if workspaceMode == .contactSheet && isCompareMode {
             pickInCompare(at: compareFocusIndex)
         } else if workspaceMode == .contactSheet && isFocusCullingMode {
@@ -2708,6 +2743,7 @@ final class EditorViewModel: ObservableObject {
     }
 
     func handleRejectShortcut() {
+        guard !(NSApp.keyWindow?.firstResponder is NSTextView), !showShortcutsPopover else { return }
         if workspaceMode == .contactSheet && isCompareMode {
             eliminateFromCompare(at: compareFocusIndex)
         } else if workspaceMode == .contactSheet && isFocusCullingMode {
@@ -2715,6 +2751,21 @@ final class EditorViewModel: ObservableObject {
         } else {
             setFlag(.rejected)
         }
+    }
+
+    func handleUnflagShortcut() {
+        guard !(NSApp.keyWindow?.firstResponder is NSTextView), !showShortcutsPopover else { return }
+        setFlag(.unflagged)
+    }
+
+    func handleToggleBeforeShortcut() {
+        guard !(NSApp.keyWindow?.firstResponder is NSTextView), !showShortcutsPopover else { return }
+        showBefore.toggle()
+    }
+
+    func handleToggleLoupeShortcut() {
+        guard !(NSApp.keyWindow?.firstResponder is NSTextView), !showShortcutsPopover else { return }
+        toggleOpticalLoupe()
     }
 
     func selectNextPhoto() {

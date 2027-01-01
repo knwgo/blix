@@ -87,13 +87,13 @@ struct ContactSheetView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var gridLightboxNamespace
     @FocusState private var isFocused: Bool
+    @FocusState private var isSearchFieldFocused: Bool
     @StateObject private var arrowKeyUpMonitor = ArrowKeyUpMonitor()
 
     @State private var hoveredItemURL: URL?
     @State private var hoveredFilter: FlagFilter?
     @State private var lastGridTap: (url: URL, time: Date)?
     @State private var syncedCompareLoupeUV: CGPoint?
-    @State private var isCompactSearchPresented = false
     @State private var diffuserBrightness: Double
     @State private var ignitionTask: Task<Void, Never>?
 
@@ -122,7 +122,37 @@ struct ContactSheetView: View {
     private static let unlitStagePadding: CGFloat = 12
 
     private var isTextEditingActive: Bool {
-        NSApp.keyWindow?.firstResponder is NSTextView
+        isSearchFieldFocused || (NSApp.keyWindow?.firstResponder is NSTextView)
+    }
+
+    private var isSearchBarVisible: Bool {
+        viewModel.canUseLightTableSearch && (viewModel.isLightTableSearchPresented || !viewModel.filter.searchText.isEmpty)
+    }
+
+    private var isPersistentShortcutDockVisible: Bool {
+        let isRollOffline = viewModel.activeRoll.map { !$0.isAvailable } ?? false
+        guard !isRollOffline else { return false }
+        if viewModel.isCompareMode { return true }
+        return viewModel.isFocusCullingMode && !viewModel.isCullingSummaryVisible
+    }
+
+    private func openAndFocusSearch() {
+        withAnimation(BlixMotion.resolve(BlixMotion.panel, reduceMotion: reduceMotion)) {
+            viewModel.openLightTableSearch()
+        }
+        DispatchQueue.main.async {
+            isSearchFieldFocused = true
+        }
+    }
+
+    private func dismissLightTableSearch(clearQuery: Bool = true) {
+        isSearchFieldFocused = false
+        withAnimation(BlixMotion.resolve(BlixMotion.panel, reduceMotion: reduceMotion)) {
+            viewModel.closeLightTableSearch(clearQuery: clearQuery)
+        }
+        DispatchQueue.main.async {
+            isFocused = true
+        }
     }
 
     private var loupeModeBinding: Binding<Bool> {
@@ -141,6 +171,17 @@ struct ContactSheetView: View {
     }
 
     var body: some View {
+        applyKeyHandlers(
+            applyStateObservers(
+                rootLayout
+                    .focusable()
+                    .focusEffectDisabled()
+                    .focused($isFocused)
+            )
+        )
+    }
+
+    private var rootLayout: some View {
         HStack(spacing: 0) {
             if !viewModel.isFocusCullingMode && viewModel.showRollsSidebar && !viewModel.rolls.isEmpty {
                 RollsSidebarView(viewModel: viewModel, settings: settings)
@@ -154,243 +195,293 @@ struct ContactSheetView: View {
                     cullingToolbar
                 }
 
-                ZStack {
-                    if let roll = viewModel.activeRoll, !roll.isAvailable {
-                        offlineRollState(roll)
-                    } else if viewModel.isCullingSummaryVisible {
-                        cullingSummaryView
-                    } else if viewModel.isCompareMode {
-                        compareLightTableView
-                    } else if viewModel.filteredItems.isEmpty {
-                        emptyFilterState
-                    } else if viewModel.isLoupeMode || viewModel.isFocusCullingMode {
-                        loupeLightTable
-                    } else {
-                        contactSheetGrid
-                    }
+                if isSearchBarVisible {
+                    lightTableSearchBar
+                        .transition(.move(edge: .top).combined(with: .opacity))
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                stageContent
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                if isPersistentShortcutDockVisible {
+                    BlixHairline()
+                    persistentShortcutDock
+                }
             }
             .background(BlixTheme.obsidianBg)
+            .animation(
+                BlixMotion.resolve(BlixMotion.panel, reduceMotion: reduceMotion),
+                value: isSearchBarVisible
+            )
         }
-        .focusable()
-        .focusEffectDisabled()
-        .focused($isFocused)
-        .onAppear {
-            isFocused = true
-            diffuserBrightness = viewModel.isLightTableLit ? 1.0 : 0.0
-            lastHandledSwitchID = viewModel.lastFrameSwitch?.id
-            lastHandledRapidSettledToken = viewModel.rapidBrowseSettledToken
-            arrowKeyUpMonitor.install { [weak viewModel] in
-                viewModel?.endRapidBrowseIfNeeded()
-            }
-        }
-        .onDisappear {
-            arrowKeyUpMonitor.teardown()
-            ignitionTask?.cancel()
-            ignitionTask = nil
-            cancelStageSwitchTasks()
-        }
-        .onChange(of: viewModel.isLightTableLit) { _, isLit in
-            cancelStageSwitchTasks()
-            runBacklightTransition(to: isLit)
-        }
-        .onChange(of: viewModel.isLoupeMode) { _, _ in
-            cancelStageSwitchTasks()
-        }
-        .onChange(of: viewModel.isCompareMode) { _, _ in
-            cancelStageSwitchTasks()
-        }
-        .onChange(of: settings.showLightTableFilmstrip) { _, _ in
-            cancelStageSwitchTasks()
-        }
-        .onChange(of: viewModel.lastFrameSwitch?.id) { _, newID in
-            guard let event = viewModel.lastFrameSwitch,
-                  newID == event.id,
-                  newID != lastHandledSwitchID else { return }
-            lastHandledSwitchID = newID
-            handleLightTableStageSwitch(event)
-        }
-        .onChange(of: viewModel.rapidBrowseSettledToken) { _, newToken in
-            guard let newToken, newToken != lastHandledRapidSettledToken else { return }
-            lastHandledRapidSettledToken = newToken
-            handleRapidBrowseSettled()
-        }
-        .onKeyPress(.escape) {
-            if isCompactSearchPresented {
-                isCompactSearchPresented = false
-                return .handled
-            }
-            if viewModel.showShortcutsPopover {
-                viewModel.showShortcutsPopover = false
-                return .handled
-            }
-            if isTextEditingActive { return .ignored }
-            if viewModel.isCompareMode {
-                viewModel.exitCompareMode()
-                return .handled
+    }
+
+    private var stageContent: some View {
+        ZStack {
+            if let roll = viewModel.activeRoll, !roll.isAvailable {
+                offlineRollState(roll)
             } else if viewModel.isCullingSummaryVisible {
-                viewModel.isCullingSummaryVisible = false
-                return .handled
-            } else if !viewModel.isLightTableLit && viewModel.lightTableZoomScale > 1.01 {
-                viewModel.resetLightTableZoom()
-                return .handled
-            } else if viewModel.isFocusCullingMode {
+                cullingSummaryView
+            } else if viewModel.isCompareMode {
+                compareLightTableView
+            } else if viewModel.filteredItems.isEmpty {
+                emptyFilterState
+            } else if viewModel.isLoupeMode || viewModel.isFocusCullingMode {
+                loupeLightTable
+            } else {
+                contactSheetGrid
+            }
+        }
+    }
+
+    private func applyStateObservers<V: View>(_ content: V) -> some View {
+        content
+            .onAppear {
+                isFocused = true
+                diffuserBrightness = viewModel.isLightTableLit ? 1.0 : 0.0
+                lastHandledSwitchID = viewModel.lastFrameSwitch?.id
+                lastHandledRapidSettledToken = viewModel.rapidBrowseSettledToken
+                arrowKeyUpMonitor.install { [weak viewModel] in
+                    viewModel?.endRapidBrowseIfNeeded()
+                }
+            }
+            .onDisappear {
+                arrowKeyUpMonitor.teardown()
+                ignitionTask?.cancel()
+                ignitionTask = nil
+                cancelStageSwitchTasks()
+                viewModel.isSearchInputFocused = false
+            }
+            .onChange(of: isSearchFieldFocused) { _, focused in
+                viewModel.isSearchInputFocused = focused
+            }
+            .onChange(of: viewModel.lightTableSearchFocusToken) { _, _ in
+                guard isSearchBarVisible else { return }
+                DispatchQueue.main.async {
+                    isSearchFieldFocused = true
+                }
+            }
+            .onChange(of: isSearchBarVisible) { _, _ in
+                cancelStageSwitchTasks()
+            }
+            .onChange(of: viewModel.showShortcutsPopover) { _, showing in
+                if showing && isSearchFieldFocused {
+                    isSearchFieldFocused = false
+                }
+            }
+            .onChange(of: viewModel.isLightTableLit) { _, isLit in
+                cancelStageSwitchTasks()
+                runBacklightTransition(to: isLit)
+            }
+            .onChange(of: viewModel.isLoupeMode) { _, _ in
+                cancelStageSwitchTasks()
+            }
+            .onChange(of: viewModel.isCompareMode) { _, _ in
+                cancelStageSwitchTasks()
+            }
+            .onChange(of: settings.showLightTableFilmstrip) { _, _ in
+                cancelStageSwitchTasks()
+            }
+            .onChange(of: viewModel.lastFrameSwitch?.id) { _, newID in
+                guard let event = viewModel.lastFrameSwitch,
+                      newID == event.id,
+                      newID != lastHandledSwitchID else { return }
+                lastHandledSwitchID = newID
+                handleLightTableStageSwitch(event)
+            }
+            .onChange(of: viewModel.rapidBrowseSettledToken) { _, newToken in
+                guard let newToken, newToken != lastHandledRapidSettledToken else { return }
+                lastHandledRapidSettledToken = newToken
+                handleRapidBrowseSettled()
+            }
+    }
+
+    private func applyKeyHandlers<V: View>(_ content: V) -> some View {
+        content
+            .onKeyPress(.escape) { handleEscapeKey() }
+            .onKeyPress(.leftArrow) { handleArrowStep(direction: -1) }
+            .onKeyPress(.rightArrow) { handleArrowStep(direction: 1) }
+            .onKeyPress(.upArrow) { handleVerticalArrow(isUp: true) }
+            .onKeyPress(.downArrow) { handleVerticalArrow(isUp: false) }
+            .onKeyPress(.delete) { handleDeleteKey() }
+            .onKeyPress(.return) { handleReturnKey() }
+            .onKeyPress(characters: CharacterSet(charactersIn: "pPxXuUzZfFcCtT?+=012345")) { press in
+                handleCharacterKeyPress(press)
+            }
+    }
+
+    private func handleEscapeKey() -> KeyPress.Result {
+        if viewModel.showShortcutsPopover {
+            withAnimation(BlixMotion.resolve(BlixMotion.panel, reduceMotion: reduceMotion)) {
+                viewModel.showShortcutsPopover = false
+            }
+            return .handled
+        }
+        if isSearchFieldFocused {
+            dismissLightTableSearch(clearQuery: true)
+            return .handled
+        }
+        if isTextEditingActive { return .ignored }
+        if viewModel.isCompareMode {
+            viewModel.exitCompareMode()
+            return .handled
+        } else if viewModel.isCullingSummaryVisible {
+            viewModel.isCullingSummaryVisible = false
+            return .handled
+        } else if !viewModel.isLightTableLit && viewModel.lightTableZoomScale > 1.01 {
+            viewModel.resetLightTableZoom()
+            return .handled
+        } else if viewModel.isFocusCullingMode {
+            viewModel.exitFocusCulling()
+            return .handled
+        } else if isSearchBarVisible {
+            dismissLightTableSearch(clearQuery: true)
+            return .handled
+        }
+        return .ignored
+    }
+
+    private func handleArrowStep(direction: Int) -> KeyPress.Result {
+        if isTextEditingActive { return .ignored }
+        if viewModel.isCompareMode {
+            let nextIdx = max(0, min(max(0, viewModel.compareURLs.count - 1), viewModel.compareFocusIndex + direction))
+            viewModel.compareFocusIndex = nextIdx
+            if viewModel.compareURLs.indices.contains(nextIdx) {
+                viewModel.selectedItemURL = viewModel.compareURLs[nextIdx]
+            }
+            return .handled
+        }
+        viewModel.isCullingSummaryVisible = false
+        let isRepeat = (NSApp.currentEvent?.type == .keyDown && NSApp.currentEvent?.isARepeat == true)
+        viewModel.stepFrame(direction: direction, isKeyRepeat: isRepeat)
+        return .handled
+    }
+
+    private func handleVerticalArrow(isUp: Bool) -> KeyPress.Result {
+        if isTextEditingActive { return .ignored }
+        if viewModel.isCompareMode {
+            if isUp {
+                viewModel.pickInCompare(at: viewModel.compareFocusIndex)
+            } else {
+                viewModel.eliminateFromCompare(at: viewModel.compareFocusIndex)
+            }
+            return .handled
+        } else if viewModel.isFocusCullingMode {
+            viewModel.setCullFlagAndAdvance(isUp ? .picked : .rejected)
+            return .handled
+        }
+        return .ignored
+    }
+
+    private func handleDeleteKey() -> KeyPress.Result {
+        if isTextEditingActive { return .ignored }
+        if viewModel.isFocusCullingMode && viewModel.canUndoCull {
+            viewModel.undoLastCull()
+            return .handled
+        }
+        return .ignored
+    }
+
+    private func handleReturnKey() -> KeyPress.Result {
+        if isTextEditingActive { return .ignored }
+        if viewModel.isCompareMode {
+            if viewModel.compareFocusIndex < viewModel.compareURLs.count {
+                let target = viewModel.compareURLs[viewModel.compareFocusIndex]
+                guard !viewModel.isRejected(target) else { return .handled }
+                viewModel.exitCompareMode()
                 viewModel.exitFocusCulling()
+                viewModel.openInDarkroom(target)
                 return .handled
             }
-            return .ignored
-        }
-        .onKeyPress(.leftArrow) {
-            if isTextEditingActive { return .ignored }
-            if viewModel.isCompareMode {
-                viewModel.compareFocusIndex = max(0, viewModel.compareFocusIndex - 1)
-                return .handled
+        } else if let url = viewModel.selectedItemURL {
+            guard !viewModel.isRejected(url) else { return .handled }
+            if viewModel.isFocusCullingMode {
+                viewModel.exitFocusCulling()
             }
-            viewModel.isCullingSummaryVisible = false
-            let isRepeat = (NSApp.currentEvent?.type == .keyDown && NSApp.currentEvent?.isARepeat == true)
-            viewModel.stepFrame(direction: -1, isKeyRepeat: isRepeat)
+            viewModel.openInDarkroom(url)
             return .handled
         }
-        .onKeyPress(.rightArrow) {
-            if isTextEditingActive { return .ignored }
-            if viewModel.isCompareMode {
-                viewModel.compareFocusIndex = min(max(0, viewModel.compareURLs.count - 1), viewModel.compareFocusIndex + 1)
+        return .ignored
+    }
+
+    private func handleCharacterKeyPress(_ press: KeyPress) -> KeyPress.Result {
+        if isTextEditingActive { return .ignored }
+        let ch = press.characters.lowercased()
+        switch ch {
+        case "?":
+            withAnimation(BlixMotion.resolve(BlixMotion.panel, reduceMotion: reduceMotion)) {
+                viewModel.showShortcutsPopover.toggle()
+            }
+            return .handled
+        case "t":
+            if !viewModel.isFocusCullingMode && !viewModel.isCompareMode && viewModel.isLoupeMode {
+                withAnimation(BlixMotion.resolve(BlixMotion.panel, reduceMotion: reduceMotion)) {
+                    settings.showLightTableFilmstrip.toggle()
+                }
+                BlixFeedback.shared.play(.loupeClick)
                 return .handled
             }
-            viewModel.isCullingSummaryVisible = false
-            let isRepeat = (NSApp.currentEvent?.type == .keyDown && NSApp.currentEvent?.isARepeat == true)
-            viewModel.stepFrame(direction: 1, isKeyRepeat: isRepeat)
+        case "f":
+            if viewModel.isFocusCullingMode {
+                viewModel.exitFocusCulling()
+            } else {
+                viewModel.enterFocusCulling()
+            }
             return .handled
-        }
-        .onKeyPress(.upArrow) {
-            if isTextEditingActive { return .ignored }
+        case "c":
+            if viewModel.filteredItems.count >= 2 || viewModel.isCompareMode {
+                viewModel.toggleCompareMode()
+                return .handled
+            }
+        case "+", "=":
+            if viewModel.isCompareMode {
+                viewModel.addNextToCompare()
+                return .handled
+            }
+        case "p":
             if viewModel.isCompareMode {
                 viewModel.pickInCompare(at: viewModel.compareFocusIndex)
-                return .handled
             } else if viewModel.isFocusCullingMode {
                 viewModel.setCullFlagAndAdvance(.picked)
-                return .handled
+            } else {
+                viewModel.setFlag(.picked)
             }
-            return .ignored
-        }
-        .onKeyPress(.downArrow) {
-            if isTextEditingActive { return .ignored }
+            return .handled
+        case "x":
             if viewModel.isCompareMode {
                 viewModel.eliminateFromCompare(at: viewModel.compareFocusIndex)
-                return .handled
             } else if viewModel.isFocusCullingMode {
                 viewModel.setCullFlagAndAdvance(.rejected)
+            } else {
+                viewModel.setFlag(.rejected)
+            }
+            return .handled
+        case "u":
+            if !viewModel.isCompareMode {
+                viewModel.setFlag(.unflagged)
                 return .handled
             }
-            return .ignored
-        }
-        .onKeyPress(.delete) {
-            if isTextEditingActive { return .ignored }
-            if viewModel.isFocusCullingMode && viewModel.canUndoCull {
-                viewModel.undoLastCull()
+        case "z":
+            if viewModel.isLoupeMode || viewModel.isFocusCullingMode || viewModel.isCompareMode {
+                viewModel.toggleOpticalLoupe()
                 return .handled
             }
-            return .ignored
-        }
-        .onKeyPress(.return) {
-            if isTextEditingActive { return .ignored }
-            if viewModel.isCompareMode {
-                if viewModel.compareFocusIndex < viewModel.compareURLs.count {
-                    let target = viewModel.compareURLs[viewModel.compareFocusIndex]
-                    guard !viewModel.isRejected(target) else { return .handled }
-                    viewModel.exitCompareMode()
-                    viewModel.exitFocusCulling()
-                    viewModel.openInDarkroom(target)
-                    return .handled
-                }
-            } else if let url = viewModel.selectedItemURL {
-                guard !viewModel.isRejected(url) else { return .handled }
-                if viewModel.isFocusCullingMode {
-                    viewModel.exitFocusCulling()
-                }
-                viewModel.openInDarkroom(url)
-                return .handled
-            }
-            return .ignored
-        }
-        .onKeyPress(characters: CharacterSet(charactersIn: "pPxXuUzZfFcCtT?+=012345")) { press in
-            if isTextEditingActive { return .ignored }
-            let ch = press.characters.lowercased()
-            switch ch {
-            case "?":
-                viewModel.showShortcutsPopover.toggle()
-                return .handled
-            case "t":
-                if !viewModel.isFocusCullingMode && !viewModel.isCompareMode && viewModel.isLoupeMode {
-                    withAnimation(BlixMotion.resolve(BlixMotion.panel, reduceMotion: reduceMotion)) {
-                        settings.showLightTableFilmstrip.toggle()
-                    }
+        case "0", "1", "2", "3", "4", "5":
+            if let val = Int(ch) {
+                if viewModel.isCompareMode && val >= 1 && val <= viewModel.compareURLs.count {
+                    viewModel.compareFocusIndex = val - 1
+                    viewModel.selectedItemURL = viewModel.compareURLs[val - 1]
                     BlixFeedback.shared.play(.loupeClick)
                     return .handled
-                }
-            case "f":
-                if viewModel.isFocusCullingMode {
-                    viewModel.exitFocusCulling()
-                } else {
-                    viewModel.enterFocusCulling()
-                }
-                return .handled
-            case "c":
-                if viewModel.filteredItems.count >= 2 || viewModel.isCompareMode {
-                    viewModel.toggleCompareMode()
+                } else if !viewModel.isCompareMode {
+                    viewModel.setRating(val)
                     return .handled
                 }
-            case "+", "=":
-                if viewModel.isCompareMode {
-                    viewModel.addNextToCompare()
-                    return .handled
-                }
-            case "p":
-                if viewModel.isCompareMode {
-                    viewModel.pickInCompare(at: viewModel.compareFocusIndex)
-                } else if viewModel.isFocusCullingMode {
-                    viewModel.setCullFlagAndAdvance(.picked)
-                } else {
-                    viewModel.setFlag(.picked)
-                }
-                return .handled
-            case "x":
-                if viewModel.isCompareMode {
-                    viewModel.eliminateFromCompare(at: viewModel.compareFocusIndex)
-                } else if viewModel.isFocusCullingMode {
-                    viewModel.setCullFlagAndAdvance(.rejected)
-                } else {
-                    viewModel.setFlag(.rejected)
-                }
-                return .handled
-            case "u":
-                if !viewModel.isCompareMode {
-                    viewModel.setFlag(.unflagged)
-                    return .handled
-                }
-            case "z":
-                if viewModel.isLoupeMode || viewModel.isFocusCullingMode || viewModel.isCompareMode {
-                    viewModel.toggleOpticalLoupe()
-                    return .handled
-                }
-            case "0", "1", "2", "3", "4", "5":
-                if let val = Int(ch) {
-                    if viewModel.isCompareMode && val >= 1 && val <= viewModel.compareURLs.count {
-                        viewModel.compareFocusIndex = val - 1
-                        viewModel.selectedItemURL = viewModel.compareURLs[val - 1]
-                        BlixFeedback.shared.play(.loupeClick)
-                        return .handled
-                    } else if !viewModel.isCompareMode {
-                        viewModel.setRating(val)
-                        return .handled
-                    }
-                }
-            default:
-                break
             }
-            return .ignored
+        default:
+            break
         }
+        return .ignored
     }
 
     // MARK: - Fluorescent Lightbox Starter Ignition (§3.2)
@@ -456,7 +547,7 @@ struct ContactSheetView: View {
 
         return GeometryReader { geo in
             let availableWidth = geo.size.width
-            let compactThreshold: CGFloat = counts.rejected > 0 ? 1320 : 1290
+            let compactThreshold: CGFloat = counts.rejected > 0 ? 1240 : 1200
             let isCompact = availableWidth < compactThreshold
             let isUltraCompact = availableWidth < 1020
             let sliderSlotWidth: CGFloat = isCompact ? 60 : 72
@@ -529,7 +620,7 @@ struct ContactSheetView: View {
                 // Star rating filter: collapses to compact ★ icon menu below 1240pt (P0-1)
                 ratingFilterControl(compact: isCompact)
 
-                // Search control: collapses to compact magnifier icon button + popover below 1240pt (P0-1)
+                // Search trigger: opens the integrated docked Light Table search bar (⌘F)
                 searchControl(compact: isCompact)
 
                 Spacer(minLength: 4)
@@ -592,11 +683,6 @@ struct ContactSheetView: View {
             }
             .padding(.horizontal, 12)
             .frame(width: geo.size.width, height: BlixTheme.subToolbarHeight)
-            .onChange(of: isCompact) { _, nowCompact in
-                if !nowCompact && isCompactSearchPresented {
-                    isCompactSearchPresented = false
-                }
-            }
         }
         .frame(height: BlixTheme.subToolbarHeight)
         .blixTopPlate()
@@ -653,75 +739,231 @@ struct ContactSheetView: View {
     @ViewBuilder
     private func searchControl(compact: Bool) -> some View {
         let hasQuery = !viewModel.filter.searchText.isEmpty
+        let isOpen = isSearchBarVisible
+        let canSearch = viewModel.canUseLightTableSearch
+
         if compact {
             BlixPillButton(
                 nil,
                 icon: "magnifyingglass",
                 style: .subtle,
-                isActive: hasQuery || isCompactSearchPresented,
+                isActive: isOpen,
+                isDisabled: !canSearch,
                 compact: true,
-                showActiveDot: false
+                activeIndicator: hasQuery ? BlixTheme.pickEmerald : nil,
+                showActiveDot: hasQuery
             ) {
-                isCompactSearchPresented.toggle()
+                toggleSearchBarFromToolbar()
             }
-            .help(settings.t(.toolbarSearchToggle))
+            .help("\(settings.t(.toolbarSearchToggle)) (⌘F)")
             .accessibilityLabel(settings.t(.toolbarSearchToggle))
-            .popover(isPresented: $isCompactSearchPresented, arrowEdge: .bottom) {
-                HStack(spacing: 6) {
+        } else {
+            LightTableSearchTriggerButton(
+                title: settings.t(.searchShortLabel),
+                isOpen: isOpen,
+                hasQuery: hasQuery,
+                isDisabled: !canSearch
+            ) {
+                toggleSearchBarFromToolbar()
+            }
+            .help("\(settings.t(.toolbarSearchToggle)) (⌘F)")
+            .accessibilityLabel(settings.t(.toolbarSearchToggle))
+        }
+    }
+
+    private func toggleSearchBarFromToolbar() {
+        guard viewModel.canUseLightTableSearch else { return }
+        if !isSearchBarVisible {
+            openAndFocusSearch()
+            BlixFeedback.shared.play(.loupeClick)
+        } else if viewModel.filter.searchText.isEmpty {
+            dismissLightTableSearch(clearQuery: false)
+            BlixFeedback.shared.play(.loupeClick)
+        } else {
+            isSearchFieldFocused = true
+        }
+    }
+
+    // MARK: - Integrated Docked Light Table Search Bar (Zero Popover)
+
+    private var lightTableSearchBar: some View {
+        let trimmedQuery = viewModel.filter.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasQuery = !trimmedQuery.isEmpty
+        let matchCount = viewModel.filteredItems.count
+        let scopeTotal = viewModel.currentScopeTotalBeforeSearch
+        let hasExtraFilter = (viewModel.filter.flagFilter != .all || viewModel.filter.minRating > 0)
+        let allFramesMatchCount = (hasQuery && hasExtraFilter) ? viewModel.searchMatchesAcrossAllFramesCount : matchCount
+
+        return GeometryReader { geo in
+            let showKeyHints = geo.size.width >= 900
+            let inputMaxW: CGFloat = geo.size.width >= 1120 ? 320 : 250
+
+            HStack(alignment: .center, spacing: 10) {
+                // Machined recessed search input well
+                HStack(spacing: 7) {
                     Image(systemName: "magnifyingglass")
-                        .font(BlixType.caption)
-                        .foregroundStyle(hasQuery ? BlixTheme.paperIvory : BlixTheme.warmStone)
-                    TextField(settings.t(.searchFilename), text: $viewModel.filter.searchText)
+                        .font(BlixType.bodySmall.weight(.medium))
+                        .foregroundStyle(
+                            isSearchFieldFocused || hasQuery
+                                ? BlixTheme.paperIvory
+                                : BlixTheme.warmStone
+                        )
+
+                    TextField(settings.t(.searchPlaceholder), text: $viewModel.filter.searchText)
                         .textFieldStyle(.plain)
-                        .font(BlixType.bodySmall.monospaced())
+                        .font(hasQuery ? .system(size: 12, weight: .regular, design: .monospaced) : BlixType.bodySmall)
                         .foregroundStyle(BlixTheme.paperIvory)
-                        .frame(width: 180)
-                    if hasQuery {
+                        .focused($isSearchFieldFocused)
+                        .onSubmit {
+                            isSearchFieldFocused = false
+                            isFocused = true
+                        }
+                        .onExitCommand {
+                            dismissLightTableSearch(clearQuery: true)
+                        }
+
+                    if !viewModel.filter.searchText.isEmpty {
                         Button {
                             viewModel.filter.searchText = ""
+                            isSearchFieldFocused = true
                         } label: {
                             Image(systemName: "xmark.circle.fill")
-                                .font(BlixType.caption)
+                                .font(BlixType.bodySmall)
                                 .foregroundStyle(BlixTheme.warmStone)
                         }
                         .buttonStyle(.plain)
                         .blixCursor(.pointingHand)
+                        .help(settings.t(.clearSearchBtn))
+                        .accessibilityLabel(settings.t(.clearSearchBtn))
                     }
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-                .background(BlixTheme.panelBg)
-                .preferredColorScheme(.dark)
-            }
-        } else {
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .font(BlixType.caption)
-                    .foregroundStyle(hasQuery ? BlixTheme.paperIvory : BlixTheme.warmStone)
-                TextField(settings.t(.searchFilename), text: $viewModel.filter.searchText)
-                    .textFieldStyle(.plain)
-                    .font(BlixType.bodySmall.monospaced())
-                    .foregroundStyle(BlixTheme.paperIvory)
-                    .frame(width: 118)
+                .padding(.horizontal, 9)
+                .frame(height: 28)
+                .frame(minWidth: 200, maxWidth: inputMaxW)
+                .background(BlixTheme.recessBg, in: RoundedRectangle(cornerRadius: BlixTheme.radiusControl))
+                .overlay(alignment: .top) {
+                    Rectangle()
+                        .fill(Color.black.opacity(0.40))
+                        .frame(height: 1)
+                        .clipShape(RoundedRectangle(cornerRadius: BlixTheme.radiusControl))
+                        .allowsHitTesting(false)
+                }
+                .overlay(
+                    RoundedRectangle(cornerRadius: BlixTheme.radiusControl)
+                        .stroke(
+                            isSearchFieldFocused
+                                ? BlixTheme.paperIvory.opacity(0.48)
+                                : (hasQuery ? BlixTheme.strongBorder : BlixTheme.subtleBorder),
+                            lineWidth: isSearchFieldFocused ? 1.0 : 0.75
+                        )
+                )
+
+                BlixHairline(axis: .vertical)
+                    .frame(height: 14)
+
+                // Live engraved match readout & scope recovery
                 if hasQuery {
-                    Button {
-                        viewModel.filter.searchText = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(BlixType.caption)
-                            .foregroundStyle(BlixTheme.warmStone)
+                    HStack(alignment: .center, spacing: 8) {
+                        HStack(alignment: .center, spacing: 5) {
+                            Circle()
+                                .fill(matchCount > 0 ? BlixTheme.pickEmerald : BlixTheme.safelightCrimson)
+                                .frame(width: 5, height: 5)
+
+                            Text("\(matchCount) / \(scopeTotal)")
+                                .blixEngraving(size: 10.5, tracking: 0.3)
+                                .contentTransition(.numericText(value: Double(matchCount)))
+                                .foregroundStyle(matchCount > 0 ? BlixTheme.paperIvory : BlixTheme.safelightCrimson)
+                        }
+                        .padding(.horizontal, 7)
+                        .frame(height: 22)
+                        .background(BlixTheme.recessBg, in: RoundedRectangle(cornerRadius: BlixTheme.radiusTight))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: BlixTheme.radiusTight)
+                                .stroke(
+                                    matchCount > 0 ? BlixTheme.subtleBorder : BlixTheme.safelightCrimson.opacity(0.42),
+                                    lineWidth: 0.75
+                                )
+                        )
+
+                        Text(
+                            matchCount > 0
+                                ? String(format: settings.t(.searchMatchCountFmt), matchCount)
+                                : settings.t(.searchNoMatches)
+                        )
+                        .font(BlixType.bodySmall)
+                        .foregroundStyle(matchCount > 0 ? BlixTheme.silverInk : BlixTheme.safelightCrimson.opacity(0.92))
+                        .lineLimit(1)
+
+                        if hasExtraFilter && (allFramesMatchCount > matchCount || matchCount == 0) {
+                            BlixPillButton(
+                                allFramesMatchCount > 0
+                                    ? String(format: settings.t(.searchInAllWithCountFmt), allFramesMatchCount)
+                                    : settings.t(.searchInAllAction),
+                                icon: "line.3.horizontal.decrease.circle",
+                                style: .subtle,
+                                isActive: allFramesMatchCount > 0,
+                                compact: true,
+                                showActiveDot: false
+                            ) {
+                                withAnimation(BlixMotion.resolve(BlixMotion.detent, reduceMotion: reduceMotion)) {
+                                    viewModel.filter.flagFilter = .all
+                                    viewModel.filter.minRating = 0
+                                }
+                                BlixFeedback.shared.dialDetent()
+                            }
+                        }
                     }
-                    .buttonStyle(.plain)
-                    .blixCursor(.pointingHand)
+                } else {
+                    Text(
+                        hasExtraFilter
+                            ? String(format: settings.t(.searchScopeFilteredFmt), scopeTotal)
+                            : String(format: settings.t(.searchScopeAllFmt), scopeTotal)
+                    )
+                    .font(BlixType.caption)
+                    .foregroundStyle(BlixTheme.warmStone)
+                    .lineLimit(1)
                 }
+
+                Spacer(minLength: 8)
+
+                if showKeyHints {
+                    HStack(alignment: .center, spacing: 10) {
+                        if isSearchFieldFocused && hasQuery && matchCount > 0 {
+                            HStack(spacing: 4) {
+                                BlixKeycap(label: "↩", compact: true)
+                                Text(settings.t(.searchBrowseHint))
+                                    .font(BlixType.caption)
+                                    .foregroundStyle(BlixTheme.warmStone)
+                            }
+                        }
+
+                        HStack(spacing: 4) {
+                            BlixKeycap(label: "Esc", compact: true)
+                            Text(settings.t(.searchCloseHint))
+                                .font(BlixType.caption)
+                                .foregroundStyle(BlixTheme.warmStone)
+                        }
+                    }
+                }
+
+                BlixPillButton(
+                    nil,
+                    icon: "xmark",
+                    style: .ghost,
+                    compact: true
+                ) {
+                    dismissLightTableSearch(clearQuery: true)
+                }
+                .help("\(settings.t(.searchCloseHint)) (Esc)")
+                .accessibilityLabel(settings.t(.searchCloseHint))
             }
-            .padding(.horizontal, 8)
-            .frame(height: BlixTheme.controlHeightCompact)
-            .background(BlixTheme.recessBg, in: RoundedRectangle(cornerRadius: BlixTheme.radiusControl))
-            .overlay(
-                RoundedRectangle(cornerRadius: BlixTheme.radiusControl)
-                    .stroke(hasQuery ? BlixTheme.strongBorder : BlixTheme.subtleBorder, lineWidth: 0.75)
-            )
+            .padding(.horizontal, 12)
+            .frame(width: geo.size.width, height: 40)
+        }
+        .frame(height: 40)
+        .background(BlixTheme.panelBg)
+        .overlay(alignment: .bottom) {
+            BlixHairline()
         }
     }
 
@@ -2226,16 +2468,425 @@ struct ContactSheetView: View {
     }
 
     private var emptyFilterState: some View {
-        VStack(spacing: 12) {
-            Image(systemName: "film")
+        let trimmedQuery = viewModel.filter.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasQuery = !trimmedQuery.isEmpty
+        let hasOtherFilters = (viewModel.filter.flagFilter != .all || viewModel.filter.minRating > 0)
+
+        return VStack(spacing: 12) {
+            Image(systemName: hasQuery ? "magnifyingglass" : "film")
                 .font(BlixType.display)
                 .foregroundStyle(BlixTheme.warmStone)
-            Text(settings.t(.noMatchingFrames))
-                .font(BlixType.body)
-                .foregroundStyle(BlixTheme.warmStone)
+            Text(
+                hasQuery
+                    ? String(format: settings.t(.noMatchingSearchFmt), trimmedQuery)
+                    : settings.t(.noMatchingFrames)
+            )
+            .font(BlixType.body)
+            .foregroundStyle(BlixTheme.silverInk)
+
+            if hasQuery || hasOtherFilters {
+                HStack(spacing: 8) {
+                    if hasQuery {
+                        BlixPillButton(
+                            settings.t(.clearSearchBtn),
+                            icon: "xmark",
+                            style: .subtle,
+                            compact: true
+                        ) {
+                            viewModel.filter.searchText = ""
+                            if isSearchBarVisible {
+                                isSearchFieldFocused = true
+                            }
+                        }
+                    }
+
+                    if hasOtherFilters {
+                        BlixPillButton(
+                            settings.t(.resetFiltersBtn),
+                            icon: "arrow.counterclockwise",
+                            style: .ghost,
+                            compact: true
+                        ) {
+                            withAnimation(BlixMotion.resolve(BlixMotion.detent, reduceMotion: reduceMotion)) {
+                                viewModel.filter.flagFilter = .all
+                                viewModel.filter.minRating = 0
+                                viewModel.filter.searchText = ""
+                            }
+                        }
+                    }
+                }
+                .padding(.top, 2)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(BlixTheme.obsidianBg)
+    }
+
+    // MARK: - Persistent Sculpted Shortcut Dock (Quick Cull & Compare Modes)
+
+    private var persistentShortcutDock: some View {
+        GeometryReader { geo in
+            let isTight = geo.size.width < 1140
+            let groupSpacing: CGFloat = isTight ? 6 : 10
+
+            HStack(alignment: .center, spacing: groupSpacing) {
+                Spacer(minLength: 0)
+
+                if viewModel.isCompareMode {
+                    compareShortcutDockItems(spacing: groupSpacing)
+                } else {
+                    quickCullShortcutDockItems(spacing: groupSpacing)
+                }
+
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 12)
+            .frame(width: geo.size.width, height: 38)
+        }
+        .frame(height: 38)
+        .blixTopPlate()
+    }
+
+    @ViewBuilder
+    private func quickCullShortcutDockItems(spacing: CGFloat) -> some View {
+        let selectedURL = viewModel.selectedItemURL
+        let canOpenDarkroom = selectedURL.map { !viewModel.isRejected($0) } ?? false
+        let canCompare = viewModel.filteredItems.count >= 2
+
+        HStack(alignment: .center, spacing: spacing) {
+            ShortcutDockButton(
+                sequence: .alternatives([.single("P"), .single("↑")]),
+                label: settings.t(.dockPick),
+                tint: BlixTheme.pickEmerald,
+                isDisabled: selectedURL == nil,
+                helpText: settings.t(.shortcutFocusPickAdvance)
+            ) {
+                viewModel.setCullFlagAndAdvance(.picked)
+            }
+
+            ShortcutDockButton(
+                sequence: .alternatives([.single("X"), .single("↓")]),
+                label: settings.t(.dockReject),
+                tint: BlixTheme.safelightCrimson,
+                isDisabled: selectedURL == nil,
+                helpText: settings.t(.shortcutFocusRejectAdvance)
+            ) {
+                viewModel.setCullFlagAndAdvance(.rejected)
+            }
+
+            ShortcutDockButton(
+                sequence: .pair("←", "→"),
+                label: settings.t(.dockSkip),
+                isDisabled: viewModel.filteredItems.count < 2,
+                helpText: settings.t(.shortcutFocusSkipNav)
+            ) {
+                viewModel.stepFrame(direction: 1, isKeyRepeat: false)
+            }
+
+            ShortcutDockButton(
+                sequence: .single("⌫"),
+                label: settings.t(.dockUndo),
+                isDisabled: !viewModel.canUndoCull,
+                helpText: settings.t(.shortcutFocusUndoLast)
+            ) {
+                viewModel.undoLastCull()
+            }
+
+            BlixHairline(axis: .vertical)
+                .frame(height: 14)
+
+            ShortcutDockButton(
+                sequence: .single("C"),
+                label: settings.t(.dockCompare),
+                isDisabled: !canCompare,
+                helpText: settings.t(.shortcutFocusCompareBurst)
+            ) {
+                viewModel.toggleCompareMode()
+            }
+
+            ShortcutDockButton(
+                sequence: .single("Z"),
+                label: settings.t(.dockLoupe),
+                isActive: viewModel.isOpticalLoupeActive,
+                helpText: settings.t(.opticalLoupeHint)
+            ) {
+                viewModel.toggleOpticalLoupe()
+            }
+
+            ShortcutDockButton(
+                sequence: .single("↩"),
+                label: settings.t(.dockDarkroom),
+                isDisabled: !canOpenDarkroom,
+                helpText: settings.t(.shortcutOpenDarkroom)
+            ) {
+                if let url = selectedURL, !viewModel.isRejected(url) {
+                    viewModel.exitFocusCulling()
+                    viewModel.openInDarkroom(url)
+                }
+            }
+
+            BlixHairline(axis: .vertical)
+                .frame(height: 14)
+
+            ShortcutDockButton(
+                sequence: .single("Esc"),
+                label: settings.t(.dockExit),
+                helpText: settings.t(.shortcutFocusExit)
+            ) {
+                viewModel.exitFocusCulling()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func compareShortcutDockItems(spacing: CGFloat) -> some View {
+        let hasFocusedSlot = viewModel.compareURLs.indices.contains(viewModel.compareFocusIndex)
+        let focusedURL = hasFocusedSlot ? viewModel.compareURLs[viewModel.compareFocusIndex] : nil
+        let canOpenDarkroom = focusedURL.map { !viewModel.isRejected($0) } ?? false
+        let canAddNext = viewModel.compareURLs.count < 4
+
+        HStack(alignment: .center, spacing: spacing) {
+            ShortcutDockButton(
+                sequence: .range("1", "\(max(2, viewModel.compareURLs.count))"),
+                label: settings.t(.dockSelectSlot),
+                isDisabled: viewModel.compareURLs.count < 2,
+                helpText: settings.t(.shortcutCompareSelect)
+            ) {
+                guard !viewModel.compareURLs.isEmpty else { return }
+                let nextIdx = (viewModel.compareFocusIndex + 1) % viewModel.compareURLs.count
+                viewModel.compareFocusIndex = nextIdx
+                viewModel.selectedItemURL = viewModel.compareURLs[nextIdx]
+                BlixFeedback.shared.play(.loupeClick)
+            }
+
+            ShortcutDockButton(
+                sequence: .alternatives([.single("P"), .single("↑")]),
+                label: settings.t(.dockPick),
+                tint: BlixTheme.pickEmerald,
+                isDisabled: !hasFocusedSlot,
+                helpText: settings.t(.shortcutComparePick)
+            ) {
+                viewModel.pickInCompare(at: viewModel.compareFocusIndex)
+            }
+
+            ShortcutDockButton(
+                sequence: .alternatives([.single("X"), .single("↓")]),
+                label: settings.t(.dockEliminate),
+                tint: BlixTheme.safelightCrimson,
+                isDisabled: !hasFocusedSlot,
+                helpText: settings.t(.shortcutCompareEliminate)
+            ) {
+                viewModel.eliminateFromCompare(at: viewModel.compareFocusIndex)
+            }
+
+            BlixHairline(axis: .vertical)
+                .frame(height: 14)
+
+            ShortcutDockButton(
+                sequence: .single("Z"),
+                label: settings.t(.dockSyncedLoupe),
+                isActive: viewModel.isOpticalLoupeActive,
+                helpText: settings.t(.opticalLoupeHint)
+            ) {
+                viewModel.toggleOpticalLoupe()
+            }
+
+            ShortcutDockButton(
+                sequence: .single("+"),
+                label: settings.t(.dockAddNext),
+                isDisabled: !canAddNext,
+                helpText: settings.t(.shortcutCompareAddNext)
+            ) {
+                viewModel.addNextToCompare()
+            }
+
+            ShortcutDockButton(
+                sequence: .single("↩"),
+                label: settings.t(.dockDarkroom),
+                isDisabled: !canOpenDarkroom,
+                helpText: settings.t(.shortcutOpenDarkroom)
+            ) {
+                if let url = focusedURL, !viewModel.isRejected(url) {
+                    viewModel.exitCompareMode()
+                    viewModel.exitFocusCulling()
+                    viewModel.openInDarkroom(url)
+                }
+            }
+
+            BlixHairline(axis: .vertical)
+                .frame(height: 14)
+
+            ShortcutDockButton(
+                sequence: .single("Esc"),
+                label: settings.t(.dockBack),
+                helpText: settings.t(.shortcutCompareExit)
+            ) {
+                viewModel.exitCompareMode()
+            }
+        }
+    }
+}
+
+// MARK: - Machined Toolbar Search Trigger & Dock Shortcut Button
+
+private struct LightTableSearchTriggerButton: View {
+    let title: String
+    let isOpen: Bool
+    let hasQuery: Bool
+    let isDisabled: Bool
+    let action: () -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(alignment: .center, spacing: 6) {
+                if hasQuery {
+                    Circle()
+                        .fill(BlixTheme.pickEmerald)
+                        .frame(width: 4.5, height: 4.5)
+                }
+
+                Image(systemName: "magnifyingglass")
+                    .font(BlixType.caption.weight(.medium))
+                    .foregroundStyle(
+                        isDisabled
+                            ? BlixTheme.mutedStone
+                            : (isOpen || isHovered ? BlixTheme.paperIvory : BlixTheme.warmStone)
+                    )
+
+                Text(title)
+                    .font(BlixType.bodySmall.weight(.medium))
+                    .foregroundStyle(
+                        isDisabled
+                            ? BlixTheme.mutedStone
+                            : (isOpen || isHovered ? BlixTheme.paperIvory : BlixTheme.silverInk)
+                    )
+                    .lineLimit(1)
+
+                Text("⌘F")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(
+                        isDisabled
+                            ? BlixTheme.mutedStone.opacity(0.6)
+                            : (isOpen ? BlixTheme.silverInk : BlixTheme.mutedStone)
+                    )
+                    .padding(.horizontal, 4)
+                    .frame(height: 16)
+                    .background(
+                        isOpen ? BlixTheme.cardBg : BlixTheme.obsidianBg.opacity(0.55),
+                        in: RoundedRectangle(cornerRadius: 2.5)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 2.5)
+                            .stroke(BlixTheme.hairline, lineWidth: 0.5)
+                    )
+            }
+            .padding(.horizontal, 8)
+            .frame(height: BlixTheme.controlHeightCompact)
+            .background(
+                isOpen
+                    ? (isHovered ? BlixTheme.controlHoverBg : BlixTheme.elevatedBg)
+                    : (isHovered && !isDisabled ? BlixTheme.elevatedBg : BlixTheme.recessBg),
+                in: RoundedRectangle(cornerRadius: BlixTheme.radiusControl)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: BlixTheme.radiusControl)
+                    .stroke(
+                        isOpen || (isHovered && !isDisabled)
+                            ? BlixTheme.strongBorder
+                            : BlixTheme.subtleBorder,
+                        lineWidth: 0.75
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: BlixTheme.radiusControl))
+        }
+        .buttonStyle(.plain)
+        .disabled(isDisabled)
+        .fixedSize()
+        .blixCursor(.pointingHand, isEnabled: !isDisabled)
+        .onHover { hovering in
+            withAnimation(BlixMotion.resolve(.easeOut(duration: 0.10), reduceMotion: reduceMotion)) {
+                isHovered = hovering
+            }
+        }
+    }
+}
+
+private struct ShortcutDockButton: View {
+    let sequence: BlixKeySequence
+    let label: String
+    var tint: Color? = nil
+    var isActive: Bool = false
+    var isDisabled: Bool = false
+    var helpText: String? = nil
+    let action: () -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovered = false
+
+    private var labelColor: Color {
+        if isDisabled {
+            return BlixTheme.warmStone.opacity(0.62)
+        }
+        if isActive || isHovered {
+            return BlixTheme.paperIvory
+        }
+        return BlixTheme.silverInk
+    }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(alignment: .center, spacing: 6) {
+                BlixKeySequenceView(
+                    sequence: sequence,
+                    compact: true,
+                    tint: tint,
+                    dimmed: isDisabled
+                )
+
+                Text(label)
+                    .font(BlixType.bodySmall.weight(isActive ? .semibold : .medium))
+                    .foregroundStyle(labelColor)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 7)
+            .frame(height: 26)
+            .background(
+                isActive && !isDisabled
+                    ? BlixTheme.elevatedBg
+                    : (isHovered && !isDisabled ? BlixTheme.hoverFill : Color.clear),
+                in: RoundedRectangle(cornerRadius: BlixTheme.radiusControl)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: BlixTheme.radiusControl)
+                    .stroke(isActive && !isDisabled ? BlixTheme.strongBorder : Color.clear, lineWidth: 0.75)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: BlixTheme.radiusControl))
+        }
+        .buttonStyle(.plain)
+        .disabled(isDisabled)
+        .fixedSize()
+        .blixCursor(.pointingHand, isEnabled: !isDisabled)
+        .modifier(ShortcutDockOptionalHelp(text: helpText))
+        .onHover { hovering in
+            withAnimation(BlixMotion.resolve(.easeOut(duration: 0.10), reduceMotion: reduceMotion)) {
+                isHovered = hovering
+            }
+        }
+    }
+}
+
+private struct ShortcutDockOptionalHelp: ViewModifier {
+    let text: String?
+
+    func body(content: Content) -> some View {
+        if let text, !text.isEmpty {
+            content.help(text)
+        } else {
+            content
+        }
     }
 }
 

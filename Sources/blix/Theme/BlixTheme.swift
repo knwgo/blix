@@ -3401,3 +3401,157 @@ struct FilmSprocketStrip: View {
         .frame(height: holeHeight + 4)
     }
 }
+
+// MARK: - Precision Machined Hardware Keycaps & Structured Shortcut Sequences
+
+enum BlixKeySequence: Equatable {
+    case single(String)
+    case chord([String])
+    case pair(String, String)
+    case range(String, String)
+    case alternatives([BlixKeySequence])
+}
+
+struct BlixKeycap: View {
+    let label: String
+    var compact: Bool = false
+    var tint: Color? = nil
+    var dimmed: Bool = false
+
+    private static let symbolGlyphs: Set<String> = [
+        "⌘", "⇧", "⌥", "⌃", "←", "→", "↑", "↓", "↩", "⌫", "⇥", "⎋"
+    ]
+
+    private var isSymbolGlyph: Bool {
+        Self.symbolGlyphs.contains(label)
+    }
+
+    private var isSingleGlyph: Bool {
+        label.count == 1
+    }
+
+    private var keyHeight: CGFloat {
+        compact ? 18 : 21
+    }
+
+    private var minKeyWidth: CGFloat {
+        compact ? 18 : 21
+    }
+
+    private var cornerRadius: CGFloat {
+        compact ? 3.5 : BlixTheme.radiusControl
+    }
+
+    private var foregroundColor: Color {
+        if dimmed {
+            return BlixTheme.warmStone.opacity(0.62)
+        }
+        if let tint {
+            return tint
+        }
+        return BlixTheme.paperIvory
+    }
+
+    private var fillColor: Color {
+        if dimmed {
+            return BlixTheme.recessBg
+        }
+        if let tint {
+            return tint.opacity(0.11)
+        }
+        return BlixTheme.elevatedBg
+    }
+
+    private var borderColor: Color {
+        if dimmed {
+            return BlixTheme.subtleBorder.opacity(0.65)
+        }
+        if let tint {
+            return tint.opacity(0.42)
+        }
+        return BlixTheme.strongBorder.opacity(0.85)
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius)
+        Group {
+            if isSymbolGlyph {
+                Text(label)
+                    .font(.system(size: compact ? 10 : 11, weight: .medium))
+            } else {
+                Text(label)
+                    .blixEngraving(size: compact ? 10 : 10, tracking: isSingleGlyph ? 0.1 : 0.3)
+            }
+        }
+        .foregroundStyle(foregroundColor)
+        .padding(.horizontal, isSingleGlyph ? (compact ? 4 : 5) : (compact ? 5.5 : 6.5))
+        .frame(minWidth: minKeyWidth, minHeight: keyHeight, maxHeight: keyHeight)
+        .background(fillColor, in: shape)
+        .overlay(alignment: .top) {
+            if !dimmed {
+                Rectangle()
+                    .fill(Color.white.opacity(tint == nil ? 0.09 : 0.06))
+                    .frame(height: 0.75)
+                    .clipShape(shape)
+            }
+        }
+        .overlay(
+            shape.stroke(borderColor, lineWidth: 0.75)
+        )
+        .shadow(color: Color.black.opacity(dimmed ? 0.25 : 0.72), radius: 0, x: 0, y: 1)
+        .fixedSize()
+    }
+}
+
+struct BlixKeySequenceView: View {
+    let sequence: BlixKeySequence
+    var compact: Bool = false
+    var tint: Color? = nil
+    var dimmed: Bool = false
+
+    var body: some View {
+        render(sequence)
+    }
+
+    @ViewBuilder
+    private func render(_ seq: BlixKeySequence) -> some View {
+        switch seq {
+        case .single(let key):
+            BlixKeycap(label: key, compact: compact, tint: tint, dimmed: dimmed)
+
+        case .chord(let keys):
+            HStack(alignment: .center, spacing: compact ? 2.5 : 3) {
+                ForEach(Array(keys.enumerated()), id: \.offset) { _, key in
+                    BlixKeycap(label: key, compact: compact, tint: tint, dimmed: dimmed)
+                }
+            }
+
+        case .pair(let first, let second):
+            HStack(alignment: .center, spacing: compact ? 2.5 : 3) {
+                BlixKeycap(label: first, compact: compact, tint: tint, dimmed: dimmed)
+                BlixKeycap(label: second, compact: compact, tint: tint, dimmed: dimmed)
+            }
+
+        case .range(let start, let end):
+            HStack(alignment: .center, spacing: compact ? 3 : 4) {
+                BlixKeycap(label: start, compact: compact, tint: tint, dimmed: dimmed)
+                Text("–")
+                    .font(.system(size: compact ? 10 : 11, weight: .medium))
+                    .foregroundStyle(dimmed ? BlixTheme.mutedStone.opacity(0.6) : BlixTheme.warmStone)
+                BlixKeycap(label: end, compact: compact, tint: tint, dimmed: dimmed)
+            }
+
+        case .alternatives(let options):
+            HStack(alignment: .center, spacing: compact ? 3 : 4) {
+                ForEach(Array(options.enumerated()), id: \.offset) { idx, option in
+                    if idx > 0 {
+                        Text("/")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(dimmed ? BlixTheme.mutedStone.opacity(0.55) : BlixTheme.mutedStone)
+                    }
+                    AnyView(render(option))
+                }
+            }
+        }
+    }
+}

@@ -101,16 +101,29 @@ enum L10n {
         case shutterPrintTooltip
         case modeDialWorkspaceLabel, modeDialInspectorLabel, slideMountLabel
 
-        // Light Table Filmstrip Toggle & Shortcuts Popover
-        case toggleLightTableFilmstrip, shortcutsHelpTitle, shortcutsHelpTooltip
+        // Light Table Filmstrip Toggle, Shortcuts Overlay & Dock
+        case toggleLightTableFilmstrip, shortcutsHelpTitle, shortcutsOverlayTitle, shortcutsHelpTooltip
         case modeCompareBadge, modeQuickCullBadge
-        case shortcutNavigateFrames, shortcutPickRejectUnflag, shortcutRateStars
-        case shortcutToggleFilmstrip, shortcutOpticalLoupe, shortcutCompareAndQuickCull, shortcutOpenDarkroom
-        case shortcutFocusPickAdvance, shortcutFocusRejectAdvance, shortcutFocusSkipUndo, shortcutFocusCompareLoupe
-        case shortcutCompareSelect, shortcutComparePickElim, shortcutCompareSyncedLoupe, shortcutCompareAddNext
-        case shortcutExitMode
-        case shortcutDarkroomNav, shortcutDarkroomBeforeAfter, shortcutDarkroomLoupeClip
-        case shortcutDarkroomUndoRedo, shortcutDarkroomZoom, shortcutDarkroomPrint
+        case shortcutGroupCulling, shortcutGroupBrowse, shortcutGroupModes, shortcutGroupWorkspace
+        case shortcutGroupQuickCull, shortcutGroupQuickNav
+        case shortcutGroupCompareSelect, shortcutGroupCompareTools
+        case shortcutGroupDarkroomBrowse, shortcutGroupDarkroomZoom, shortcutGroupDarkroomEdit, shortcutGroupDarkroomFlag
+        case shortcutFooterLoupeTip, shortcutFooterToggleHint, shortcutFooterCloseHint
+        case shortcutPickFrame, shortcutRejectFrame, shortcutClearFlag, shortcutSetRating, shortcutClearRating
+        case shortcutNavigateFrames, shortcutSearchFilename, shortcutOpticalLoupe, shortcutToggleFilmstrip
+        case shortcutEnterQuickCull, shortcutCompareFrames, shortcutOpenDarkroom, shortcutOpenFolder, shortcutSwitchToDarkroom, shortcutBackToLightTable, shortcutOpenSettings
+        case shortcutFocusPickAdvance, shortcutFocusRejectAdvance, shortcutFocusUndoLast, shortcutFocusSkipNav, shortcutFocusCompareBurst, shortcutFocusExit
+        case shortcutCompareSelect, shortcutCompareFocusNav, shortcutComparePick, shortcutCompareEliminate, shortcutCompareSyncedLoupe, shortcutCompareAddNext, shortcutCompareExit
+        case shortcutDarkroomSwitchFrame, shortcutDarkroomSwitchFilm, shortcutDarkroomBeforeAfter, shortcutDarkroomClipping
+        case shortcutDarkroomZoomIn, shortcutDarkroomZoomOut, shortcutDarkroomZoomReset
+        case shortcutDarkroomUndo, shortcutDarkroomRedo, shortcutDarkroomResetAll, shortcutDarkroomPrint
+        // Quick Cull & Compare Persistent Bottom Dock Short Labels
+        case dockPick, dockReject, dockSkip, dockUndo, dockCompare, dockLoupe, dockDarkroom, dockExit
+        case dockSelectSlot, dockEliminate, dockSyncedLoupe, dockAddNext, dockBack
+        // Light Table Integrated Search Bar
+        case searchShortLabel, searchPlaceholder, searchMatchCountFmt, searchNoMatches
+        case searchScopeAllFmt, searchScopeFilteredFmt, searchInAllAction, searchInAllWithCountFmt
+        case searchBrowseHint, searchCloseHint, clearSearchBtn, resetFiltersBtn, noMatchingSearchFmt
     }
 
     static func text(_ key: Key, lang: AppLanguage) -> String {
@@ -569,33 +582,106 @@ enum L10n {
         .modeDialInspectorLabel: ("暗房参数页签转盘", "Darkroom Stage Mode Dial"),
         .slideMountLabel: ("35mm 幻灯片框", "35mm Slide Mount"),
 
-        // Light Table Filmstrip Toggle & Shortcuts Popover
+        // Light Table Filmstrip Toggle, Shortcuts Overlay & Dock
         .toggleLightTableFilmstrip: ("显示/隐藏底部胶片条 (T)", "Toggle Bottom Filmstrip (T)"),
         .shortcutsHelpTitle: ("快捷键", "Shortcuts"),
-        .shortcutsHelpTooltip: ("查看快捷键 (?)", "Keyboard Shortcuts (?)"),
+        .shortcutsOverlayTitle: ("快捷键指南", "Keyboard Shortcuts"),
+        .shortcutsHelpTooltip: ("快捷键指南 (?)", "Keyboard Shortcuts (?)"),
         .modeCompareBadge: ("并排对比", "Compare"),
         .modeQuickCullBadge: ("快速选片", "Quick Cull"),
-        .shortcutNavigateFrames: ("切换底片", "Navigate Frames"),
-        .shortcutPickRejectUnflag: ("精选 · 废片 · 清除标记", "Pick · Reject · Unflag"),
-        .shortcutRateStars: ("星级评定", "Star Rating"),
+
+        .shortcutGroupCulling: ("筛选与标记", "CULLING & RATING"),
+        .shortcutGroupBrowse: ("浏览与工具", "BROWSE & TOOLS"),
+        .shortcutGroupModes: ("进阶模式", "MODES"),
+        .shortcutGroupWorkspace: ("工作区", "WORKSPACE"),
+        .shortcutGroupQuickCull: ("极速标记", "RAPID CULLING"),
+        .shortcutGroupQuickNav: ("导航与检视", "NAVIGATE & INSPECT"),
+        .shortcutGroupCompareSelect: ("挑选与淘汰", "SELECT & DECIDE"),
+        .shortcutGroupCompareTools: ("对比工具", "COMPARE TOOLS"),
+        .shortcutGroupDarkroomBrowse: ("浏览与检视", "BROWSE & INSPECT"),
+        .shortcutGroupDarkroomZoom: ("画布缩放", "CANVAS ZOOM"),
+        .shortcutGroupDarkroomEdit: ("编辑与冲印", "EDIT & PRINT"),
+        .shortcutGroupDarkroomFlag: ("标记与工作区", "FLAG & WORKSPACE"),
+
+        .shortcutFooterLoupeTip: (
+            "观片镜开启时，滚轮或双指缩放可切换 2× / 4× / 8× 倍率",
+            "Scroll or pinch while Optical Loupe is active to switch 2× / 4× / 8×"
+        ),
+        .shortcutFooterToggleHint: ("开关面板", "Toggle"),
+        .shortcutFooterCloseHint: ("关闭", "Close"),
+
+        .shortcutPickFrame: ("标记为精选", "Pick Frame"),
+        .shortcutRejectFrame: ("标记为废片", "Reject Frame"),
+        .shortcutClearFlag: ("清除标记", "Clear Flag"),
+        .shortcutSetRating: ("星级评定", "Set Star Rating"),
+        .shortcutClearRating: ("清除星级", "Clear Rating"),
+        .shortcutNavigateFrames: ("切换上一张 / 下一张", "Previous / Next Frame"),
+        .shortcutSearchFilename: ("搜索文件名或帧号", "Search Filename or Frame"),
+        .shortcutOpticalLoupe: ("开关光学观片镜", "Toggle Optical Loupe"),
         .shortcutToggleFilmstrip: ("收起 / 展开底部胶片条", "Toggle Bottom Filmstrip"),
-        .shortcutOpticalLoupe: ("光学观片镜（滚轮换倍率）", "Optical Loupe (Scroll to Zoom)"),
-        .shortcutCompareAndQuickCull: ("并排对比 · 快速选片", "Compare · Quick Cull"),
+        .shortcutEnterQuickCull: ("进入快速选片", "Enter Quick Cull"),
+        .shortcutCompareFrames: ("连拍并排对比", "Compare Frames"),
         .shortcutOpenDarkroom: ("进入暗房冲洗", "Open in Darkroom"),
+        .shortcutOpenFolder: ("导入照片文件夹", "Open RAW Folder"),
+        .shortcutSwitchToDarkroom: ("切换至暗房冲洗", "Switch to Darkroom"),
+        .shortcutBackToLightTable: ("返回观片台", "Back to Light Table"),
+        .shortcutOpenSettings: ("打开偏好设置", "Open Settings"),
+
         .shortcutFocusPickAdvance: ("精选并自动过片", "Pick & Advance"),
         .shortcutFocusRejectAdvance: ("废片并自动过片", "Reject & Advance"),
-        .shortcutFocusSkipUndo: ("跳过 · 撤销上一步", "Skip · Undo Last"),
-        .shortcutFocusCompareLoupe: ("连拍并排对比 · 观片镜", "Compare Burst · Optical Loupe"),
-        .shortcutCompareSelect: ("选中对应底片", "Select Frame"),
-        .shortcutComparePickElim: ("收入精选 · 淘汰废片", "Pick · Eliminate"),
+        .shortcutFocusUndoLast: ("撤销上一步标记", "Undo Last Cull"),
+        .shortcutFocusSkipNav: ("跳过 / 切换底片", "Skip / Navigate"),
+        .shortcutFocusCompareBurst: ("连拍并排对比", "Compare Burst"),
+        .shortcutFocusExit: ("退出快速选片", "Exit Quick Cull"),
+
+        .shortcutCompareSelect: ("选中第 1–4 张底片", "Select Frame 1–4"),
+        .shortcutCompareFocusNav: ("切换焦点底片", "Focus Prev / Next"),
+        .shortcutComparePick: ("收入精选", "Pick Focused Frame"),
+        .shortcutCompareEliminate: ("淘汰移出对比", "Eliminate Frame"),
         .shortcutCompareSyncedLoupe: ("同步光学观片镜", "Synced Optical Loupe"),
-        .shortcutCompareAddNext: ("加入下一张对比", "Add Next to Compare"),
-        .shortcutExitMode: ("退出当前模式", "Exit Mode"),
-        .shortcutDarkroomNav: ("切换底片 · 切换胶卷", "Switch Frame · Switch Film"),
+        .shortcutCompareAddNext: ("加入下一张对比", "Add Next Frame"),
+        .shortcutCompareExit: ("退出并排对比", "Exit Compare"),
+
+        .shortcutDarkroomSwitchFrame: ("切换上一张 / 下一张底片", "Previous / Next Frame"),
+        .shortcutDarkroomSwitchFilm: ("切换上一卷 / 下一卷胶片", "Previous / Next Film Stock"),
         .shortcutDarkroomBeforeAfter: ("原片 / 成片对比", "Original / Developed"),
-        .shortcutDarkroomLoupeClip: ("观片镜 · 死黑死白警示", "Loupe · Clipping Overlay"),
-        .shortcutDarkroomUndoRedo: ("撤销 / 重做调整", "Undo / Redo Edit"),
-        .shortcutDarkroomZoom: ("画布缩放与适应", "Zoom & Reset View"),
-        .shortcutDarkroomPrint: ("打开冲印台导出", "Open Print Bench")
+        .shortcutDarkroomClipping: ("开关死黑 / 死白警示", "Toggle Clipping Overlay"),
+        .shortcutDarkroomZoomIn: ("放大画布", "Zoom In"),
+        .shortcutDarkroomZoomOut: ("缩小画布", "Zoom Out"),
+        .shortcutDarkroomZoomReset: ("适应画布", "Reset Zoom"),
+        .shortcutDarkroomUndo: ("撤销调整", "Undo Edit"),
+        .shortcutDarkroomRedo: ("重做调整", "Redo Edit"),
+        .shortcutDarkroomResetAll: ("重置全部参数", "Reset All Edits"),
+        .shortcutDarkroomPrint: ("打开冲印台导出", "Print & Export"),
+
+        // Quick Cull & Compare Persistent Bottom Dock Short Labels
+        .dockPick: ("精选", "Pick"),
+        .dockReject: ("废片", "Reject"),
+        .dockSkip: ("切换", "Skip"),
+        .dockUndo: ("撤销", "Undo"),
+        .dockCompare: ("并排对比", "Compare"),
+        .dockLoupe: ("观片镜", "Loupe"),
+        .dockDarkroom: ("进入暗房", "Darkroom"),
+        .dockExit: ("退出", "Exit"),
+        .dockSelectSlot: ("选中底片", "Select"),
+        .dockEliminate: ("淘汰", "Eliminate"),
+        .dockSyncedLoupe: ("同步观片镜", "Synced Loupe"),
+        .dockAddNext: ("加入下一张", "Add Next"),
+        .dockBack: ("返回", "Exit"),
+
+        // Light Table Integrated Search Bar
+        .searchShortLabel: ("搜索", "Search"),
+        .searchPlaceholder: ("搜索文件名或帧号，如 _GOO、01A…", "Filter by filename or frame code (e.g. 01A)..."),
+        .searchMatchCountFmt: ("匹配 %d 张", "%d matches"),
+        .searchNoMatches: ("无匹配底片", "No matches"),
+        .searchScopeAllFmt: ("在全部 %d 张底片中筛选", "Filtering all %d frames"),
+        .searchScopeFilteredFmt: ("当前筛选范围内共 %d 张", "Searching within %d filtered frames"),
+        .searchInAllAction: ("搜索全部底片", "Search All Frames"),
+        .searchInAllWithCountFmt: ("全部底片中有 %d 张匹配", "%d in All Frames"),
+        .searchBrowseHint: ("浏览结果", "Browse"),
+        .searchCloseHint: ("关闭", "Close"),
+        .clearSearchBtn: ("清除搜索", "Clear Search"),
+        .resetFiltersBtn: ("重置全部筛选", "Reset All Filters"),
+        .noMatchingSearchFmt: ("未找到匹配「%@」的底片", "No frames matching \"%@\"")
     ]
 }

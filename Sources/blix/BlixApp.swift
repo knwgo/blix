@@ -159,6 +159,20 @@ struct BlixApp: App {
                 }
                 .keyboardShortcut("2", modifiers: .command)
                 .disabled(viewModel.darkroomItems.isEmpty)
+
+                Divider()
+
+                Button(settings.t(.toolbarSearchToggle)) {
+                    viewModel.openLightTableSearch()
+                }
+                .keyboardShortcut("f", modifiers: .command)
+                .disabled(!viewModel.canUseLightTableSearch)
+
+                Button(settings.t(.shortcutsOverlayTitle)) {
+                    viewModel.showShortcutsPopover.toggle()
+                }
+                .keyboardShortcut("/", modifiers: .command)
+                .disabled(viewModel.libraryItems.isEmpty)
             }
 
             CommandMenu(settings.t(.menuDarkroom)) {
@@ -169,10 +183,10 @@ struct BlixApp: App {
                 .disabled(viewModel.metadata == nil)
 
                 Button("\(settings.t(.before)) / \(settings.t(.after))") {
-                    viewModel.showBefore.toggle()
+                    viewModel.handleToggleBeforeShortcut()
                 }
                 .keyboardShortcut("\\", modifiers: [])
-                .disabled(viewModel.metadata == nil)
+                .disabled(viewModel.metadata == nil || viewModel.isSearchInputFocused || viewModel.showShortcutsPopover)
 
                 Divider()
 
@@ -195,16 +209,26 @@ struct BlixApp: App {
                 .disabled(!viewModel.canUseZoomMenuCommands)
 
                 Button(settings.t(.toggleLoupeZoom)) {
-                    viewModel.toggleOpticalLoupe()
+                    viewModel.handleToggleLoupeShortcut()
                 }
                 .keyboardShortcut("z", modifiers: [])
-                .disabled(viewModel.metadata == nil && !(viewModel.workspaceMode == .contactSheet && viewModel.isLoupeMode))
+                .disabled(
+                    (viewModel.metadata == nil && !(viewModel.workspaceMode == .contactSheet && (viewModel.isLoupeMode || viewModel.isFocusCullingMode || viewModel.isCompareMode)))
+                    || viewModel.isSearchInputFocused
+                    || viewModel.showShortcutsPopover
+                )
 
                 Button(settings.t(.toggleClippingWarnings)) {
                     viewModel.toggleClippingWarnings()
                 }
                 .keyboardShortcut("j", modifiers: [])
-                .disabled(viewModel.workspaceMode != .darkroom || viewModel.metadata == nil || viewModel.isCropping)
+                .disabled(
+                    viewModel.workspaceMode != .darkroom
+                    || viewModel.metadata == nil
+                    || viewModel.isCropping
+                    || viewModel.isSearchInputFocused
+                    || viewModel.showShortcutsPopover
+                )
 
                 Divider()
 
@@ -212,19 +236,19 @@ struct BlixApp: App {
                     viewModel.handlePickShortcut()
                 }
                 .keyboardShortcut("p", modifiers: [])
-                .disabled(viewModel.selectedItemURL == nil)
+                .disabled(viewModel.selectedItemURL == nil || viewModel.isSearchInputFocused || viewModel.showShortcutsPopover)
 
                 Button(settings.t(.rejectAction)) {
                     viewModel.handleRejectShortcut()
                 }
                 .keyboardShortcut("x", modifiers: [])
-                .disabled(viewModel.selectedItemURL == nil)
+                .disabled(viewModel.selectedItemURL == nil || viewModel.isSearchInputFocused || viewModel.showShortcutsPopover)
 
                 Button(settings.t(.unflagAction)) {
-                    viewModel.setFlag(.unflagged)
+                    viewModel.handleUnflagShortcut()
                 }
                 .keyboardShortcut("u", modifiers: [])
-                .disabled(viewModel.selectedItemURL == nil)
+                .disabled(viewModel.selectedItemURL == nil || viewModel.isSearchInputFocused || viewModel.showShortcutsPopover)
             }
         }
 

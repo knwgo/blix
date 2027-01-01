@@ -38,31 +38,51 @@ struct MainView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            topBar
+        ZStack {
+            VStack(spacing: 0) {
+                topBar
 
-            BlixHairline()
+                BlixHairline()
 
-            ZStack {
-                if viewModel.rolls.isEmpty && viewModel.libraryItems.isEmpty && viewModel.metadata == nil {
-                    emptyStateView
-                } else if viewModel.workspaceMode == .contactSheet {
-                    ContactSheetView(
-                        viewModel: viewModel,
-                        settings: settings,
-                        workspaceTransitionNamespace: workspaceTransitionNS
-                    )
-                    .transition(.opacity)
-                } else {
-                    darkroomWorkspace
+                ZStack {
+                    if viewModel.rolls.isEmpty && viewModel.libraryItems.isEmpty && viewModel.metadata == nil {
+                        emptyStateView
+                    } else if viewModel.workspaceMode == .contactSheet {
+                        ContactSheetView(
+                            viewModel: viewModel,
+                            settings: settings,
+                            workspaceTransitionNamespace: workspaceTransitionNS
+                        )
                         .transition(.opacity)
+                    } else {
+                        darkroomWorkspace
+                            .transition(.opacity)
+                    }
                 }
+                .animation(
+                    BlixMotion.resolve(BlixMotion.transport, reduceMotion: reduceMotion),
+                    value: viewModel.workspaceMode
+                )
             }
-            .animation(
-                BlixMotion.resolve(BlixMotion.transport, reduceMotion: reduceMotion),
-                value: viewModel.workspaceMode
-            )
+
+            if viewModel.showShortcutsPopover {
+                BlixShortcutsOverlay(
+                    viewModel: viewModel,
+                    settings: settings,
+                    onDismiss: {
+                        withAnimation(BlixMotion.resolve(BlixMotion.panel, reduceMotion: reduceMotion)) {
+                            viewModel.showShortcutsPopover = false
+                        }
+                    }
+                )
+                .transition(.opacity)
+                .zIndex(50)
+            }
         }
+        .animation(
+            BlixMotion.resolve(BlixMotion.panel, reduceMotion: reduceMotion),
+            value: viewModel.showShortcutsPopover
+        )
         .background(BlixTheme.obsidianBg)
         .background(
             GeometryReader { geo in
@@ -323,13 +343,12 @@ struct MainView: View {
                         compact: true,
                         showActiveDot: false
                     ) {
-                        viewModel.showShortcutsPopover.toggle()
+                        withAnimation(BlixMotion.resolve(BlixMotion.panel, reduceMotion: reduceMotion)) {
+                            viewModel.showShortcutsPopover.toggle()
+                        }
                     }
                     .help(settings.t(.shortcutsHelpTooltip))
-                    .accessibilityLabel(settings.t(.shortcutsHelpTitle))
-                    .popover(isPresented: $viewModel.showShortcutsPopover, arrowEdge: .bottom) {
-                        BlixShortcutsPopover(viewModel: viewModel, settings: settings)
-                    }
+                    .accessibilityLabel(settings.t(.shortcutsOverlayTitle))
                 }
 
                 BlixPillButton(
@@ -512,7 +531,9 @@ struct MainView: View {
         }
         .onKeyPress(characters: CharacterSet(charactersIn: "?")) { _ in
             guard !(NSApp.keyWindow?.firstResponder is NSTextView) else { return .ignored }
-            viewModel.showShortcutsPopover.toggle()
+            withAnimation(BlixMotion.resolve(BlixMotion.panel, reduceMotion: reduceMotion)) {
+                viewModel.showShortcutsPopover.toggle()
+            }
             return .handled
         }
         .onAppear {
@@ -1396,113 +1417,477 @@ private struct EmptyCameraBackDiagram: View {
     }
 }
 
-// MARK: - Contextual Keyboard Shortcuts Popover (?)
+// MARK: - Mature Categorized Keyboard Shortcuts Overlay (? / ⌘/)
 
-private struct BlixShortcutsPopover: View {
-    @ObservedObject var viewModel: EditorViewModel
-    @ObservedObject var settings: AppSettings
+@MainActor
+private final class ShortcutsOverlayKeyMonitor: ObservableObject {
+    private var monitor: Any?
 
-    private struct ShortcutRow: Identifiable {
-        let id = UUID()
-        let keys: String
-        let description: String
-    }
-
-    private var modeBadge: String {
-        if viewModel.workspaceMode == .darkroom {
-            return settings.t(.darkroom)
-        } else if viewModel.isCompareMode {
-            return settings.t(.modeCompareBadge)
-        } else if viewModel.isFocusCullingMode {
-            return settings.t(.modeQuickCullBadge)
-        } else {
-            return settings.t(.contactSheet)
+    func install(onDismiss: @escaping @MainActor () -> Void) {
+        guard monitor == nil else { return }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            // Always allow command-modified chords (e.g. ⌘/, ⌘,, ⌘Q) to pass to menus.
+            let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            if mods.contains(.command) || mods.contains(.control) {
+                return event
+            }
+            // Esc (53) or '?' dismisses the shortcuts reference cleanly.
+            if event.keyCode == 53 || event.characters == "?" {
+                MainActor.assumeIsolated {
+                    onDismiss()
+                }
+                return nil
+            }
+            // Swallow bare keys while overlay is visible so background culling/edits never misfire.
+            return nil
         }
     }
 
-    private var rows: [ShortcutRow] {
+    func teardown() {
+        if let monitor {
+            NSEvent.removeMonitor(monitor)
+            self.monitor = nil
+        }
+    }
+
+    deinit {
+        if let monitor {
+            NSEvent.removeMonitor(monitor)
+        }
+    }
+}
+
+private struct BlixShortcutsOverlay: View {
+    @ObservedObject var viewModel: EditorViewModel
+    @ObservedObject var settings: AppSettings
+    let onDismiss: () -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @StateObject private var keyMonitor = ShortcutsOverlayKeyMonitor()
+    @State private var selectedTab: ShortcutsTab = .lightTable
+
+    private enum ShortcutsTab: String, CaseIterable, Identifiable {
+        case lightTable
+        case quickCull
+        case compare
+        case darkroom
+
+        var id: String { rawValue }
+    }
+
+    private struct ShortcutItem: Identifiable {
+        let id: String
+        let title: String
+        let sequence: BlixKeySequence
+        var tint: Color? = nil
+    }
+
+    private struct ShortcutGroup: Identifiable {
+        let id: String
+        let title: String
+        let items: [ShortcutItem]
+    }
+
+    private var currentContextTab: ShortcutsTab {
         if viewModel.workspaceMode == .darkroom {
-            return [
-                ShortcutRow(keys: "← / → · ↑ / ↓", description: settings.t(.shortcutDarkroomNav)),
-                ShortcutRow(keys: "\\", description: settings.t(.shortcutDarkroomBeforeAfter)),
-                ShortcutRow(keys: "Z · J", description: settings.t(.shortcutDarkroomLoupeClip)),
-                ShortcutRow(keys: "⌘Z / ⇧⌘Z", description: settings.t(.shortcutDarkroomUndoRedo)),
-                ShortcutRow(keys: "⌘+ / ⌘- / ⌘0", description: settings.t(.shortcutDarkroomZoom)),
-                ShortcutRow(keys: "⇧⌘E", description: settings.t(.shortcutDarkroomPrint))
-            ]
+            return .darkroom
         } else if viewModel.isCompareMode {
-            return [
-                ShortcutRow(keys: "1 – 4", description: settings.t(.shortcutCompareSelect)),
-                ShortcutRow(keys: "P · X", description: settings.t(.shortcutComparePickElim)),
-                ShortcutRow(keys: "Z", description: settings.t(.shortcutCompareSyncedLoupe)),
-                ShortcutRow(keys: "+", description: settings.t(.shortcutCompareAddNext)),
-                ShortcutRow(keys: "C / Esc", description: settings.t(.shortcutExitMode))
-            ]
+            return .compare
         } else if viewModel.isFocusCullingMode {
-            return [
-                ShortcutRow(keys: "P / ↑", description: settings.t(.shortcutFocusPickAdvance)),
-                ShortcutRow(keys: "X / ↓", description: settings.t(.shortcutFocusRejectAdvance)),
-                ShortcutRow(keys: "→ · Delete", description: settings.t(.shortcutFocusSkipUndo)),
-                ShortcutRow(keys: "C · Z", description: settings.t(.shortcutFocusCompareLoupe)),
-                ShortcutRow(keys: "Esc", description: settings.t(.shortcutExitMode))
-            ]
+            return .quickCull
         } else {
-            return [
-                ShortcutRow(keys: "← / →", description: settings.t(.shortcutNavigateFrames)),
-                ShortcutRow(keys: "P · X · U", description: settings.t(.shortcutPickRejectUnflag)),
-                ShortcutRow(keys: "1 – 5", description: settings.t(.shortcutRateStars)),
-                ShortcutRow(keys: "T", description: settings.t(.shortcutToggleFilmstrip)),
-                ShortcutRow(keys: "Z", description: settings.t(.shortcutOpticalLoupe)),
-                ShortcutRow(keys: "C · F", description: settings.t(.shortcutCompareAndQuickCull)),
-                ShortcutRow(keys: "Return", description: settings.t(.shortcutOpenDarkroom))
-            ]
+            return .lightTable
+        }
+    }
+
+    private func tabTitle(_ tab: ShortcutsTab) -> String {
+        switch tab {
+        case .lightTable: return settings.t(.contactSheet)
+        case .quickCull: return settings.t(.modeQuickCullBadge)
+        case .compare: return settings.t(.modeCompareBadge)
+        case .darkroom: return settings.t(.darkroom)
+        }
+    }
+
+    private var columns: (left: [ShortcutGroup], right: [ShortcutGroup]) {
+        switch selectedTab {
+        case .lightTable:
+            return (
+                left: [
+                    ShortcutGroup(
+                        id: "lt-cull",
+                        title: settings.t(.shortcutGroupCulling),
+                        items: [
+                            ShortcutItem(id: "lt-p", title: settings.t(.shortcutPickFrame), sequence: .single("P"), tint: BlixTheme.pickEmerald),
+                            ShortcutItem(id: "lt-x", title: settings.t(.shortcutRejectFrame), sequence: .single("X"), tint: BlixTheme.safelightCrimson),
+                            ShortcutItem(id: "lt-u", title: settings.t(.shortcutClearFlag), sequence: .single("U")),
+                            ShortcutItem(id: "lt-15", title: settings.t(.shortcutSetRating), sequence: .range("1", "5")),
+                            ShortcutItem(id: "lt-0", title: settings.t(.shortcutClearRating), sequence: .single("0"))
+                        ]
+                    ),
+                    ShortcutGroup(
+                        id: "lt-ws",
+                        title: settings.t(.shortcutGroupWorkspace),
+                        items: [
+                            ShortcutItem(id: "lt-ret", title: settings.t(.shortcutOpenDarkroom), sequence: .single("↩")),
+                            ShortcutItem(id: "lt-open", title: settings.t(.shortcutOpenFolder), sequence: .chord(["⇧", "⌘", "O"]))
+                        ]
+                    )
+                ],
+                right: [
+                    ShortcutGroup(
+                        id: "lt-browse",
+                        title: settings.t(.shortcutGroupBrowse),
+                        items: [
+                            ShortcutItem(id: "lt-nav", title: settings.t(.shortcutNavigateFrames), sequence: .pair("←", "→")),
+                            ShortcutItem(id: "lt-search", title: settings.t(.shortcutSearchFilename), sequence: .chord(["⌘", "F"])),
+                            ShortcutItem(id: "lt-loupe", title: settings.t(.shortcutOpticalLoupe), sequence: .single("Z")),
+                            ShortcutItem(id: "lt-strip", title: settings.t(.shortcutToggleFilmstrip), sequence: .single("T"))
+                        ]
+                    ),
+                    ShortcutGroup(
+                        id: "lt-modes",
+                        title: settings.t(.shortcutGroupModes),
+                        items: [
+                            ShortcutItem(id: "lt-qc", title: settings.t(.shortcutEnterQuickCull), sequence: .single("F")),
+                            ShortcutItem(id: "lt-cmp", title: settings.t(.shortcutCompareFrames), sequence: .single("C")),
+                            ShortcutItem(id: "lt-dr", title: settings.t(.shortcutSwitchToDarkroom), sequence: .chord(["⌘", "2"]))
+                        ]
+                    )
+                ]
+            )
+
+        case .quickCull:
+            return (
+                left: [
+                    ShortcutGroup(
+                        id: "qc-cull",
+                        title: settings.t(.shortcutGroupQuickCull),
+                        items: [
+                            ShortcutItem(id: "qc-p", title: settings.t(.shortcutFocusPickAdvance), sequence: .alternatives([.single("P"), .single("↑")]), tint: BlixTheme.pickEmerald),
+                            ShortcutItem(id: "qc-x", title: settings.t(.shortcutFocusRejectAdvance), sequence: .alternatives([.single("X"), .single("↓")]), tint: BlixTheme.safelightCrimson),
+                            ShortcutItem(id: "qc-u", title: settings.t(.shortcutClearFlag), sequence: .single("U")),
+                            ShortcutItem(id: "qc-undo", title: settings.t(.shortcutFocusUndoLast), sequence: .single("⌫")),
+                            ShortcutItem(id: "qc-rate", title: settings.t(.shortcutSetRating), sequence: .range("1", "5"))
+                        ]
+                    )
+                ],
+                right: [
+                    ShortcutGroup(
+                        id: "qc-nav",
+                        title: settings.t(.shortcutGroupQuickNav),
+                        items: [
+                            ShortcutItem(id: "qc-skip", title: settings.t(.shortcutFocusSkipNav), sequence: .pair("←", "→")),
+                            ShortcutItem(id: "qc-cmp", title: settings.t(.shortcutFocusCompareBurst), sequence: .single("C")),
+                            ShortcutItem(id: "qc-loupe", title: settings.t(.shortcutOpticalLoupe), sequence: .single("Z")),
+                            ShortcutItem(id: "qc-dr", title: settings.t(.shortcutOpenDarkroom), sequence: .single("↩")),
+                            ShortcutItem(id: "qc-esc", title: settings.t(.shortcutFocusExit), sequence: .single("Esc"))
+                        ]
+                    )
+                ]
+            )
+
+        case .compare:
+            return (
+                left: [
+                    ShortcutGroup(
+                        id: "cmp-sel",
+                        title: settings.t(.shortcutGroupCompareSelect),
+                        items: [
+                            ShortcutItem(id: "cmp-14", title: settings.t(.shortcutCompareSelect), sequence: .range("1", "4")),
+                            ShortcutItem(id: "cmp-lr", title: settings.t(.shortcutCompareFocusNav), sequence: .pair("←", "→")),
+                            ShortcutItem(id: "cmp-p", title: settings.t(.shortcutComparePick), sequence: .alternatives([.single("P"), .single("↑")]), tint: BlixTheme.pickEmerald),
+                            ShortcutItem(id: "cmp-x", title: settings.t(.shortcutCompareEliminate), sequence: .alternatives([.single("X"), .single("↓")]), tint: BlixTheme.safelightCrimson)
+                        ]
+                    )
+                ],
+                right: [
+                    ShortcutGroup(
+                        id: "cmp-tools",
+                        title: settings.t(.shortcutGroupCompareTools),
+                        items: [
+                            ShortcutItem(id: "cmp-z", title: settings.t(.shortcutCompareSyncedLoupe), sequence: .single("Z")),
+                            ShortcutItem(id: "cmp-add", title: settings.t(.shortcutCompareAddNext), sequence: .single("+")),
+                            ShortcutItem(id: "cmp-ret", title: settings.t(.shortcutOpenDarkroom), sequence: .single("↩")),
+                            ShortcutItem(id: "cmp-esc", title: settings.t(.shortcutCompareExit), sequence: .alternatives([.single("C"), .single("Esc")]))
+                        ]
+                    )
+                ]
+            )
+
+        case .darkroom:
+            return (
+                left: [
+                    ShortcutGroup(
+                        id: "dr-browse",
+                        title: settings.t(.shortcutGroupDarkroomBrowse),
+                        items: [
+                            ShortcutItem(id: "dr-lr", title: settings.t(.shortcutDarkroomSwitchFrame), sequence: .pair("←", "→")),
+                            ShortcutItem(id: "dr-ud", title: settings.t(.shortcutDarkroomSwitchFilm), sequence: .pair("↑", "↓")),
+                            ShortcutItem(id: "dr-ba", title: settings.t(.shortcutDarkroomBeforeAfter), sequence: .single("\\")),
+                            ShortcutItem(id: "dr-z", title: settings.t(.shortcutOpticalLoupe), sequence: .single("Z")),
+                            ShortcutItem(id: "dr-j", title: settings.t(.shortcutDarkroomClipping), sequence: .single("J"))
+                        ]
+                    ),
+                    ShortcutGroup(
+                        id: "dr-zoom",
+                        title: settings.t(.shortcutGroupDarkroomZoom),
+                        items: [
+                            ShortcutItem(id: "dr-zin", title: settings.t(.shortcutDarkroomZoomIn), sequence: .chord(["⌘", "+"])),
+                            ShortcutItem(id: "dr-zout", title: settings.t(.shortcutDarkroomZoomOut), sequence: .chord(["⌘", "-"])),
+                            ShortcutItem(id: "dr-z0", title: settings.t(.shortcutDarkroomZoomReset), sequence: .chord(["⌘", "0"]))
+                        ]
+                    )
+                ],
+                right: [
+                    ShortcutGroup(
+                        id: "dr-edit",
+                        title: settings.t(.shortcutGroupDarkroomEdit),
+                        items: [
+                            ShortcutItem(id: "dr-undo", title: settings.t(.shortcutDarkroomUndo), sequence: .chord(["⌘", "Z"])),
+                            ShortcutItem(id: "dr-redo", title: settings.t(.shortcutDarkroomRedo), sequence: .chord(["⇧", "⌘", "Z"])),
+                            ShortcutItem(id: "dr-reset", title: settings.t(.shortcutDarkroomResetAll), sequence: .chord(["⌘", "R"])),
+                            ShortcutItem(id: "dr-print", title: settings.t(.shortcutDarkroomPrint), sequence: .chord(["⇧", "⌘", "E"]))
+                        ]
+                    ),
+                    ShortcutGroup(
+                        id: "dr-flag",
+                        title: settings.t(.shortcutGroupDarkroomFlag),
+                        items: [
+                            ShortcutItem(id: "dr-p", title: settings.t(.shortcutPickFrame), sequence: .single("P"), tint: BlixTheme.pickEmerald),
+                            ShortcutItem(id: "dr-x", title: settings.t(.shortcutRejectFrame), sequence: .single("X"), tint: BlixTheme.safelightCrimson),
+                            ShortcutItem(id: "dr-lt", title: settings.t(.shortcutBackToLightTable), sequence: .chord(["⌘", "1"])),
+                            ShortcutItem(id: "dr-set", title: settings.t(.shortcutOpenSettings), sequence: .chord(["⌘", ","]))
+                        ]
+                    )
+                ]
+            )
         }
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Text(settings.t(.shortcutsHelpTitle))
+        ZStack {
+            BlixTheme.obsidianBg.opacity(0.62)
+                .ignoresSafeArea()
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    onDismiss()
+                }
+
+            VStack(spacing: 0) {
+                headerBar
+
+                BlixHairline()
+
+                HStack(alignment: .top, spacing: 0) {
+                    columnView(groups: columns.left)
+                        .frame(maxWidth: .infinity, alignment: .topLeading)
+
+                    BlixHairline(axis: .vertical)
+                        .padding(.vertical, 14)
+
+                    columnView(groups: columns.right)
+                        .frame(maxWidth: .infinity, alignment: .topLeading)
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.vertical, 6)
+                .background(BlixTheme.panelBg)
+
+                BlixHairline()
+
+                footerBar
+            }
+            .frame(width: 648)
+            .clipShape(RoundedRectangle(cornerRadius: BlixTheme.radiusPanel))
+            .overlay(
+                RoundedRectangle(cornerRadius: BlixTheme.radiusPanel)
+                    .stroke(BlixTheme.strongBorder, lineWidth: 0.75)
+            )
+            .shadow(color: Color.black.opacity(0.68), radius: 32, y: 14)
+        }
+        .onAppear {
+            selectedTab = currentContextTab
+            keyMonitor.install(onDismiss: onDismiss)
+        }
+        .onDisappear {
+            keyMonitor.teardown()
+        }
+    }
+
+    private var headerBar: some View {
+        HStack(alignment: .center, spacing: 12) {
+            HStack(alignment: .center, spacing: 8) {
+                Image(systemName: "keyboard")
+                    .font(BlixType.body.weight(.medium))
+                    .foregroundStyle(BlixTheme.silverInk)
+                Text(settings.t(.shortcutsOverlayTitle))
                     .font(BlixType.titleSmall)
                     .foregroundStyle(BlixTheme.paperIvory)
-
-                Spacer(minLength: 12)
-
-                BlixMicroBadge(text: modeBadge)
             }
 
-            BlixHairline()
+            Spacer(minLength: 8)
 
-            VStack(alignment: .leading, spacing: 7) {
-                ForEach(rows) { row in
-                    HStack(alignment: .center, spacing: 12) {
-                        Text(row.keys)
-                            .blixEngraving(size: 10, tracking: 0.3)
-                            .foregroundStyle(BlixTheme.paperIvory)
-                            .padding(.horizontal, 6)
-                            .frame(minWidth: 74, minHeight: 20)
-                            .background(
-                                BlixTheme.recessBg,
-                                in: RoundedRectangle(cornerRadius: BlixTheme.radiusTight)
+            HStack(spacing: 2) {
+                ForEach(ShortcutsTab.allCases) { tab in
+                    let isSelected = (selectedTab == tab)
+                    let isCurrentContext = (currentContextTab == tab)
+                    Button {
+                        withAnimation(BlixMotion.resolve(BlixMotion.detent, reduceMotion: reduceMotion)) {
+                            selectedTab = tab
+                        }
+                        BlixFeedback.shared.dialDetent()
+                    } label: {
+                        HStack(spacing: 5) {
+                            if isCurrentContext {
+                                Circle()
+                                    .fill(BlixTheme.pickEmerald)
+                                    .frame(width: 4.5, height: 4.5)
+                            }
+                            Text(tabTitle(tab))
+                                .font(BlixType.bodySmall.weight(isSelected ? .semibold : .medium))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(isSelected ? BlixTheme.paperIvory : BlixTheme.warmStone)
+                        .padding(.horizontal, 9)
+                        .frame(height: 24)
+                        .background(
+                            isSelected ? BlixTheme.elevatedBg : Color.clear,
+                            in: RoundedRectangle(cornerRadius: BlixTheme.radiusControl - 1)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: BlixTheme.radiusControl - 1)
+                                .stroke(isSelected ? BlixTheme.strongBorder : Color.clear, lineWidth: 0.75)
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: BlixTheme.radiusControl - 1))
+                    }
+                    .buttonStyle(.plain)
+                    .blixCursor(.pointingHand)
+                }
+            }
+            .padding(2)
+            .background(BlixTheme.recessBg, in: RoundedRectangle(cornerRadius: BlixTheme.radiusControl))
+            .overlay(
+                RoundedRectangle(cornerRadius: BlixTheme.radiusControl)
+                    .stroke(BlixTheme.subtleBorder, lineWidth: 0.75)
+            )
+
+            BlixPillButton(
+                nil,
+                icon: "xmark",
+                style: .ghost,
+                compact: true
+            ) {
+                onDismiss()
+            }
+            .help(settings.t(.shortcutFooterCloseHint))
+        }
+        .padding(.horizontal, 16)
+        .frame(height: 46)
+        .blixTopPlate()
+    }
+
+    private func columnView(groups: [ShortcutGroup]) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            ForEach(groups) { group in
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(alignment: .center, spacing: 8) {
+                        Group {
+                            if group.title.containsCJK {
+                                Text(group.title)
+                                    .font(BlixType.caption.weight(.semibold))
+                                    .tracking(0.4)
+                            } else {
+                                Text(group.title)
+                                    .blixEngraving(size: 10, tracking: 0.65, uppercase: true)
+                            }
+                        }
+                        .foregroundStyle(BlixTheme.warmStone)
+                        .fixedSize()
+
+                        BlixHairline(color: BlixTheme.hairline.opacity(0.7))
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.bottom, 2)
+
+                    VStack(alignment: .leading, spacing: 1) {
+                        ForEach(group.items) { item in
+                            ShortcutOverlayRowView(
+                                title: item.title,
+                                sequence: item.sequence,
+                                tint: item.tint
                             )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: BlixTheme.radiusTight)
-                                    .stroke(BlixTheme.subtleBorder, lineWidth: 0.75)
-                            )
-
-                        Text(row.description)
-                            .font(BlixType.bodySmall)
-                            .foregroundStyle(BlixTheme.silverInk)
-                            .lineLimit(1)
-
-                        Spacer(minLength: 0)
+                        }
                     }
                 }
             }
         }
-        .padding(14)
-        .frame(minWidth: 276)
-        .background(BlixTheme.panelBg)
-        .preferredColorScheme(.dark)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+    }
+
+    private var footerBar: some View {
+        HStack(alignment: .center, spacing: 12) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(BlixType.caption)
+                    .foregroundStyle(BlixTheme.mutedStone)
+                Text(settings.t(.shortcutFooterLoupeTip))
+                    .font(BlixType.caption)
+                    .foregroundStyle(BlixTheme.warmStone)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 8)
+
+            HStack(alignment: .center, spacing: 10) {
+                HStack(spacing: 5) {
+                    BlixKeycap(label: "?", compact: true)
+                    Text(settings.t(.shortcutFooterToggleHint))
+                        .font(BlixType.caption)
+                        .foregroundStyle(BlixTheme.warmStone)
+                }
+
+                HStack(spacing: 5) {
+                    BlixKeycap(label: "Esc", compact: true)
+                    Text(settings.t(.shortcutFooterCloseHint))
+                        .font(BlixType.caption)
+                        .foregroundStyle(BlixTheme.warmStone)
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .frame(height: 34)
+        .background(BlixTheme.recessBg)
+    }
+}
+
+private struct ShortcutOverlayRowView: View {
+    let title: String
+    let sequence: BlixKeySequence
+    var tint: Color? = nil
+
+    @State private var isHovered = false
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 12) {
+            Text(title)
+                .font(BlixType.bodySmall)
+                .foregroundStyle(isHovered ? BlixTheme.paperIvory : BlixTheme.silverInk)
+                .lineLimit(1)
+
+            Spacer(minLength: 8)
+
+            BlixKeySequenceView(sequence: sequence, compact: false, tint: tint)
+        }
+        .padding(.horizontal, 8)
+        .frame(height: 28)
+        .background(
+            isHovered ? BlixTheme.hoverFill : Color.clear,
+            in: RoundedRectangle(cornerRadius: BlixTheme.radiusControl)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: BlixTheme.radiusControl))
+        .onHover { hovering in
+            isHovered = hovering
+        }
     }
 }

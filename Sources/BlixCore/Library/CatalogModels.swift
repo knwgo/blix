@@ -82,7 +82,9 @@ public struct LibraryFilter: Equatable, Sendable {
         }
 
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !q.isEmpty && !item.fileName.localizedCaseInsensitiveContains(q) {
+        if !q.isEmpty
+            && !item.fileName.localizedCaseInsensitiveContains(q)
+            && !item.frameCode.localizedCaseInsensitiveContains(q) {
             return false
         }
         return true
