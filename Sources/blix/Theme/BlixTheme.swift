@@ -70,7 +70,7 @@ enum BlixTheme {
     static let controlHeightCompact: CGFloat = 24
     static let controlHeightRegular: CGFloat = 28
     static let topBarHeight: CGFloat = 38
-    static let subToolbarHeight: CGFloat = 44
+    static let subToolbarHeight: CGFloat = 36
 
     // MARK: - Emulsion & Film Carton Ink Colors
 

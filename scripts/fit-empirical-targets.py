@@ -53,51 +53,51 @@ REF_GRID_1D = [0.05, 0.30, 0.55, 0.80]
 # proc_code: 1=colorNegative, 2=bwNegative, 3=slideReversal, 4=instantDiffusion, 5=cinemaNegative
 STOCK_MANIFEST = [
     ("kodakFunSaver800",    1, False, True,   0.00, "frozen", ""),
-    ("kodakGold200",        1, False, True,   0.00, "head_dlut", ""),
-    ("kodakUltramax400",    1, False, True,   0.00, "head_dlut", ""),
+    ("kodakGold200",        1, False, True,   0.00, "spectral_film_lut", ""),
+    ("kodakUltramax400",    1, False, True,   0.00, "spectral_film_lut", ""),
     ("portra400",           1, False, True,  -0.44, "hald", "Color/Kodak/Kodak Portra 400 2.png"),
     ("portra160",           1, False, True,  -0.38, "hald", "Color/Kodak/Kodak Portra 160 2.png"),
     ("portra800",           1, False, True,  -0.24, "hald", "Color/Kodak/Kodak Portra 800 2.png"),
     ("portra400NC",         1, False, True,  -0.46, "hald", "Color/Kodak/Kodak Portra 400 NC 2.png"),
     ("portra400VC",         1, False, True,  -0.46, "hald", "Color/Kodak/Kodak Portra 400 VC 2.png"),
     ("ektar100",            1, False, True,   0.00, "hald", "Color/Kodak/Kodak Ektar 100.png"),
-    ("kodakAerocolor125",   1, False, False,  0.00, "head_dlut", ""),
-    ("kodakVericolor160",   1, False, True,   0.00, "head_dlut", ""),
-    ("kodakVision3_50D",    5, False, True,   0.00, "head_dlut", ""),
-    ("kodakVision3_250D",   5, False, True,   0.00, "head_dlut", ""),
-    ("kodakVision3_500T",   5, False, True,   0.00, "head_dlut", ""),
-    ("kodakVerita200D",     5, False, True,   0.00, "head_dlut", ""),
-    ("kodakEastman5247",    5, False, True,   0.00, "head_dlut", ""),
-    ("kodakEXR200T",        5, False, True,   0.00, "head_dlut", ""),
-    ("kodakVision320T",     5, False, True,   0.00, "head_dlut", ""),
-    ("kodakEktachromeE100", 3, False, False,  0.00, "head_dlut", ""),
+    ("kodakAerocolor125",   1, False, False,  0.00, "spectral_film_lut", ""),
+    ("kodakVericolor160",   1, False, True,   0.00, "spectral_film_lut", ""),
+    ("kodakVision3_50D",    5, False, True,   0.00, "spectral_film_lut", ""),
+    ("kodakVision3_250D",   5, False, True,   0.00, "spectral_film_lut", ""),
+    ("kodakVision3_500T",   5, False, True,   0.00, "spectral_film_lut", ""),
+    ("kodakVerita200D",     5, False, True,   0.00, "spectral_film_lut", ""),
+    ("kodakEastman5247",    5, False, True,   0.00, "spectral_film_lut", ""),
+    ("kodakEXR200T",        5, False, True,   0.00, "spectral_film_lut", ""),
+    ("kodakVision320T",     5, False, True,   0.00, "spectral_film_lut", ""),
+    ("kodakEktachromeE100", 3, False, False,  0.00, "spectral_film_lut", ""),
     ("ektachrome100",       3, False, False,  0.14, "hald", "Color/Kodak/Kodak Ektachrome 100 VS.png"),
     ("elitechrome200",      3, False, False,  0.00, "hald", "Color/Kodak/Kodak Elite Chrome 200.png"),
     ("kodachrome64",        3, False, False, -0.12, "hald", "Color/Kodak/Kodak Kodachrome 64.png"),
     ("kodachrome25",        3, False, False, -0.32, "hald", "Color/Kodak/Kodak Kodachrome 25.png"),
-    ("kodakDoubleX5222",    2, True,  False,  0.00, "head_dlut", ""),
+    ("kodakDoubleX5222",    2, True,  False,  0.00, "spectral_film_lut", ""),
     ("trix400",             2, True,  False, -0.28, "hald", "Black-and-White/Kodak/Kodak TRI-X 400 2.png"),
     ("tmax400",             2, True,  False,  0.00, "hald", "Black-and-White/Kodak/Kodak T-Max 400.png"),
     ("tmax100",             2, True,  False,  0.16, "hald", "Black-and-White/Kodak/Kodak T-Max 100.png"),
     ("tmax3200",            2, True,  False, -0.26, "hald", "Black-and-White/Kodak/Kodak TMAX 3200 2.png"),
-    ("fujiC200",            1, False, True,   0.00, "head_dlut", ""),
+    ("fujiC200",            1, False, True,   0.00, "spectral_film_lut", ""),
     ("pro400h",             1, False, True,  -0.36, "hald", "Color/Fuji/Fuji 400H 2.png"),
     ("fuji160c",            1, False, True,  -0.36, "hald", "Color/Fuji/Fuji 160C 2.png"),
-    ("fujiPro160S",         1, False, True,   0.00, "head_dlut", ""),
+    ("fujiPro160S",         1, False, True,   0.00, "spectral_film_lut", ""),
     ("fuji800z",            1, False, True,  -0.36, "hald", "Color/Fuji/Fuji 800Z 2.png"),
     ("superiaReala100",     1, False, True,  -0.08, "hald", "Color/Fuji/Fuji Superia Reala 100.png"),
     ("superia400",          1, False, True,  -0.38, "hald", "Color/Fuji/Fuji Superia 400 2.png"),
     ("superia1600",         1, False, True,  -0.24, "hald", "Color/Fuji/Fuji Superia 1600 2.png"),
-    ("fujiNatura1600",      1, False, True,   0.00, "head_dlut", ""),
-    ("fujiEterna500T",      5, False, True,   0.00, "head_dlut", ""),
-    ("fujiEternaVivid500T", 5, False, True,   0.00, "head_dlut", ""),
+    ("fujiNatura1600",      1, False, True,   0.00, "spectral_film_lut", ""),
+    ("fujiEterna500T",      5, False, True,   0.00, "spectral_film_lut", ""),
+    ("fujiEternaVivid500T", 5, False, True,   0.00, "spectral_film_lut", ""),
     ("velvia50",            3, False, False,  0.14, "hald", "Color/Fuji/Fuji Velvia 50.png"),
     ("provia100f",          3, False, False,  0.08, "hald", "Color/Fuji/Fuji Provia 100F.png"),
     ("provia400x",          3, False, False,  0.00, "hald", "Color/Fuji/Fuji Provia 400X.png"),
     ("astia100f",           3, False, False,  0.00, "hald", "Color/Fuji/Fuji Astia 100F.png"),
     ("sensia100",           3, False, False, -0.16, "hald", "Color/Fuji/Fuji Sensia 100.png"),
     ("fp100c",              4, False, False, -0.54, "hald", "Color/Fuji/Fuji FP-100c 3.png"),
-    ("fujiInstaxColor",     4, False, False,  0.00, "head_dlut", ""),
+    ("fujiInstaxColor",     4, False, False,  0.00, "spectral_film_lut", ""),
     ("acros100",            2, True,  False,  0.28, "hald", "Black-and-White/Fuji/Fuji Neopan Acros 100.png"),
     ("neopan1600",          2, True,  False,  0.00, "hald", "Black-and-White/Fuji/Fuji Neopan 1600 2.png"),
     ("fp3000b",             4, True,  False, -0.28, "hald", "Black-and-White/Fuji/Fuji FP-3000b 3.png"),
@@ -107,7 +107,7 @@ STOCK_MANIFEST = [
     ("ilfordDelta100",      2, True,  False, -0.34, "hald", "Black-and-White/Ilford/Ilford Delta 100.png"),
     ("ilfordDelta3200",     2, True,  False, -0.05, "hald", "Black-and-White/Ilford/Ilford Delta 3200 2.png"),
     ("ilfordPanF50",        2, True,  False, -0.30, "hald", "Black-and-White/Ilford/Ilford Pan F Plus 50.png"),
-    ("agfaVista100",        1, False, True,   0.00, "head_dlut", ""),
+    ("agfaVista100",        1, False, True,   0.00, "spectral_film_lut", ""),
     ("agfavista200",        1, False, True,   0.00, "hald", "Color/Agfa/Agfa Vista 200.png"),
     ("agfaPrecisa100",      3, False, False,  0.08, "hald", "Color/Agfa/Agfa Precisa 100.png"),
     ("agfaUltra100",        1, False, True,   0.28, "hald", "Color/Agfa/Agfa Ultra Color 100.png"),
@@ -509,6 +509,143 @@ def sample_cube_tetrahedral(cube, u_rgb):
         np.where(fz >= fy, s_zyx, np.where(fz >= fx, s_yzx, s_yxz))
     ), 0.0, 1.0)
 
+# ==============================================================================
+# 4b. DIRECT `JanLohse/spectral_film_lut` SCENE-LINEAR TARGET T_SFL(c_lin, stock)
+# ==============================================================================
+# The 20 spectral stocks were originally (v0.0.1) generated via spectral_film_lut and then "inverted against
+# Blix's process-aware H&D Filmic curve" into display-referred sRGB-in LUTs. That per-channel inversion is exact only
+# on the neutral axis: on saturated colors it lifts single channels by ~1.5-2 EV onto the print shoulder (e.g.
+# Gold 200 red jacket on _GOO4168 lost ~55% of its luminance gradation). Arch C LUTs take scene-linear P3 input,
+# so targets are now generated DIRECTLY from the spectral negative -> print simulation on scene-linear input,
+# with zero legacy Filmic / LUT chain in between.
+#
+# Reproducibility: pinned spectral_film_lut 0.20.1 (git dd6b3ff, MIT, (c) 2026 Jan Lohse), install with
+#   `uv pip install spectral_film_lut==0.20.1` (or from the git commit) into the Python running this script.
+# Print choices (user decision 2027-01-01): C-41 still stocks -> Kodak Portra Endura paper (RA-4);
+# Kodak ECN-2 cinema stocks -> Kodak Vision 2383; Fuji Eterna negatives -> Fuji Eterna-CP 3513DI (Fuji's own
+# positive, user decision 2027-01-01); B&W 5222 -> Kodak 2302; reversal / instant -> direct projection.
+# All other film_conversion options follow the spectral_film_lut GUI defaults (see _sfl_raw).
+# Exposure: exp_comp solved per stock so scene 18% gray maps to exactly linear Y = 0.18 (|EV(0.18)| == 0).
+SFL_REQUIRED_VERSION = "0.20.1"
+SFL_PRINT_C41 = ("print_film.kodak_portra_endura", "KODAK_PORTRA_ENDURA")
+SFL_PRINT_ECN2 = ("print_film.kodak_2383", "KODAK_2383")
+SFL_PRINT_BW_CINE = ("bw_print_film.kodak_2302", "KODAK_2302")
+SFL_PRINT_FUJI_CINE = ("print_film.fuji_3513di", "FUJI_3513")
+SFL_STOCKS = {
+    "kodakGold200":        (("negative_film.kodak_gold_200", "KODAK_GOLD_200"), SFL_PRINT_C41),
+    "kodakUltramax400":    (("negative_film.kodak_ultramax_400", "KODAK_ULTRAMAX_400"), SFL_PRINT_C41),
+    "kodakAerocolor125":   (("negative_film.kodak_aerocolor", "KODAK_AEROCOLOR"), SFL_PRINT_C41),
+    "kodakVericolor160":   (("negative_film.kodak_vericolor_iii", "KODAK_VERICOLOR_III"), SFL_PRINT_C41),
+    "fujiC200":            (("negative_film.fuji_c200", "FUJI_C200"), SFL_PRINT_C41),
+    "fujiPro160S":         (("negative_film.fuji_pro_160s", "FUJI_PRO_160S"), SFL_PRINT_C41),
+    "fujiNatura1600":      (("negative_film.fuji_natura_1600", "FUJI_NATURA_1600"), SFL_PRINT_C41),
+    "agfaVista100":        (("negative_film.agfa_vista_100", "AGFA_VISTA_100"), SFL_PRINT_C41),
+    "kodakVision3_50D":    (("negative_film.kodak_5203", "KODAK_5203"), SFL_PRINT_ECN2),
+    "kodakVision3_250D":   (("negative_film.kodak_5207", "KODAK_5207"), SFL_PRINT_ECN2),
+    "kodakVision3_500T":   (("negative_film.kodak_5219", "KODAK_5219"), SFL_PRINT_ECN2),
+    "kodakVerita200D":     (("negative_film.kodak_5206", "KODAK_5206"), SFL_PRINT_ECN2),
+    "kodakEastman5247":    (("negative_film.kodak_5247", "KODAK_5247"), SFL_PRINT_ECN2),
+    "kodakEXR200T":        (("negative_film.kodak_5293", "KODAK_5293"), SFL_PRINT_ECN2),
+    "kodakVision320T":     (("negative_film.kodak_5277", "KODAK_5277"), SFL_PRINT_ECN2),
+    "fujiEterna500T":      (("negative_film.fuji_eterna_500", "FUJI_ETERNA_500"), SFL_PRINT_FUJI_CINE),
+    "fujiEternaVivid500T": (("negative_film.fuji_eterna_500_vivid", "FUJI_ETERNA_500_VIVID"), SFL_PRINT_FUJI_CINE),
+    "kodakEktachromeE100": (("reversal_film.kodak_ektachrome_100d", "KODAK_EKTACHROME_100D"), None),
+    "fujiInstaxColor":     (("reversal_film.fuji_instax_color", "FUJI_INSTAX_COLOR"), None),
+    "kodakDoubleX5222":    (("bw_negative_film.kodak_5222", "KODAK_5222"), SFL_PRINT_BW_CINE),
+}
+_SFL_STATE = {}
+_M709_RGB_TO_XYZ = np.array([
+    [0.4123907993, 0.3575843394, 0.1804807884],
+    [0.2126390059, 0.7151686788, 0.0721923054],
+    [0.0193308187, 0.1191947798, 0.9505321522],
+])
+
+def _sfl_load_data(mod_var):
+    import importlib
+    mod, var = mod_var
+    return getattr(importlib.import_module(f"spectral_film_lut.data.{mod}"), var)
+
+def _sfl_raw(scene_lin, neg, prt, exp_comp, ref_neg):
+    # Exactly the spectral_film_lut 0.20.1 GUI defaults (ui/state.py collect_lut_settings + panel add_option defaults):
+    # dye_inhibition=0.5, color_masking=0.5, APD intermediate ON with Vision3 250D reference negative, white clip OFF,
+    # slide WB OFF, sat 1.0, shadow comp 0, SFL spectral upsampling, Rec.709 gamut; only gamma is sRGB for Blix.
+    from spectral_film_lut.core.utils import film_conversion
+    xyz = np.clip(np.atleast_2d(np.asarray(scene_lin, dtype=np.float64)), 0.0, None) @ _M709_RGB_TO_XYZ.T
+    out = film_conversion(xyz.reshape(-1, 1, 3), neg, prt, input_colorspace=None, exp_comp=float(exp_comp),
+                          dye_inhibition=0.5, color_masking=0.5, apd_intermediate=True, reference_negative=ref_neg,
+                          white_clip=False, white_balance=0, sat_adjust=1.0, shadow_comp=0.0,
+                          output_gamut="Rec. 709", gamma_func="sRGB")
+    out = np.asarray(out, dtype=np.float64).reshape(len(xyz), -1)
+    if out.shape[1] == 1:
+        out = np.repeat(out, 3, axis=1)
+    return np.clip(out, 0.0, 1.0)
+
+def _sfl_state(sid):
+    if sid in _SFL_STATE:
+        return _SFL_STATE[sid]
+    import spectral_film_lut
+    from spectral_film_lut.film_spectral import FilmSpectral
+    got = getattr(spectral_film_lut, "__version__", "")
+    assert got == SFL_REQUIRED_VERSION, f"spectral_film_lut {SFL_REQUIRED_VERSION} required (found '{got}')"
+    neg_spec, prt_spec = SFL_STOCKS[sid]
+    # GUI loads every stock with gray_value=None (spectral_film_lut/data/film_loader.py)
+    neg = FilmSpectral(_sfl_load_data(neg_spec), gray_value=None)
+    prt = FilmSpectral(_sfl_load_data(prt_spec), gray_value=None) if prt_spec is not None else None
+    ref_neg = FilmSpectral(_sfl_load_data(("negative_film.kodak_5207", "KODAK_5207")), gray_value=None)
+
+    def mid_y(ec):
+        c_lin = srgb_to_lin(_sfl_raw([[0.18] * 3], neg, prt, ec, ref_neg)[0])
+        return 0.2126729 * c_lin[0] + 0.7151522 * c_lin[1] + 0.0721750 * c_lin[2]
+    lo, hi = -5.0, 5.0
+    for _ in range(40):
+        m = 0.5 * (lo + hi)
+        if mid_y(m) < 0.18:
+            lo = m
+        else:
+            hi = m
+    st = (neg, prt, 0.5 * (lo + hi), ref_neg)
+    _SFL_STATE[sid] = st
+    return st
+
+def sfl_source_info(sid):
+    neg_spec, prt_spec = SFL_STOCKS[sid]
+    neg, prt, ec, _ = _sfl_state(sid)
+    return {
+        "sflVersion": SFL_REQUIRED_VERSION,
+        "sflNegative": _sfl_load_data(neg_spec).name,
+        "sflPrint": (_sfl_load_data(prt_spec).name if prt_spec is not None else "none (direct projection)"),
+        "sflExpCompEV": round(float(ec), 4),
+    }
+
+def eval_sfl_end_to_end(scene_lin_srgb, sid, proc_code, is_bw=False, anti_violet_c41=False):
+    c_in = np.atleast_2d(np.asarray(scene_lin_srgb, dtype=np.float64))
+    neg, prt, ec, ref_neg = _sfl_state(sid)
+    out = np.vstack([_sfl_raw(c_in[i:i + 4096], neg, prt, ec, ref_neg) for i in range(0, len(c_in), 4096)])
+    if is_bw:
+        y = 0.2126 * out[:, 0] + 0.7152 * out[:, 1] + 0.0722 * out[:, 2]
+        return np.stack([y, y, y], axis=-1)
+    if anti_violet_c41 and proc_code == 1:
+        out = apply_c41_anti_violet(out, c_in)
+    return out
+
+
+def apply_c41_anti_violet(out, c_in):
+    b_ch = np.maximum(c_in[:, 2], 1e-6)
+    w_deep_blue = (smootherstep(0.06, 0.16, c_in[:, 2])
+                 * (1.0 - smootherstep(0.41, 0.56, c_in[:, 1] / b_ch))
+                 * (1.0 - smootherstep(0.22, 0.38, c_in[:, 0] / b_ch)))
+    cur_gb = out[:, 1] / np.maximum(out[:, 2], 1e-6)
+    need_fix = (cur_gb < 0.575) & (w_deep_blue > 1e-5)
+    if np.any(need_fix):
+        y_cur = 0.2126 * out[:, 0] + 0.7152 * out[:, 1] + 0.0722 * out[:, 2]
+        gb_tgt = cur_gb + w_deep_blue * np.maximum(0.578 - cur_gb, 0.0)
+        rem_y = np.maximum(y_cur - 0.2126 * out[:, 0], 0.0)
+        b_new = rem_y / np.maximum(0.7152 * gb_tgt + 0.0722, 1e-6)
+        g_new = gb_tgt * b_new
+        out = np.where(need_fix[:, None], np.column_stack([out[:, 0], g_new, b_new]), out)
+    return out
+
+
 def eval_head_end_to_end(scene_lin_srgb, cube, proc_code, bias_ev, is_bw=False, anti_violet_c41=False):
     c_in = np.atleast_2d(np.asarray(scene_lin_srgb, dtype=np.float64))
     rgb1 = apply_head_filmic_tonemap(c_in, proc_code)
@@ -522,19 +659,7 @@ def eval_head_end_to_end(scene_lin_srgb, cube, proc_code, bias_ev, is_bw=False, 
 
     out = lut_out + 0.75 * (srgb_full - srgb_in)
     if anti_violet_c41 and proc_code == 1:
-        b_ch = np.maximum(c_in[:, 2], 1e-6)
-        w_deep_blue = (smootherstep(0.06, 0.16, c_in[:, 2])
-                     * (1.0 - smootherstep(0.41, 0.56, c_in[:, 1] / b_ch))
-                     * (1.0 - smootherstep(0.22, 0.38, c_in[:, 0] / b_ch)))
-        cur_gb = out[:, 1] / np.maximum(out[:, 2], 1e-6)
-        need_fix = (cur_gb < 0.575) & (w_deep_blue > 1e-5)
-        if np.any(need_fix):
-            y_cur = 0.2126 * out[:, 0] + 0.7152 * out[:, 1] + 0.0722 * out[:, 2]
-            gb_tgt = cur_gb + w_deep_blue * np.maximum(0.578 - cur_gb, 0.0)
-            rem_y = np.maximum(y_cur - 0.2126 * out[:, 0], 0.0)
-            b_new = rem_y / np.maximum(0.7152 * gb_tgt + 0.0722, 1e-6)
-            g_new = gb_tgt * b_new
-            out = np.where(need_fix[:, None], np.column_stack([out[:, 0], g_new, b_new]), out)
+        out = apply_c41_anti_violet(out, c_in)
     return out
 
 
@@ -959,12 +1084,19 @@ def check_quantized_lut_gates(sid, proc_code, is_bw, cube48):
 def solve_single_empirical_stock(entry):
     sid, proc_code, is_bw, has_mask, head_bias_ev, source_kind, hald_rel_path = entry
     t0 = time.time()
-    cube_src = load_hald_cube(hald_rel_path, is_bw) if source_kind == "hald" else load_head_dlut_cube(sid)
-    eff_bias_ev = calibrate_eff_bias_ev(sid, cube_src, proc_code, is_bw, head_bias_ev)
     anti_v = (not is_bw) and (proc_code == 1) and (sid != "lomoRedscale100")
+    if source_kind == "spectral_film_lut":
+        def tgt_fn(lin, bw=is_bw, av=anti_v):
+            return eval_sfl_end_to_end(lin, sid, proc_code, is_bw=bw, anti_violet_c41=av)
+    else:
+        cube_src = load_hald_cube(hald_rel_path, is_bw) if source_kind == "hald" else load_head_dlut_cube(sid)
+        eff_bias_ev = calibrate_eff_bias_ev(sid, cube_src, proc_code, is_bw, head_bias_ev)
+        def tgt_fn(lin, bw=is_bw, av=anti_v):
+            return eval_head_end_to_end(lin, cube_src, proc_code, eff_bias_ev, is_bw=bw, anti_violet_c41=av)
+    src_info = sfl_source_info(sid) if source_kind == "spectral_film_lut" else {}
 
-    tgt_s1_srgb = eval_head_end_to_end(S1_LIN, cube_src, proc_code, eff_bias_ev, is_bw=is_bw, anti_violet_c41=anti_v)
-    tgt_tr_srgb = eval_head_end_to_end(TRAIN_LIN, cube_src, proc_code, eff_bias_ev, is_bw=is_bw, anti_violet_c41=anti_v)
+    tgt_s1_srgb = tgt_fn(S1_LIN)
+    tgt_tr_srgb = tgt_fn(TRAIN_LIN)
 
     if is_bw:
         tgt_s1_y = tgt_s1_srgb[:, 0]
@@ -981,7 +1113,7 @@ def solve_single_empirical_stock(entry):
         x_span = ub - lb
 
         p3_hi_bw = np.clip(np.array([[0.18]*3, [1.02]*3, [2.04]*3, [6.5]*3, [8.0]*3, [0.63, 0.63*0.62, 0.63*0.18]]) @ M_SRGB_TO_P3.T, 0.0, 8.0)
-        mid18_tgt_y = float(eval_head_end_to_end([[0.18]*3], cube_src, proc_code, eff_bias_ev, is_bw=True)[0, 0])
+        mid18_tgt_y = float(tgt_fn([[0.18]*3], bw=True)[0, 0])
 
         def bw_res(x):
             pred = eval_phys_bw_mono_srgb(S1_P3, x)
@@ -1034,8 +1166,8 @@ def solve_single_empirical_stock(entry):
             raise RuntimeError(f"B&W stock {sid} failed gates even at eta=0: {reason}")
 
         cube48 = bake_quantized_48_cube(True, p_bw, best_cp)
-        ref_tgt = eval_head_end_to_end(REF64_LIN, cube_src, proc_code, eff_bias_ev, is_bw=True)
-        val_tgt = eval_head_end_to_end(VAL1331_LIN, cube_src, proc_code, eff_bias_ev, is_bw=True)
+        ref_tgt = tgt_fn(REF64_LIN, bw=True)
+        val_tgt = tgt_fn(VAL1331_LIN, bw=True)
         val_pred = eval_baked_lut_scene(cube48, VAL1331_LIN)
         val_l1 = float(np.mean(np.abs(val_pred - val_tgt)))
         val_rmse = float(np.sqrt(np.mean((val_pred - val_tgt) ** 2)))
@@ -1047,7 +1179,8 @@ def solve_single_empirical_stock(entry):
             "blueLongSigma": 28.0, "dirReverseAlpha": 1.0,
             "p": p_bw,
             "bsplineCP": [round(float(v), 5) for v in best_cp],
-            "refTargetSRGB": [round(float(v), 5) for v in ref_tgt.ravel()]
+            "refTargetSRGB": [round(float(v), 5) for v in ref_tgt.ravel()],
+            **src_info
         }
         return rec, val_l1, val_psnr, best_eta, time.time() - t0
 
@@ -1250,8 +1383,8 @@ def solve_single_empirical_stock(entry):
         raise RuntimeError(f"Color stock {sid} failed gates even at eta=0: {reason}")
 
     cube48 = bake_quantized_48_cube(False, sp_fit, best_cp)
-    ref_tgt = eval_head_end_to_end(REF64_LIN, cube_src, proc_code, eff_bias_ev, is_bw=False, anti_violet_c41=anti_v)
-    val_tgt = eval_head_end_to_end(VAL1331_LIN, cube_src, proc_code, eff_bias_ev, is_bw=False, anti_violet_c41=anti_v)
+    ref_tgt = tgt_fn(REF64_LIN, bw=False)
+    val_tgt = tgt_fn(VAL1331_LIN, bw=False)
     val_pred = eval_baked_lut_scene(cube48, VAL1331_LIN)
     val_l1 = float(np.mean(np.abs(val_pred - val_tgt)))
     val_rmse = float(np.sqrt(np.mean((val_pred - val_tgt) ** 2)))
@@ -1263,7 +1396,8 @@ def solve_single_empirical_stock(entry):
         "blueLongSigma": sp_fit["blueLongSigma"], "dirReverseAlpha": sp_fit["dirReverseAlpha"],
         "p": sp_fit["p"],
         "bsplineCP": [round(float(v), 5) for v in best_cp.ravel()],
-        "refTargetSRGB": [round(float(v), 5) for v in ref_tgt.ravel()]
+        "refTargetSRGB": [round(float(v), 5) for v in ref_tgt.ravel()],
+        **src_info
     }
     return rec, val_l1, val_psnr, best_eta, time.time() - t0
 
@@ -1274,20 +1408,21 @@ def solve_single_empirical_stock(entry):
 def run_unit_tests():
     """Verifies exact 4-decimal parity with #71 ground-truth T_HEAD checkpoints."""
     p400 = load_hald_cube("Color/Kodak/Kodak Portra 400 2.png", False)
-    g200 = load_head_dlut_cube("kodakGold200")
-    u400 = load_head_dlut_cube("kodakUltramax400")
     v50  = load_hald_cube("Color/Fuji/Fuji Velvia 50.png", False)
 
     c_p400 = eval_head_end_to_end([[0.18]*3], p400, 1, -0.44)[0]
-    c_g200 = eval_head_end_to_end([[0.18]*3], g200, 1,  0.00)[0]
-    c_u400 = eval_head_end_to_end([[0.18]*3], u400, 1,  0.00)[0]
     c_v50  = eval_head_end_to_end([[0.18]*3], v50,  3, +0.14)[0]
 
     assert np.max(np.abs(c_p400 - [0.4900, 0.5024, 0.5060])) < 1.5e-3, f"Portra 400 mid mismatch: {c_p400}"
-    assert np.max(np.abs(c_g200 - [0.4720, 0.4718, 0.4676])) < 1.5e-3, f"Gold 200 mid mismatch: {c_g200}"
-    assert np.max(np.abs(c_u400 - [0.4708, 0.4719, 0.4701])) < 1.5e-3, f"UltraMax 400 mid mismatch: {c_u400}"
     assert np.max(np.abs(c_v50  - [0.4356, 0.4356, 0.4356])) < 1.5e-3, f"Velvia 50 mid mismatch: {c_v50}"
     print("[Unit-Test] #71 4-decimal T_HEAD ground-truth parity PASSED!")
+
+    # spectral_film_lut direct targets: 18% gray -> exact linear Y 0.18 and neutral
+    g200 = eval_sfl_end_to_end([[0.18]*3], "kodakGold200", 1)[0]
+    g200_lin = srgb_to_lin(g200)
+    g200_y = 0.2126729 * g200_lin[0] + 0.7151522 * g200_lin[1] + 0.0721750 * g200_lin[2]
+    assert abs(g200_y - 0.18) < 2e-4 and np.ptp(g200) < 0.02, f"SFL Gold 200 mid mismatch: {g200}"
+    print(f"[Unit-Test] spectral_film_lut {SFL_REQUIRED_VERSION} Gold 200 mid-gray anchor PASSED ({g200})")
 
 
 def main():

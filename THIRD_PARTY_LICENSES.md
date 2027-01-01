@@ -20,6 +20,7 @@ While all **Blix** application source code (Swift / Metal / C++ bridge / scripts
 ## 2. Datasheet Spectral-Calibrated Film Simulation LUTs (20 `.dlut` files)
 
 - **Origin**: Calibrated from official film & print-paper spectrophotometric datasheets via **[JanLohse/spectral_film_lut](https://github.com/JanLohse/spectral_film_lut)** (physical spectral dye & characteristic-curve simulation), inverse-fitted to Blix's 31-band physical spectral, H&D highlight shoulder, and $C^2$ smooth residual model and upgraded into `48×48×48` 16-bit Display P3 HDR (`flags=1`, `[0, 8.0]`) `.dlut` format.
+- **Generation (reproducible)**: `scripts/fit-empirical-targets.py` evaluates `spectral_film_lut` `0.20.1` (commit `dd6b3ff`) directly on scene-linear input with the upstream GUI defaults (dye inhibition 0.5, color masking 0.5, APD intermediate with Vision3 250D reference, white clip off) and Rec.709 / sRGB output, 18% gray anchored to linear 0.18. Print materials: C-41 stocks → Kodak Portra Endura Paper; Kodak ECN-2 stocks → Kodak Vision 2383; Fuji Eterna 500T / Eterna Vivid 500T → Fuji Eterna-CP 3513DI; Kodak Double-X 5222 → Kodak 2302; Ektachrome 100D & Instax → direct projection.
 - **Included `.dlut` files**:
   - `kodakGold200.dlut`, `kodakUltramax400.dlut`, `kodakAerocolor125.dlut`, `kodakVericolor160.dlut`, `kodakEktachromeE100.dlut`
   - `kodakVision3_50D.dlut`, `kodakVision3_250D.dlut`, `kodakVision3_500T.dlut`, `kodakVerita200D.dlut`, `kodakEastman5247.dlut`, `kodakEXR200T.dlut`, `kodakVision320T.dlut`, `kodakDoubleX5222.dlut`

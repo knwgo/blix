@@ -76,6 +76,7 @@ struct MainView: View {
         }
         .ignoresSafeArea(.container, edges: .top)
         .onChange(of: viewModel.workspaceMode) { oldMode, newMode in
+            viewModel.showShortcutsPopover = false
             handleWorkspaceModeTransition(from: oldMode, to: newMode)
         }
         .onChange(of: viewModel.selectedItemURL) { _, _ in
@@ -313,6 +314,24 @@ struct MainView: View {
                         .frame(height: 14)
                 }
 
+                if !viewModel.libraryItems.isEmpty {
+                    BlixPillButton(
+                        nil,
+                        icon: "keyboard",
+                        style: .ghost,
+                        isActive: viewModel.showShortcutsPopover,
+                        compact: true,
+                        showActiveDot: false
+                    ) {
+                        viewModel.showShortcutsPopover.toggle()
+                    }
+                    .help(settings.t(.shortcutsHelpTooltip))
+                    .accessibilityLabel(settings.t(.shortcutsHelpTitle))
+                    .popover(isPresented: $viewModel.showShortcutsPopover, arrowEdge: .bottom) {
+                        BlixShortcutsPopover(viewModel: viewModel, settings: settings)
+                    }
+                }
+
                 BlixPillButton(
                     nil,
                     icon: "gearshape",
@@ -482,6 +501,18 @@ struct MainView: View {
         .onKeyPress(.downArrow) {
             guard !viewModel.isCropping else { return .ignored }
             viewModel.selectNextStock()
+            return .handled
+        }
+        .onKeyPress(.escape) {
+            if viewModel.showShortcutsPopover {
+                viewModel.showShortcutsPopover = false
+                return .handled
+            }
+            return .ignored
+        }
+        .onKeyPress(characters: CharacterSet(charactersIn: "?")) { _ in
+            guard !(NSApp.keyWindow?.firstResponder is NSTextView) else { return .ignored }
+            viewModel.showShortcutsPopover.toggle()
             return .handled
         }
         .onAppear {
@@ -1362,5 +1393,116 @@ private struct EmptyCameraBackDiagram: View {
             ctx.stroke(Path(roundedRect: plateRect, cornerRadius: 2), with: .color(hairlineStroke), lineWidth: 0.75)
         }
         .accessibilityHidden(true)
+    }
+}
+
+// MARK: - Contextual Keyboard Shortcuts Popover (?)
+
+private struct BlixShortcutsPopover: View {
+    @ObservedObject var viewModel: EditorViewModel
+    @ObservedObject var settings: AppSettings
+
+    private struct ShortcutRow: Identifiable {
+        let id = UUID()
+        let keys: String
+        let description: String
+    }
+
+    private var modeBadge: String {
+        if viewModel.workspaceMode == .darkroom {
+            return settings.t(.darkroom)
+        } else if viewModel.isCompareMode {
+            return settings.t(.modeCompareBadge)
+        } else if viewModel.isFocusCullingMode {
+            return settings.t(.modeQuickCullBadge)
+        } else {
+            return settings.t(.contactSheet)
+        }
+    }
+
+    private var rows: [ShortcutRow] {
+        if viewModel.workspaceMode == .darkroom {
+            return [
+                ShortcutRow(keys: "← / → · ↑ / ↓", description: settings.t(.shortcutDarkroomNav)),
+                ShortcutRow(keys: "\\", description: settings.t(.shortcutDarkroomBeforeAfter)),
+                ShortcutRow(keys: "Z · J", description: settings.t(.shortcutDarkroomLoupeClip)),
+                ShortcutRow(keys: "⌘Z / ⇧⌘Z", description: settings.t(.shortcutDarkroomUndoRedo)),
+                ShortcutRow(keys: "⌘+ / ⌘- / ⌘0", description: settings.t(.shortcutDarkroomZoom)),
+                ShortcutRow(keys: "⇧⌘E", description: settings.t(.shortcutDarkroomPrint))
+            ]
+        } else if viewModel.isCompareMode {
+            return [
+                ShortcutRow(keys: "1 – 4", description: settings.t(.shortcutCompareSelect)),
+                ShortcutRow(keys: "P · X", description: settings.t(.shortcutComparePickElim)),
+                ShortcutRow(keys: "Z", description: settings.t(.shortcutCompareSyncedLoupe)),
+                ShortcutRow(keys: "+", description: settings.t(.shortcutCompareAddNext)),
+                ShortcutRow(keys: "C / Esc", description: settings.t(.shortcutExitMode))
+            ]
+        } else if viewModel.isFocusCullingMode {
+            return [
+                ShortcutRow(keys: "P / ↑", description: settings.t(.shortcutFocusPickAdvance)),
+                ShortcutRow(keys: "X / ↓", description: settings.t(.shortcutFocusRejectAdvance)),
+                ShortcutRow(keys: "→ · Delete", description: settings.t(.shortcutFocusSkipUndo)),
+                ShortcutRow(keys: "C · Z", description: settings.t(.shortcutFocusCompareLoupe)),
+                ShortcutRow(keys: "Esc", description: settings.t(.shortcutExitMode))
+            ]
+        } else {
+            return [
+                ShortcutRow(keys: "← / →", description: settings.t(.shortcutNavigateFrames)),
+                ShortcutRow(keys: "P · X · U", description: settings.t(.shortcutPickRejectUnflag)),
+                ShortcutRow(keys: "1 – 5", description: settings.t(.shortcutRateStars)),
+                ShortcutRow(keys: "T", description: settings.t(.shortcutToggleFilmstrip)),
+                ShortcutRow(keys: "Z", description: settings.t(.shortcutOpticalLoupe)),
+                ShortcutRow(keys: "C · F", description: settings.t(.shortcutCompareAndQuickCull)),
+                ShortcutRow(keys: "Return", description: settings.t(.shortcutOpenDarkroom))
+            ]
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text(settings.t(.shortcutsHelpTitle))
+                    .font(BlixType.titleSmall)
+                    .foregroundStyle(BlixTheme.paperIvory)
+
+                Spacer(minLength: 12)
+
+                BlixMicroBadge(text: modeBadge)
+            }
+
+            BlixHairline()
+
+            VStack(alignment: .leading, spacing: 7) {
+                ForEach(rows) { row in
+                    HStack(alignment: .center, spacing: 12) {
+                        Text(row.keys)
+                            .blixEngraving(size: 10, tracking: 0.3)
+                            .foregroundStyle(BlixTheme.paperIvory)
+                            .padding(.horizontal, 6)
+                            .frame(minWidth: 74, minHeight: 20)
+                            .background(
+                                BlixTheme.recessBg,
+                                in: RoundedRectangle(cornerRadius: BlixTheme.radiusTight)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: BlixTheme.radiusTight)
+                                    .stroke(BlixTheme.subtleBorder, lineWidth: 0.75)
+                            )
+
+                        Text(row.description)
+                            .font(BlixType.bodySmall)
+                            .foregroundStyle(BlixTheme.silverInk)
+                            .lineLimit(1)
+
+                        Spacer(minLength: 0)
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .frame(minWidth: 276)
+        .background(BlixTheme.panelBg)
+        .preferredColorScheme(.dark)
     }
 }

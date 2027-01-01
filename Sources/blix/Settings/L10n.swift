@@ -100,6 +100,17 @@ enum L10n {
         case meterLedShadowLabel, meterLedHighlightLabel, meterLedShadowTooltip, meterLedHighlightTooltip
         case shutterPrintTooltip
         case modeDialWorkspaceLabel, modeDialInspectorLabel, slideMountLabel
+
+        // Light Table Filmstrip Toggle & Shortcuts Popover
+        case toggleLightTableFilmstrip, shortcutsHelpTitle, shortcutsHelpTooltip
+        case modeCompareBadge, modeQuickCullBadge
+        case shortcutNavigateFrames, shortcutPickRejectUnflag, shortcutRateStars
+        case shortcutToggleFilmstrip, shortcutOpticalLoupe, shortcutCompareAndQuickCull, shortcutOpenDarkroom
+        case shortcutFocusPickAdvance, shortcutFocusRejectAdvance, shortcutFocusSkipUndo, shortcutFocusCompareLoupe
+        case shortcutCompareSelect, shortcutComparePickElim, shortcutCompareSyncedLoupe, shortcutCompareAddNext
+        case shortcutExitMode
+        case shortcutDarkroomNav, shortcutDarkroomBeforeAfter, shortcutDarkroomLoupeClip
+        case shortcutDarkroomUndoRedo, shortcutDarkroomZoom, shortcutDarkroomPrint
     }
 
     static func text(_ key: Key, lang: AppLanguage) -> String {
@@ -557,6 +568,35 @@ enum L10n {
         .shutterPrintTooltip: ("按下快门进入暗房冲印 (⇧⌘E)", "Release shutter to print (⇧⌘E)"),
         .modeDialWorkspaceLabel: ("工作区模式转盘", "Workspace Mode Dial"),
         .modeDialInspectorLabel: ("暗房参数页签转盘", "Darkroom Stage Mode Dial"),
-        .slideMountLabel: ("35mm 幻灯片框", "35mm Slide Mount")
+        .slideMountLabel: ("35mm 幻灯片框", "35mm Slide Mount"),
+
+        // Light Table Filmstrip Toggle & Shortcuts Popover
+        .toggleLightTableFilmstrip: ("显示/隐藏底部胶片条 (T)", "Toggle Bottom Filmstrip (T)"),
+        .shortcutsHelpTitle: ("快捷键", "Shortcuts"),
+        .shortcutsHelpTooltip: ("查看快捷键 (?)", "Keyboard Shortcuts (?)"),
+        .modeCompareBadge: ("并排对比", "Compare"),
+        .modeQuickCullBadge: ("快速选片", "Quick Cull"),
+        .shortcutNavigateFrames: ("切换底片", "Navigate Frames"),
+        .shortcutPickRejectUnflag: ("精选 · 废片 · 清除标记", "Pick · Reject · Unflag"),
+        .shortcutRateStars: ("星级评定", "Star Rating"),
+        .shortcutToggleFilmstrip: ("收起 / 展开底部胶片条", "Toggle Bottom Filmstrip"),
+        .shortcutOpticalLoupe: ("光学观片镜（滚轮换倍率）", "Optical Loupe (Scroll to Zoom)"),
+        .shortcutCompareAndQuickCull: ("并排对比 · 快速选片", "Compare · Quick Cull"),
+        .shortcutOpenDarkroom: ("进入暗房冲洗", "Open in Darkroom"),
+        .shortcutFocusPickAdvance: ("精选并自动过片", "Pick & Advance"),
+        .shortcutFocusRejectAdvance: ("废片并自动过片", "Reject & Advance"),
+        .shortcutFocusSkipUndo: ("跳过 · 撤销上一步", "Skip · Undo Last"),
+        .shortcutFocusCompareLoupe: ("连拍并排对比 · 观片镜", "Compare Burst · Optical Loupe"),
+        .shortcutCompareSelect: ("选中对应底片", "Select Frame"),
+        .shortcutComparePickElim: ("收入精选 · 淘汰废片", "Pick · Eliminate"),
+        .shortcutCompareSyncedLoupe: ("同步光学观片镜", "Synced Optical Loupe"),
+        .shortcutCompareAddNext: ("加入下一张对比", "Add Next to Compare"),
+        .shortcutExitMode: ("退出当前模式", "Exit Mode"),
+        .shortcutDarkroomNav: ("切换底片 · 切换胶卷", "Switch Frame · Switch Film"),
+        .shortcutDarkroomBeforeAfter: ("原片 / 成片对比", "Original / Developed"),
+        .shortcutDarkroomLoupeClip: ("观片镜 · 死黑死白警示", "Loupe · Clipping Overlay"),
+        .shortcutDarkroomUndoRedo: ("撤销 / 重做调整", "Undo / Redo Edit"),
+        .shortcutDarkroomZoom: ("画布缩放与适应", "Zoom & Reset View"),
+        .shortcutDarkroomPrint: ("打开冲印台导出", "Open Print Bench")
     ]
 }

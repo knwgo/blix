@@ -488,6 +488,7 @@ final class EditorViewModel: ObservableObject {
     @Published private(set) var rollSummaries: [UUID: RollMetadataSummary] = [:]
     @Published var showRollsSidebar: Bool = true
     @Published var showRejectReviewSheet: Bool = false
+    @Published var showShortcutsPopover: Bool = false
 
     /// Standalone window bridges wired by `BlixApp` (`Window(..., id: "settings" / "about")`).
     var openSettingsHandler: (() -> Void)?

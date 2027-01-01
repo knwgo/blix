@@ -119,6 +119,8 @@ struct ContactSheetView: View {
         self._lastHandledRapidSettledToken = State(initialValue: viewModel.rapidBrowseSettledToken)
     }
 
+    private static let unlitStagePadding: CGFloat = 12
+
     private var isTextEditingActive: Bool {
         NSApp.keyWindow?.firstResponder is NSTextView
     }
@@ -168,10 +170,6 @@ struct ContactSheetView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                BlixHairline()
-
-                bottomHintBar
             }
             .background(BlixTheme.obsidianBg)
         }
@@ -203,6 +201,9 @@ struct ContactSheetView: View {
         .onChange(of: viewModel.isCompareMode) { _, _ in
             cancelStageSwitchTasks()
         }
+        .onChange(of: settings.showLightTableFilmstrip) { _, _ in
+            cancelStageSwitchTasks()
+        }
         .onChange(of: viewModel.lastFrameSwitch?.id) { _, newID in
             guard let event = viewModel.lastFrameSwitch,
                   newID == event.id,
@@ -218,6 +219,10 @@ struct ContactSheetView: View {
         .onKeyPress(.escape) {
             if isCompactSearchPresented {
                 isCompactSearchPresented = false
+                return .handled
+            }
+            if viewModel.showShortcutsPopover {
+                viewModel.showShortcutsPopover = false
                 return .handled
             }
             if isTextEditingActive { return .ignored }
@@ -309,10 +314,21 @@ struct ContactSheetView: View {
             }
             return .ignored
         }
-        .onKeyPress(characters: CharacterSet(charactersIn: "pPxXuUzZfFcC+=012345")) { press in
+        .onKeyPress(characters: CharacterSet(charactersIn: "pPxXuUzZfFcCtT?+=012345")) { press in
             if isTextEditingActive { return .ignored }
             let ch = press.characters.lowercased()
             switch ch {
+            case "?":
+                viewModel.showShortcutsPopover.toggle()
+                return .handled
+            case "t":
+                if !viewModel.isFocusCullingMode && !viewModel.isCompareMode && viewModel.isLoupeMode {
+                    withAnimation(BlixMotion.resolve(BlixMotion.panel, reduceMotion: reduceMotion)) {
+                        settings.showLightTableFilmstrip.toggle()
+                    }
+                    BlixFeedback.shared.play(.loupeClick)
+                    return .handled
+                }
             case "f":
                 if viewModel.isFocusCullingMode {
                     viewModel.exitFocusCulling()
@@ -897,12 +913,12 @@ struct ContactSheetView: View {
 
             GeometryReader { geo in
                 let slotCount = max(1, urls.count)
-                let outerPadH: CGFloat = 22
-                let outerPadV: CGFloat = 16
-                let stripEndPad: CGFloat = 12
+                let outerPadH: CGFloat = 20
+                let outerPadV: CGFloat = 11
+                let stripEndPad: CGFloat = 10
                 let septumW: CGFloat = 10
-                let topRebateH: CGFloat = 44
-                let bottomRebateH: CGFloat = 52
+                let topRebateH: CGFloat = 36
+                let bottomRebateH: CGFloat = 44
 
                 let availTotalW = max(240, geo.size.width - outerPadH * 2 - stripEndPad * 2 - CGFloat(slotCount - 1) * septumW)
                 let maxSlotW = availTotalW / CGFloat(slotCount)
@@ -926,7 +942,7 @@ struct ContactSheetView: View {
                 let contentSlotsW = fittedSizes.reduce(CGFloat(0)) { $0 + $1.width } + CGFloat(max(0, slotCount - 1)) * septumW
                 let stripTotalW = contentSlotsW + stripEndPad * 2
                 let stripTotalH = stripPhotoH + topRebateH + bottomRebateH
-                let sprocketCount = max(8, min(22, Int((stripTotalW / 54.0).rounded())))
+                let sprocketCount = max(8, min(22, Int((stripTotalW / 64.0).rounded())))
 
                 let leadItem = urls.first.flatMap { u in viewModel.libraryItems.first(where: { $0.url == u }) }
                 let leadStock = urls.first.flatMap { u in viewModel.isLightTableShowDeveloped ? viewModel.appliedFilmStock(for: u) : nil }
@@ -941,13 +957,13 @@ struct ContactSheetView: View {
                     PunchedHorizontalFilmBase(
                         width: stripTotalW,
                         height: stripTotalH,
-                        topSprocketY: 20,
-                        bottomSprocketY: stripTotalH - 41,
+                        topSprocketY: 17,
+                        bottomSprocketY: stripTotalH - 39,
                         holeCount: sprocketCount,
-                        holeWidth: 13,
-                        holeHeight: 18,
-                        cornerRadius: 3.5,
-                        horizontalInset: 14,
+                        holeWidth: 10,
+                        holeHeight: 14,
+                        cornerRadius: 3,
+                        horizontalInset: 12,
                         lightSpillIntensity: diffuserBrightness
                     )
 
@@ -955,19 +971,19 @@ struct ContactSheetView: View {
                         // Top shared rebate printing + sprocket clearance
                         HStack {
                             Text(stripEdge.primary)
-                                .blixRebate(size: 9, tracking: 0.9, color: stripEdge.ink)
+                                .blixRebate(size: 8.5, tracking: 0.85, color: stripEdge.ink)
                                 .lineLimit(1)
                             Spacer()
                             Text(stripEdge.secondary)
-                                .blixRebate(size: 9, tracking: 0.8, color: stripEdge.ink)
+                                .blixRebate(size: 8.5, tracking: 0.75, color: stripEdge.ink)
                                 .lineLimit(1)
                         }
-                        .padding(.horizontal, 14)
-                        .padding(.top, 5)
-                        .frame(height: 18, alignment: .center)
+                        .padding(.horizontal, 12)
+                        .padding(.top, 2.5)
+                        .frame(height: 14, alignment: .center)
 
                         Color.clear
-                            .frame(height: topRebateH - 18)
+                            .frame(height: topRebateH - 14)
 
                         // Adjacent frames on one continuous 35mm strip
                         HStack(spacing: septumW) {
@@ -1039,7 +1055,7 @@ struct ContactSheetView: View {
 
                         // Bottom sprocket clearance
                         Color.clear
-                            .frame(height: 24)
+                            .frame(height: 21)
 
                         // Bottom rebate per-frame index, rebate code, & knockout controls
                         HStack(spacing: septumW) {
@@ -1126,7 +1142,7 @@ struct ContactSheetView: View {
                                     .blixCursor(.pointingHand)
                                     .help(settings.t(.pickAction))
                                 }
-                                .frame(width: slotSize.width, height: bottomRebateH - 24)
+                                .frame(width: slotSize.width, height: bottomRebateH - 21)
                             }
                         }
                         .padding(.horizontal, stripEndPad)
@@ -1410,7 +1426,7 @@ struct ContactSheetView: View {
             } else {
                 let aspect = SlideCarrierMetrics.resolvePhotoAspect(image: image, item: item)
                 let imgSize = image?.size ?? CGSize(width: aspect * 1000, height: 1000)
-                let fitted = fittedSizeForUnlitStage(imgSize: imgSize, container: lightTableStageBounds.size, padding: 24)
+                let fitted = fittedSizeForUnlitStage(imgSize: imgSize, container: lightTableStageBounds.size, padding: Self.unlitStagePadding)
                 return CGRect(
                     x: lightTableStageBounds.midX - fitted.width * 0.5,
                     y: lightTableStageBounds.midY - fitted.height * 0.5,
@@ -1820,7 +1836,7 @@ struct ContactSheetView: View {
                                 photoURL: item.url,
                                 image: img,
                                 renderEngine: viewModel.renderEngine,
-                                contentPadding: 24,
+                                contentPadding: Self.unlitStagePadding,
                                 isLoupeActive: viewModel.isOpticalLoupeActive,
                                 loupeMagnification: viewModel.loupeMagnification,
                                 isManualZoomEnabled: viewModel.canManuallyZoomLightTable,
@@ -1839,7 +1855,7 @@ struct ContactSheetView: View {
                             .background(
                                 GeometryReader { geo in
                                     let frameInStage = geo.frame(in: .named("blix-light-table-stage"))
-                                    let fitted = fittedSizeForUnlitStage(imgSize: img.size, container: frameInStage.size, padding: 24)
+                                    let fitted = fittedSizeForUnlitStage(imgSize: img.size, container: frameInStage.size, padding: Self.unlitStagePadding)
                                     let photoRect = CGRect(
                                         x: frameInStage.midX - fitted.width * 0.5,
                                         y: frameInStage.midY - fitted.height * 0.5,
@@ -1921,14 +1937,17 @@ struct ContactSheetView: View {
                         lightTableActionBar(item: item)
                     }
 
-                    BlixHairline()
+                    if settings.showLightTableFilmstrip {
+                        BlixHairline()
 
-                    FilmstripView(
-                        viewModel: viewModel,
-                        settings: settings,
-                        enableTweezersPickup: true,
-                        coordinateSpaceName: "blix-light-table-stage"
-                    )
+                        FilmstripView(
+                            viewModel: viewModel,
+                            settings: settings,
+                            enableTweezersPickup: true,
+                            coordinateSpaceName: "blix-light-table-stage"
+                        )
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
                 }
             }
 
@@ -2008,7 +2027,7 @@ struct ContactSheetView: View {
 
     private func lightTableActionBar(item: FilmFrame) -> some View {
         GeometryReader { geo in
-            let isTight = geo.size.width < 1010
+            let isTight = geo.size.width < 1044
 
             HStack(alignment: .center, spacing: isTight ? 6 : 10) {
                 HStack(alignment: .center, spacing: 6) {
@@ -2117,6 +2136,21 @@ struct ContactSheetView: View {
                             }
                         }
                     }
+
+                    BlixPillButton(
+                        nil,
+                        icon: "film",
+                        style: .subtle,
+                        isActive: settings.showLightTableFilmstrip,
+                        compact: true
+                    ) {
+                        withAnimation(BlixMotion.resolve(BlixMotion.panel, reduceMotion: reduceMotion)) {
+                            settings.showLightTableFilmstrip.toggle()
+                        }
+                        BlixFeedback.shared.play(.loupeClick)
+                    }
+                    .help(settings.t(.toggleLightTableFilmstrip))
+                    .accessibilityLabel(settings.t(.toggleLightTableFilmstrip))
                 }
 
                 BlixHairline(axis: .vertical)
@@ -2159,9 +2193,9 @@ struct ContactSheetView: View {
                 }
             }
             .padding(.horizontal, isTight ? 12 : 16)
-            .frame(width: geo.size.width, height: 40)
+            .frame(width: geo.size.width, height: 36)
         }
-        .frame(height: 40)
+        .frame(height: 36)
         .blixTopPlate()
     }
 
@@ -2202,28 +2236,6 @@ struct ContactSheetView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(BlixTheme.obsidianBg)
-    }
-
-    private var bottomHintBar: some View {
-        let hintText: String = {
-            if viewModel.isCompareMode {
-                return settings.t(.compareModeHint)
-            } else if viewModel.isFocusCullingMode {
-                return settings.t(.focusCullingHint)
-            } else {
-                return settings.t(.cullingShortcutsHint)
-            }
-        }()
-        return HStack {
-            Text(hintText)
-                .font(BlixType.caption.monospaced())
-                .foregroundStyle(BlixTheme.warmStone)
-                .lineLimit(1)
-            Spacer()
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 6)
-        .background(BlixTheme.panelBg)
     }
 }
 
@@ -2566,17 +2578,17 @@ private struct SingleFrameSprocketRow: View {
 // MARK: - Canonical 35mm Perforated Slide Carrier (Shared 1:1 by Active, Outgoing Ghost & Tweezers Flight)
 
 private struct SlideCarrierMetrics: Equatable {
-    static let padV: CGFloat = 16
-    static let padH: CGFloat = 24
-    static let topRebateH: CGFloat = 48
-    static let bottomRebateH: CGFloat = 48
-    static let sideBorder: CGFloat = 12
-    static let topSprocketY: CGFloat = 21
-    static let bottomSprocketOffsetFromBottom: CGFloat = 41
-    static let holeWidth: CGFloat = 14
-    static let holeHeight: CGFloat = 20
-    static let holeCornerRadius: CGFloat = 4
-    static let horizontalInset: CGFloat = 14
+    static let padV: CGFloat = 11
+    static let padH: CGFloat = 20
+    static let topRebateH: CGFloat = 36
+    static let bottomRebateH: CGFloat = 36
+    static let sideBorder: CGFloat = 10
+    static let topSprocketY: CGFloat = 17
+    static let bottomSprocketOffsetFromBottom: CGFloat = 31
+    static let holeWidth: CGFloat = 10
+    static let holeHeight: CGFloat = 14
+    static let holeCornerRadius: CGFloat = 3
+    static let horizontalInset: CGFloat = 12
     static let restingShadowRadius: CGFloat = 10
     static let restingShadowOpacity: Double = 0.35
     static let restingShadowY: CGFloat = 4
@@ -2606,7 +2618,7 @@ private struct SlideCarrierMetrics: Equatable {
         let photoH = fitScale
         let frameTotalW = photoW + sideBorder * 2
         let frameTotalH = photoH + topRebateH + bottomRebateH
-        let holeCount = max(6, min(11, Int((frameTotalW / 66.0).rounded())))
+        let holeCount = max(6, min(11, Int((frameTotalW / 76.0).rounded())))
         return SlideCarrierMetrics(
             frameTotalW: frameTotalW,
             frameTotalH: frameTotalH,
@@ -2621,7 +2633,7 @@ private struct SlideCarrierMetrics: Equatable {
         let frameTotalH = max(topRebateH + bottomRebateH + 1, size.height)
         let photoW = max(1, frameTotalW - sideBorder * 2)
         let photoH = max(1, frameTotalH - topRebateH - bottomRebateH)
-        let holeCount = max(6, min(11, Int((frameTotalW / 66.0).rounded())))
+        let holeCount = max(6, min(11, Int((frameTotalW / 76.0).rounded())))
         return SlideCarrierMetrics(
             frameTotalW: frameTotalW,
             frameTotalH: frameTotalH,
@@ -2674,20 +2686,20 @@ private struct Perforated35mmSlideCarrier<PhotoContent: View>: View {
                 // Top film rebate lettering
                 HStack {
                     Text(edgeStyle.primary)
-                        .blixRebate(size: 9, tracking: 0.9, color: edgeStyle.ink)
+                        .blixRebate(size: 8.5, tracking: 0.85, color: edgeStyle.ink)
                         .lineLimit(1)
                     Spacer()
                     Text(edgeStyle.secondary)
-                        .blixRebate(size: 9, tracking: 0.8, color: edgeStyle.ink)
+                        .blixRebate(size: 8.5, tracking: 0.75, color: edgeStyle.ink)
                         .lineLimit(1)
                 }
                 .padding(.horizontal, SlideCarrierMetrics.horizontalInset)
-                .padding(.top, 5)
-                .frame(height: 18)
+                .padding(.top, 2.5)
+                .frame(height: 14)
                 .opacity(rebateOpacity)
 
                 Color.clear
-                    .frame(height: SlideCarrierMetrics.topRebateH - 18)
+                    .frame(height: SlideCarrierMetrics.topRebateH - 14)
 
                 // Single photo aperture window
                 photoContent()
@@ -2695,10 +2707,10 @@ private struct Perforated35mmSlideCarrier<PhotoContent: View>: View {
                     .padding(.horizontal, SlideCarrierMetrics.sideBorder)
 
                 Color.clear
-                    .frame(height: SlideCarrierMetrics.bottomRebateH - 18)
+                    .frame(height: SlideCarrierMetrics.bottomRebateH - 14)
 
                 // Bottom film rebate frame markers + quartz date back
-                HStack(spacing: 14) {
+                HStack(spacing: 12) {
                     rebateMarker(frameNumText)
                     if let frameCode {
                         rebateMarker(frameCode)
@@ -2709,8 +2721,8 @@ private struct Perforated35mmSlideCarrier<PhotoContent: View>: View {
                     }
                 }
                 .padding(.horizontal, SlideCarrierMetrics.horizontalInset)
-                .padding(.bottom, 5)
-                .frame(height: 18)
+                .padding(.bottom, 2.5)
+                .frame(height: 14)
                 .opacity(rebateOpacity)
             }
             .frame(width: metrics.frameTotalW, height: metrics.frameTotalH)
@@ -2719,15 +2731,15 @@ private struct Perforated35mmSlideCarrier<PhotoContent: View>: View {
     }
 
     private func rebateMarker(_ label: String) -> some View {
-        HStack(alignment: .center, spacing: 4) {
+        HStack(alignment: .center, spacing: 3.5) {
             RebateTriangle()
                 .fill(edgeStyle.ink)
-                .frame(width: 5, height: 5.5)
+                .frame(width: 4.5, height: 5)
             Text(label)
-                .blixRebate(size: 9, tracking: 0.5, color: edgeStyle.ink)
+                .blixRebate(size: 8.5, tracking: 0.45, color: edgeStyle.ink)
             RoundedRectangle(cornerRadius: 1)
                 .fill(edgeStyle.ink)
-                .frame(width: 5.5, height: 5.5)
+                .frame(width: 5, height: 5)
         }
     }
 }
@@ -3794,9 +3806,9 @@ private struct QuartzDateStampView: View {
         Array(formattedStamp)
     }
 
-    private let digitW: CGFloat = 6.0
-    private let digitH: CGFloat = 10.4
-    private let charStep: CGFloat = 7.5
+    private let digitW: CGFloat = 5.4
+    private let digitH: CGFloat = 9.0
+    private let charStep: CGFloat = 6.8
 
     var body: some View {
         let chars = characters
@@ -3804,8 +3816,8 @@ private struct QuartzDateStampView: View {
 
         Canvas { ctx, _ in
             let coreColor = Color(red: 1.0, green: 0.60, blue: 0.22).opacity(0.95)
-            let thickness: CGFloat = 1.25
-            let slant: CGFloat = 0.75
+            let thickness: CGFloat = 1.15
+            let slant: CGFloat = 0.65
 
             for (idx, ch) in chars.enumerated() {
                 let ox = CGFloat(idx) * charStep + 1.0
@@ -3813,7 +3825,7 @@ private struct QuartzDateStampView: View {
                 if ch == "'" {
                     var tick = Path()
                     tick.addRoundedRect(
-                        in: CGRect(x: ox + digitW * 0.68, y: 1.2, width: thickness, height: 2.6),
+                        in: CGRect(x: ox + digitW * 0.68, y: 1.0, width: thickness, height: 2.3),
                         cornerSize: CGSize(width: 0.5, height: 0.5)
                     )
                     ctx.fill(tick, with: .color(coreColor))
@@ -3821,10 +3833,10 @@ private struct QuartzDateStampView: View {
                 }
                 guard let d = ch.wholeNumberValue else { continue }
                 let mask = segmentMask(for: d)
-                drawDigit(mask: mask, at: CGPoint(x: ox, y: 1.6), w: digitW, h: digitH - 1.2, t: thickness, slant: slant, in: &ctx, color: coreColor)
+                drawDigit(mask: mask, at: CGPoint(x: ox, y: 1.4), w: digitW, h: digitH - 1.2, t: thickness, slant: slant, in: &ctx, color: coreColor)
             }
         }
-        .frame(width: totalW + 2.0, height: digitH + 2.4)
+        .frame(width: totalW + 2.0, height: digitH + 2.0)
         .shadow(color: Color(red: 1.0, green: 0.36, blue: 0.08).opacity(0.75), radius: 2.2)
     }
 

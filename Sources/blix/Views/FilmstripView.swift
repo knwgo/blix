@@ -42,7 +42,7 @@ struct FilmstripView: View {
             BlixTheme.obsidianBg
 
             VStack(spacing: 0) {
-                FilmstripPunchedSprocketBar(holeWidth: 8, holeHeight: 4.5, spacing: 11)
+                FilmstripPunchedSprocketBar(holeWidth: 6.5, holeHeight: 3.0, spacing: 10)
 
                 Rectangle()
                     .fill(Color.white.opacity(0.05))
@@ -50,7 +50,7 @@ struct FilmstripView: View {
 
                 ScrollViewReader { proxy in
                     ScrollView(.horizontal, showsIndicators: false) {
-                        LazyHStack(spacing: 8) {
+                        LazyHStack(spacing: 7) {
                             ForEach(displayedItems) { item in
                                 FilmstripFrameCell(
                                     item: item,
@@ -64,7 +64,7 @@ struct FilmstripView: View {
                             }
                         }
                         .padding(.horizontal, 12)
-                        .padding(.vertical, 2)
+                        .padding(.vertical, 1.5)
                         .animation(
                             BlixMotion.resolve(BlixMotion.panel, reduceMotion: reduceMotion),
                             value: displayedItems.map(\.url)
@@ -113,10 +113,10 @@ struct FilmstripView: View {
                     .fill(Color.white.opacity(0.05))
                     .frame(height: 0.5)
 
-                FilmstripPunchedSprocketBar(holeWidth: 8, holeHeight: 4.5, spacing: 11)
+                FilmstripPunchedSprocketBar(holeWidth: 6.5, holeHeight: 3.0, spacing: 10)
             }
         }
-        .frame(height: 112)
+        .frame(height: 78)
     }
 
     private func handleCellTap(item: FilmFrame, sourceFrame: CGRect, thumbnail: NSImage?) {
@@ -167,9 +167,9 @@ private struct FilmstripFrameCell: View {
     @State private var measuredFrame: CGRect = .zero
 
     private var frameSize: CGSize {
-        let thumbHeight: CGFloat = 60
-        let minWidth: CGFloat = 36
-        let maxWidth: CGFloat = 120
+        let thumbHeight: CGFloat = 46
+        let minWidth: CGFloat = 28
+        let maxWidth: CGFloat = 92
 
         let aspect: CGFloat = {
             if let img = thumbnail, img.size.width > 0, img.size.height > 0 {
@@ -188,7 +188,7 @@ private struct FilmstripFrameCell: View {
     var body: some View {
         let size = frameSize
 
-        VStack(spacing: 4) {
+        VStack(spacing: 2.5) {
             ZStack(alignment: .topTrailing) {
                 Rectangle()
                     .fill(BlixTheme.obsidianBg)
@@ -228,10 +228,10 @@ private struct FilmstripFrameCell: View {
                                 .foregroundStyle(BlixTheme.safelightCrimson)
                         }
                     }
-                    .padding(.horizontal, 4)
-                    .padding(.vertical, 2)
+                    .padding(.horizontal, 3.5)
+                    .padding(.vertical, 1.5)
                     .background(BlixTheme.obsidianBg.opacity(0.76), in: RoundedRectangle(cornerRadius: BlixTheme.radiusTight))
-                    .padding(3)
+                    .padding(2.5)
                 }
             }
             .clipShape(RoundedRectangle(cornerRadius: BlixTheme.radiusTight))
@@ -293,9 +293,9 @@ private struct FilmstripFrameCell: View {
 /// Punches real holes through the film-base bar via `.compositingGroup()` + `.blendMode(.destinationOut)`
 /// so `obsidianBg` shows cleanly through, accented with a 1pt top inner shadow inside each hole.
 private struct FilmstripPunchedSprocketBar: View {
-    var holeWidth: CGFloat = 8
-    var holeHeight: CGFloat = 4.5
-    var spacing: CGFloat = 11
+    var holeWidth: CGFloat = 6.5
+    var holeHeight: CGFloat = 3.0
+    var spacing: CGFloat = 10
 
     var body: some View {
         GeometryReader { geo in
@@ -343,6 +343,6 @@ private struct FilmstripPunchedSprocketBar: View {
                 .clipped()
             }
         }
-        .frame(height: holeHeight + 5)
+        .frame(height: holeHeight + 3.5)
     }
 }

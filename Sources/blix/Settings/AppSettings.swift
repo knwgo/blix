@@ -77,6 +77,7 @@ final class AppSettings: ObservableObject {
         static let defaultCompanionLimitFileSize = "blix.settings.defaultCompanionLimitFileSize"
         static let defaultCompanionMaxFileSizeMB = "blix.settings.defaultCompanionMaxFileSizeMB"
         static let showFilmstrip = "blix.settings.showFilmstrip"
+        static let showLightTableFilmstrip = "blix.settings.showLightTableFilmstrip"
         static let favoriteStocks = "blix.settings.favoriteStocks"
         static let printEditionCounter = "blix.printEditionCounter"
         static let physicsNPS = "blix.settings.physicsNPS"
@@ -163,6 +164,10 @@ final class AppSettings: ObservableObject {
 
     @Published var showFilmstrip: Bool {
         didSet { UserDefaults.standard.set(showFilmstrip, forKey: Keys.showFilmstrip) }
+    }
+
+    @Published var showLightTableFilmstrip: Bool {
+        didSet { UserDefaults.standard.set(showLightTableFilmstrip, forKey: Keys.showLightTableFilmstrip) }
     }
 
     @Published var favoriteStockIDs: Set<String> {
@@ -294,6 +299,12 @@ final class AppSettings: ObservableObject {
             self.showFilmstrip = ud.bool(forKey: Keys.showFilmstrip)
         } else {
             self.showFilmstrip = true
+        }
+
+        if ud.object(forKey: Keys.showLightTableFilmstrip) != nil {
+            self.showLightTableFilmstrip = ud.bool(forKey: Keys.showLightTableFilmstrip)
+        } else {
+            self.showLightTableFilmstrip = true
         }
 
         if let savedFavs = ud.array(forKey: Keys.favoriteStocks) as? [String] {
