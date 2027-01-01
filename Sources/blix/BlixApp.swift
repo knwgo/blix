@@ -236,19 +236,19 @@ struct BlixApp: App {
                     viewModel.handlePickShortcut()
                 }
                 .keyboardShortcut("p", modifiers: [])
-                .disabled(viewModel.selectedItemURL == nil || viewModel.isSearchInputFocused || viewModel.showShortcutsPopover)
+                .disabled(viewModel.selectedItemURL == nil || viewModel.isSearchInputFocused || viewModel.showShortcutsPopover || viewModel.isCullingSummaryVisible)
 
                 Button(settings.t(.rejectAction)) {
                     viewModel.handleRejectShortcut()
                 }
                 .keyboardShortcut("x", modifiers: [])
-                .disabled(viewModel.selectedItemURL == nil || viewModel.isSearchInputFocused || viewModel.showShortcutsPopover)
+                .disabled(viewModel.selectedItemURL == nil || viewModel.isSearchInputFocused || viewModel.showShortcutsPopover || viewModel.isCullingSummaryVisible)
 
                 Button(settings.t(.unflagAction)) {
                     viewModel.handleUnflagShortcut()
                 }
                 .keyboardShortcut("u", modifiers: [])
-                .disabled(viewModel.selectedItemURL == nil || viewModel.isSearchInputFocused || viewModel.showShortcutsPopover)
+                .disabled(viewModel.selectedItemURL == nil || viewModel.isSearchInputFocused || viewModel.showShortcutsPopover || viewModel.isCullingSummaryVisible)
             }
         }
 
@@ -285,12 +285,23 @@ struct BlixApp: App {
             }
             return
         }
+        guard !isKeyWindowAuxiliaryOrSheet,
+              !viewModel.showExportSheet,
+              !viewModel.showRejectReviewSheet,
+              !viewModel.showShortcutsPopover else {
+            NSApp.sendAction(Selector(("undo:")), to: nil, from: nil)
+            return
+        }
         if viewModel.workspaceMode == .darkroom,
-           !isKeyWindowAuxiliaryOrSheet,
-           !viewModel.showExportSheet,
-           !viewModel.showRejectReviewSheet,
            viewModel.canUndoDarkroomEdit {
             viewModel.undoDarkroomEdit()
+            return
+        }
+        if viewModel.workspaceMode == .contactSheet,
+           (viewModel.isFocusCullingMode || viewModel.isCompareMode) {
+            if viewModel.canUndoCull {
+                viewModel.undoLastCull()
+            }
             return
         }
         NSApp.sendAction(Selector(("undo:")), to: nil, from: nil)
@@ -304,12 +315,23 @@ struct BlixApp: App {
             }
             return
         }
+        guard !isKeyWindowAuxiliaryOrSheet,
+              !viewModel.showExportSheet,
+              !viewModel.showRejectReviewSheet,
+              !viewModel.showShortcutsPopover else {
+            NSApp.sendAction(Selector(("redo:")), to: nil, from: nil)
+            return
+        }
         if viewModel.workspaceMode == .darkroom,
-           !isKeyWindowAuxiliaryOrSheet,
-           !viewModel.showExportSheet,
-           !viewModel.showRejectReviewSheet,
            viewModel.canRedoDarkroomEdit {
             viewModel.redoDarkroomEdit()
+            return
+        }
+        if viewModel.workspaceMode == .contactSheet,
+           (viewModel.isFocusCullingMode || viewModel.isCompareMode) {
+            if viewModel.canRedoCull {
+                viewModel.redoLastCull()
+            }
             return
         }
         NSApp.sendAction(Selector(("redo:")), to: nil, from: nil)

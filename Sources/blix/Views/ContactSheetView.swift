@@ -38,34 +38,102 @@ private struct OutgoingSlideDescriptor {
     let captureISO: Int?
 }
 
-/// Leak-proof local `NSEvent` `.keyUp` monitor for `←` (`123`) and `→` (`124`) so holding an arrow key
-/// in Tier 2 rapid browse triggers the closing `cueDrop` landing + `slideDrop` immediately upon release.
+/// Leak-proof window-scoped local `NSEvent` monitor for ContactSheetView:
+/// 1. `.keyUp` for `←` (`123`) and `→` (`124`) so holding an arrow key in Tier 2 rapid browse triggers
+///    the closing `cueDrop` landing + `slideDrop` immediately upon release.
+/// 2. `.keyDown` for `⌫` (`51`) in Quick Culling / Compare Mode so pressing Delete reliably undoes the
+///    previous culling action even when SwiftUI focus was momentarily cleared by clicking a toolbar button.
 @MainActor
-private final class ArrowKeyUpMonitor: ObservableObject {
-    private var monitor: Any?
+private final class ContactSheetKeyMonitor: ObservableObject {
+    private var keyUpMonitor: Any?
+    private var keyDownMonitor: Any?
+    weak var hostWindow: NSWindow?
 
-    func install(onArrowKeyUp: @escaping @MainActor () -> Void) {
-        guard monitor == nil else { return }
-        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyUp) { event in
-            if event.keyCode == 123 || event.keyCode == 124 {
-                MainActor.assumeIsolated {
-                    onArrowKeyUp()
+    func install(
+        onArrowKeyUp: @escaping @MainActor () -> Void,
+        onQuickCullDeleteKeyDown: @escaping @MainActor (_ isRepeat: Bool) -> Bool
+    ) {
+        if keyUpMonitor == nil {
+            keyUpMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyUp) { event in
+                if event.keyCode == 123 || event.keyCode == 124 {
+                    MainActor.assumeIsolated {
+                        onArrowKeyUp()
+                    }
                 }
+                return event
             }
-            return event
+        }
+        if keyDownMonitor == nil {
+            keyDownMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard event.keyCode == 51 else { return event }
+                let isRepeat = event.isARepeat
+                let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
+                guard mods.isEmpty else { return event }
+                let consumed: Bool = MainActor.assumeIsolated {
+                    guard let self,
+                          let win = event.window,
+                          (self.hostWindow == nil || win === self.hostWindow),
+                          win.isKeyWindow,
+                          win.attachedSheet == nil,
+                          win.sheetParent == nil,
+                          NSApp.modalWindow == nil,
+                          !(win.firstResponder is NSText) else {
+                        return false
+                    }
+                    let id = win.identifier?.rawValue ?? ""
+                    if id.hasPrefix(BlixWindowID.settings) || id.hasPrefix(BlixWindowID.about) {
+                        return false
+                    }
+                    return onQuickCullDeleteKeyDown(isRepeat)
+                }
+                return consumed ? nil : event
+            }
         }
     }
 
     func teardown() {
-        if let monitor {
-            NSEvent.removeMonitor(monitor)
-            self.monitor = nil
+        if let keyUpMonitor {
+            NSEvent.removeMonitor(keyUpMonitor)
+            self.keyUpMonitor = nil
+        }
+        if let keyDownMonitor {
+            NSEvent.removeMonitor(keyDownMonitor)
+            self.keyDownMonitor = nil
         }
     }
 
     deinit {
-        if let monitor {
-            NSEvent.removeMonitor(monitor)
+        if let keyUpMonitor {
+            NSEvent.removeMonitor(keyUpMonitor)
+        }
+        if let keyDownMonitor {
+            NSEvent.removeMonitor(keyDownMonitor)
+        }
+    }
+}
+
+private struct ContactSheetWindowAnchor: NSViewRepresentable {
+    let onWindowResolved: (NSWindow?) -> Void
+
+    final class AnchorView: NSView {
+        var onWindowResolved: ((NSWindow?) -> Void)?
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            onWindowResolved?(window)
+        }
+    }
+
+    func makeNSView(context: Context) -> AnchorView {
+        let view = AnchorView()
+        view.onWindowResolved = onWindowResolved
+        return view
+    }
+
+    func updateNSView(_ nsView: AnchorView, context: Context) {
+        nsView.onWindowResolved = onWindowResolved
+        if nsView.window != nil {
+            onWindowResolved(nsView.window)
         }
     }
 }
@@ -88,7 +156,7 @@ struct ContactSheetView: View {
     @Namespace private var gridLightboxNamespace
     @FocusState private var isFocused: Bool
     @FocusState private var isSearchFieldFocused: Bool
-    @StateObject private var arrowKeyUpMonitor = ArrowKeyUpMonitor()
+    @StateObject private var keyMonitor = ContactSheetKeyMonitor()
 
     @State private var hoveredItemURL: URL?
     @State private var hoveredFilter: FlagFilter?
@@ -234,19 +302,166 @@ struct ContactSheetView: View {
         }
     }
 
+    private func acquireContactSheetFocus() {
+        let applyFocus = {
+            guard viewModel.workspaceMode == .contactSheet,
+                  !isSearchFieldFocused,
+                  !viewModel.showShortcutsPopover,
+                  !viewModel.showRejectReviewSheet,
+                  !viewModel.showExportSheet,
+                  !(NSApp.keyWindow?.firstResponder is NSText),
+                  NSApp.keyWindow?.attachedSheet == nil,
+                  NSApp.keyWindow?.sheetParent == nil else {
+                return
+            }
+            isFocused = true
+        }
+        applyFocus()
+        DispatchQueue.main.async {
+            applyFocus()
+        }
+    }
+
+    private func flagShortLabel(_ flag: PickFlag) -> String {
+        switch flag {
+        case .picked: return settings.t(.filterPicked)
+        case .rejected: return settings.t(.filterRejected)
+        case .unflagged: return settings.t(.filterUnflagged)
+        }
+    }
+
+    private func ratingShortLabel(_ rating: Int) -> String {
+        rating > 0
+            ? String(format: settings.t(.cullRatingLabelFmt), rating)
+            : settings.t(.cullNoRatingLabel)
+    }
+
+    private var undoCullHelpText: String {
+        guard let entry = viewModel.nextUndoableCullEntry else {
+            return settings.t(.undoCullTooltip)
+        }
+        let codePrefix = viewModel.libraryItems.first(where: { $0.url == entry.url }).map { "\($0.frameCode) " } ?? ""
+        let transition: String
+        switch entry.operation {
+        case .flag(let previous, let current):
+            transition = "\(codePrefix)\(flagShortLabel(current)) → \(flagShortLabel(previous))"
+        case .rating(let previous, let current):
+            transition = "\(codePrefix)\(ratingShortLabel(current)) → \(ratingShortLabel(previous))"
+        }
+        return String(format: settings.t(.undoCullTooltipDetailFmt), transition)
+    }
+
+    private func undoFeedbackMessage(for feedback: FocusCullingUndoFeedback) -> (text: String, accent: Color) {
+        let prefix = settings.t(feedback.isRedo ? .cullRedoPrefix : .cullUndoPrefix)
+        let codePart = feedback.frameCode.map { " \($0)" } ?? ""
+
+        switch feedback.operation {
+        case .flag(let previous, let current):
+            let effective = feedback.isRedo ? current : previous
+            let detail: String
+            let accent: Color
+            switch effective {
+            case .picked:
+                detail = feedback.isRedo ? settings.t(.filterPicked) : settings.t(.cullRestorePicked)
+                accent = BlixTheme.pickEmerald
+            case .rejected:
+                detail = feedback.isRedo ? settings.t(.filterRejected) : settings.t(.cullRestoreRejected)
+                accent = BlixTheme.safelightCrimson
+            case .unflagged:
+                detail = feedback.isRedo ? settings.t(.filterUnflagged) : settings.t(.cullRestoreUnflagged)
+                accent = BlixTheme.paperIvory
+            }
+            return ("\(prefix)\(codePart) · \(detail)", accent)
+
+        case .rating(let previous, let current):
+            let effective = feedback.isRedo ? current : previous
+            let detail: String
+            if effective > 0 {
+                detail = feedback.isRedo
+                    ? String(format: settings.t(.cullRatingLabelFmt), effective)
+                    : String(format: settings.t(.cullRestoreRatingFmt), effective)
+            } else {
+                detail = settings.t(.cullRestoreRatingCleared)
+            }
+            return ("\(prefix)\(codePart) · \(detail)", BlixTheme.rebateInk)
+        }
+    }
+
+    @ViewBuilder
+    private var cullUndoFeedbackOverlay: some View {
+        if let feedback = viewModel.focusCullingUndoFeedback {
+            let resolved = undoFeedbackMessage(for: feedback)
+            VStack {
+                Spacer()
+                HStack {
+                    Spacer()
+                    HStack(spacing: 6) {
+                        BlixIconView(
+                            icon: feedback.isRedo ? .redo : .undo,
+                            size: 12,
+                            isActive: true,
+                            weight: .semibold
+                        )
+                        Text(resolved.text)
+                            .font(BlixType.bodySmall.weight(.semibold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(resolved.accent)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 6)
+                    .background(
+                        BlixTheme.obsidianBg.opacity(0.92),
+                        in: RoundedRectangle(cornerRadius: BlixTheme.radiusControl)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: BlixTheme.radiusControl)
+                            .stroke(resolved.accent.opacity(0.45), lineWidth: 0.9)
+                    )
+                    .shadow(color: .black.opacity(0.40), radius: 10, y: 4)
+                    .padding(20)
+                }
+            }
+            .transition(.opacity)
+            .allowsHitTesting(false)
+        }
+    }
+
     private func applyStateObservers<V: View>(_ content: V) -> some View {
         content
+            .background(
+                ContactSheetWindowAnchor { win in
+                    keyMonitor.hostWindow = win
+                }
+                .allowsHitTesting(false)
+            )
             .onAppear {
-                isFocused = true
+                acquireContactSheetFocus()
                 diffuserBrightness = viewModel.isLightTableLit ? 1.0 : 0.0
                 lastHandledSwitchID = viewModel.lastFrameSwitch?.id
                 lastHandledRapidSettledToken = viewModel.rapidBrowseSettledToken
-                arrowKeyUpMonitor.install { [weak viewModel] in
-                    viewModel?.endRapidBrowseIfNeeded()
-                }
+                keyMonitor.install(
+                    onArrowKeyUp: { [weak viewModel] in
+                        viewModel?.endRapidBrowseIfNeeded()
+                    },
+                    onQuickCullDeleteKeyDown: { [weak viewModel] isRepeat in
+                        guard let vm = viewModel,
+                              vm.workspaceMode == .contactSheet,
+                              (vm.isFocusCullingMode || vm.isCompareMode),
+                              !vm.showShortcutsPopover,
+                              !vm.showExportSheet,
+                              !vm.showRejectReviewSheet,
+                              !vm.isSearchInputFocused else {
+                            return false
+                        }
+                        if !isRepeat && vm.canUndoCull {
+                            vm.undoLastCull()
+                        }
+                        return true
+                    }
+                )
             }
             .onDisappear {
-                arrowKeyUpMonitor.teardown()
+                keyMonitor.teardown()
                 ignitionTask?.cancel()
                 ignitionTask = nil
                 cancelStageSwitchTasks()
@@ -267,7 +482,20 @@ struct ContactSheetView: View {
             .onChange(of: viewModel.showShortcutsPopover) { _, showing in
                 if showing && isSearchFieldFocused {
                     isSearchFieldFocused = false
+                } else if !showing {
+                    acquireContactSheetFocus()
                 }
+            }
+            .onChange(of: viewModel.showRejectReviewSheet) { _, showing in
+                if !showing {
+                    acquireContactSheetFocus()
+                }
+            }
+            .onChange(of: viewModel.isFocusCullingMode) { _, _ in
+                acquireContactSheetFocus()
+            }
+            .onChange(of: viewModel.isCullingSummaryVisible) { _, _ in
+                acquireContactSheetFocus()
             }
             .onChange(of: viewModel.isLightTableLit) { _, isLit in
                 cancelStageSwitchTasks()
@@ -278,6 +506,7 @@ struct ContactSheetView: View {
             }
             .onChange(of: viewModel.isCompareMode) { _, _ in
                 cancelStageSwitchTasks()
+                acquireContactSheetFocus()
             }
             .onChange(of: settings.showLightTableFilmstrip) { _, _ in
                 cancelStageSwitchTasks()
@@ -374,9 +603,11 @@ struct ContactSheetView: View {
     }
 
     private func handleDeleteKey() -> KeyPress.Result {
-        if isTextEditingActive { return .ignored }
-        if viewModel.isFocusCullingMode && viewModel.canUndoCull {
-            viewModel.undoLastCull()
+        if isTextEditingActive || viewModel.showShortcutsPopover { return .ignored }
+        if viewModel.isFocusCullingMode || viewModel.isCompareMode {
+            if viewModel.canUndoCull {
+                viewModel.undoLastCull()
+            }
             return .handled
         }
         return .ignored
@@ -457,8 +688,8 @@ struct ContactSheetView: View {
             }
             return .handled
         case "u":
-            if !viewModel.isCompareMode {
-                viewModel.setFlag(.unflagged)
+            if !viewModel.isCompareMode && !viewModel.isCullingSummaryVisible {
+                viewModel.handleUnflagShortcut()
                 return .handled
             }
         case "z":
@@ -473,8 +704,12 @@ struct ContactSheetView: View {
                     viewModel.selectedItemURL = viewModel.compareURLs[val - 1]
                     BlixFeedback.shared.play(.loupeClick)
                     return .handled
-                } else if !viewModel.isCompareMode {
-                    viewModel.setRating(val)
+                } else if !viewModel.isCompareMode && !viewModel.isCullingSummaryVisible {
+                    if viewModel.isFocusCullingMode {
+                        viewModel.setRatingInFocusCulling(val)
+                    } else {
+                        viewModel.setRating(val)
+                    }
                     return .handled
                 }
             }
@@ -1019,13 +1254,14 @@ struct ContactSheetView: View {
                 BlixPillButton(
                     isCompact ? nil : settings.t(.undoCullBtn),
                     icon: .undo,
-                    style: .ghost,
+                    style: .subtle,
                     isDisabled: !viewModel.canUndoCull,
                     compact: true
                 ) {
                     viewModel.undoLastCull()
+                    acquireContactSheetFocus()
                 }
-                .help(settings.t(.undoCullBtn))
+                .help(undoCullHelpText)
                 .accessibilityLabel(settings.t(.undoCullBtn))
 
                 BlixHairline(axis: .vertical)
@@ -1376,6 +1612,8 @@ struct ContactSheetView: View {
                 }
                 .frame(width: geo.size.width, height: geo.size.height)
             }
+
+            cullUndoFeedbackOverlay
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -1452,6 +1690,20 @@ struct ContactSheetView: View {
                     ) {
                         viewModel.exitFocusCulling()
                     }
+                }
+
+                if viewModel.canUndoCull {
+                    BlixPillButton(
+                        settings.t(.undoLastCullSummaryBtn),
+                        icon: .undo,
+                        style: .ghost,
+                        compact: true
+                    ) {
+                        viewModel.undoLastCull()
+                        acquireContactSheetFocus()
+                    }
+                    .help(undoCullHelpText)
+                    .accessibilityLabel(settings.t(.undoCullBtn))
                 }
             }
             .padding(28)
@@ -2144,6 +2396,8 @@ struct ContactSheetView: View {
                             .transition(.opacity)
                             .allowsHitTesting(false)
                         }
+
+                        cullUndoFeedbackOverlay
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -2543,6 +2797,7 @@ struct ContactSheetView: View {
                 helpText: settings.t(.shortcutFocusPickAdvance)
             ) {
                 viewModel.setCullFlagAndAdvance(.picked)
+                acquireContactSheetFocus()
             }
 
             ShortcutDockButton(
@@ -2553,6 +2808,7 @@ struct ContactSheetView: View {
                 helpText: settings.t(.shortcutFocusRejectAdvance)
             ) {
                 viewModel.setCullFlagAndAdvance(.rejected)
+                acquireContactSheetFocus()
             }
 
             ShortcutDockButton(
@@ -2562,15 +2818,17 @@ struct ContactSheetView: View {
                 helpText: settings.t(.shortcutFocusSkipNav)
             ) {
                 viewModel.stepFrame(direction: 1, isKeyRepeat: false)
+                acquireContactSheetFocus()
             }
 
             ShortcutDockButton(
-                sequence: .single("⌫"),
+                sequence: .alternatives([.chord(["⌘", "Z"]), .single("⌫")]),
                 label: settings.t(.dockUndo),
                 isDisabled: !viewModel.canUndoCull,
-                helpText: settings.t(.shortcutFocusUndoLast)
+                helpText: undoCullHelpText
             ) {
                 viewModel.undoLastCull()
+                acquireContactSheetFocus()
             }
 
             BlixHairline(axis: .vertical)
@@ -2658,6 +2916,17 @@ struct ContactSheetView: View {
                 helpText: settings.t(.shortcutCompareEliminate)
             ) {
                 viewModel.eliminateFromCompare(at: viewModel.compareFocusIndex)
+                acquireContactSheetFocus()
+            }
+
+            ShortcutDockButton(
+                sequence: .alternatives([.chord(["⌘", "Z"]), .single("⌫")]),
+                label: settings.t(.dockUndo),
+                isDisabled: !viewModel.canUndoCull,
+                helpText: undoCullHelpText
+            ) {
+                viewModel.undoLastCull()
+                acquireContactSheetFocus()
             }
 
             BlixHairline(axis: .vertical)

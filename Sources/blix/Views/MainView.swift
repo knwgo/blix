@@ -1643,7 +1643,8 @@ private struct BlixShortcutsOverlay: View {
                             ShortcutItem(id: "qc-p", title: settings.t(.shortcutFocusPickAdvance), sequence: .alternatives([.single("P"), .single("↑")]), tint: BlixTheme.pickEmerald),
                             ShortcutItem(id: "qc-x", title: settings.t(.shortcutFocusRejectAdvance), sequence: .alternatives([.single("X"), .single("↓")]), tint: BlixTheme.safelightCrimson),
                             ShortcutItem(id: "qc-u", title: settings.t(.shortcutClearFlag), sequence: .single("U")),
-                            ShortcutItem(id: "qc-undo", title: settings.t(.shortcutFocusUndoLast), sequence: .single("⌫")),
+                            ShortcutItem(id: "qc-undo", title: settings.t(.shortcutFocusUndoLast), sequence: .alternatives([.chord(["⌘", "Z"]), .single("⌫")])),
+                            ShortcutItem(id: "qc-redo", title: settings.t(.shortcutFocusRedoLast), sequence: .chord(["⇧", "⌘", "Z"])),
                             ShortcutItem(id: "qc-rate", title: settings.t(.shortcutSetRating), sequence: .range("1", "5"))
                         ]
                     )
@@ -1673,7 +1674,8 @@ private struct BlixShortcutsOverlay: View {
                             ShortcutItem(id: "cmp-14", title: settings.t(.shortcutCompareSelect), sequence: .range("1", "4")),
                             ShortcutItem(id: "cmp-lr", title: settings.t(.shortcutCompareFocusNav), sequence: .pair("←", "→")),
                             ShortcutItem(id: "cmp-p", title: settings.t(.shortcutComparePick), sequence: .alternatives([.single("P"), .single("↑")]), tint: BlixTheme.pickEmerald),
-                            ShortcutItem(id: "cmp-x", title: settings.t(.shortcutCompareEliminate), sequence: .alternatives([.single("X"), .single("↓")]), tint: BlixTheme.safelightCrimson)
+                            ShortcutItem(id: "cmp-x", title: settings.t(.shortcutCompareEliminate), sequence: .alternatives([.single("X"), .single("↓")]), tint: BlixTheme.safelightCrimson),
+                            ShortcutItem(id: "cmp-undo", title: settings.t(.shortcutFocusUndoLast), sequence: .alternatives([.chord(["⌘", "Z"]), .single("⌫")]))
                         ]
                     )
                 ],

@@ -11,6 +11,9 @@ enum L10n {
         case pickAction, rejectAction, unflagAction, openInDarkroom, editedBadge, printedBadge
         case noMatchingFrames, cullingShortcutsHint
         case quickCullBtn, exitQuickCullBtn, autoAdvanceLabel, compareBtn, exitCompareBtn, addToCompareBtn, undoCullBtn
+        case undoCullTooltip, undoCullTooltipDetailFmt, undoLastCullSummaryBtn
+        case cullUndoPrefix, cullRedoPrefix, cullRestoreUnflagged, cullRestorePicked, cullRestoreRejected
+        case cullRestoreRatingFmt, cullRestoreRatingCleared, cullRatingLabelFmt, cullNoRatingLabel
         case focusCullingHint, compareModeHint, cullingDoneTitle, cullingDoneSubtitle, openPickedInDarkroom, backToLightTable
         case stageEmulsion, stageDevelop, stageTone, stageColor, stageOptics, stageEasel
         case filmStock, naturalRAW, naturalRAWDesc, importLUT, developerStrength, inputSpace
@@ -112,7 +115,7 @@ enum L10n {
         case shortcutPickFrame, shortcutRejectFrame, shortcutClearFlag, shortcutSetRating, shortcutClearRating
         case shortcutNavigateFrames, shortcutSearchFilename, shortcutOpticalLoupe, shortcutToggleFilmstrip
         case shortcutEnterQuickCull, shortcutCompareFrames, shortcutOpenDarkroom, shortcutOpenFolder, shortcutSwitchToDarkroom, shortcutBackToLightTable, shortcutOpenSettings
-        case shortcutFocusPickAdvance, shortcutFocusRejectAdvance, shortcutFocusUndoLast, shortcutFocusSkipNav, shortcutFocusCompareBurst, shortcutFocusExit
+        case shortcutFocusPickAdvance, shortcutFocusRejectAdvance, shortcutFocusUndoLast, shortcutFocusRedoLast, shortcutFocusSkipNav, shortcutFocusCompareBurst, shortcutFocusExit
         case shortcutCompareSelect, shortcutCompareFocusNav, shortcutComparePick, shortcutCompareEliminate, shortcutCompareSyncedLoupe, shortcutCompareAddNext, shortcutCompareExit
         case shortcutDarkroomSwitchFrame, shortcutDarkroomSwitchFilm, shortcutDarkroomBeforeAfter, shortcutDarkroomClipping
         case shortcutDarkroomZoomIn, shortcutDarkroomZoomOut, shortcutDarkroomZoomReset
@@ -234,7 +237,19 @@ enum L10n {
         .compareBtn: ("并排对比", "Compare"),
         .exitCompareBtn: ("退出对比", "Done Compare"),
         .addToCompareBtn: ("加入下一张", "Add Next"),
-        .undoCullBtn: ("撤销", "Undo"),
+        .undoCullBtn: ("撤回", "Undo"),
+        .undoCullTooltip: ("撤回上一个选片动作 (⌘Z / ⌫)", "Undo Last Cull Action (⌘Z / ⌫)"),
+        .undoCullTooltipDetailFmt: ("撤回：%@ (⌘Z / ⌫)", "Undo: %@ (⌘Z / ⌫)"),
+        .undoLastCullSummaryBtn: ("撤回上一步 (⌘Z / ⌫)", "Undo Last (⌘Z / ⌫)"),
+        .cullUndoPrefix: ("已撤回", "Undone"),
+        .cullRedoPrefix: ("已重做", "Redone"),
+        .cullRestoreUnflagged: ("恢复未标记", "Unflagged"),
+        .cullRestorePicked: ("恢复精选", "Picked"),
+        .cullRestoreRejected: ("恢复废片", "Rejected"),
+        .cullRestoreRatingFmt: ("恢复 %d★", "%d★"),
+        .cullRestoreRatingCleared: ("清除星级", "Rating Cleared"),
+        .cullRatingLabelFmt: ("%d★", "%d★"),
+        .cullNoRatingLabel: ("无星级", "No Rating"),
         .focusCullingHint: (
             "P / ↑ 精选并过片  •  X / ↓ 废片并过片  •  → 跳过  •  C 连拍并排对比  •  Z 观片镜  •  Esc 退出",
             "P / ↑ Pick & Next  •  X / ↓ Reject & Next  •  → Skip  •  C Compare Burst  •  Z Loupe  •  Esc Exit"
@@ -629,7 +644,8 @@ enum L10n {
 
         .shortcutFocusPickAdvance: ("精选并自动过片", "Pick & Advance"),
         .shortcutFocusRejectAdvance: ("废片并自动过片", "Reject & Advance"),
-        .shortcutFocusUndoLast: ("撤销上一步标记", "Undo Last Cull"),
+        .shortcutFocusUndoLast: ("撤回上一个选片动作", "Undo Last Cull"),
+        .shortcutFocusRedoLast: ("重做选片动作", "Redo Cull"),
         .shortcutFocusSkipNav: ("跳过 / 切换底片", "Skip / Navigate"),
         .shortcutFocusCompareBurst: ("连拍并排对比", "Compare Burst"),
         .shortcutFocusExit: ("退出快速选片", "Exit Quick Cull"),
@@ -658,7 +674,7 @@ enum L10n {
         .dockPick: ("精选", "Pick"),
         .dockReject: ("废片", "Reject"),
         .dockSkip: ("切换", "Skip"),
-        .dockUndo: ("撤销", "Undo"),
+        .dockUndo: ("撤回", "Undo"),
         .dockCompare: ("并排对比", "Compare"),
         .dockLoupe: ("观片镜", "Loupe"),
         .dockDarkroom: ("进入暗房", "Darkroom"),

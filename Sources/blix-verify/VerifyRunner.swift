@@ -2329,6 +2329,7 @@ struct VerifyRunner {
             try runDualTrackSensitometryAndP3Verify(catalog: catalog)
             try runClippingDetectionAndOverlayVerify(catalog: catalog)
             try runGuidedHighlightRolloffVerify(catalog: catalog)
+            try runCullingUndoHistoryVerify()
             print("=== All checks passed! ===")
             return
         }
@@ -2550,6 +2551,7 @@ struct VerifyRunner {
         try runDualTrackSensitometryAndP3Verify(catalog: catalog)
         try runClippingDetectionAndOverlayVerify(catalog: catalog)
         try runGuidedHighlightRolloffVerify(catalog: catalog)
+        try runCullingUndoHistoryVerify()
         print("=== All checks passed! ===")
     }
 
@@ -4409,5 +4411,139 @@ struct VerifyRunner {
             guidedContrast, pwContrast, guidedContrast / max(pwContrast, 1e-5), abs(darkEdgeRec - darkEdgeBase),
             max(abs(ridge2048 - recRidge), abs(groove2048 - recGroove))
         ))
+    }
+
+    // 15. Quick Culling & Compare Mode Undo / Redo History
+    static func runCullingUndoHistoryVerify() throws {
+        let u1 = URL(fileURLWithPath: "/tmp/roll/01.NEF")
+        let u2 = URL(fileURLWithPath: "/tmp/roll/02.NEF")
+        let u3 = URL(fileURLWithPath: "/tmp/roll/03.NEF")
+        let u4 = URL(fileURLWithPath: "/tmp/roll/04.NEF")
+        let allValid: Set<URL> = [u1, u2, u3, u4]
+
+        // 15a. Flag (pick / reject / unflag) & rating record + undo + redo round-trip
+        var history = CullingUndoHistory(maxSteps: 50)
+        try check(!history.canUndo && !history.canRedo, "15a empty history has canUndo=false, canRedo=false")
+
+        let e1 = CullUndoEntry(url: u1, operation: .flag(previous: .unflagged, current: .picked), selectedURLAfter: u2)
+        let e2 = CullUndoEntry(url: u2, operation: .flag(previous: .unflagged, current: .rejected), selectedURLAfter: u3)
+        let e3 = CullUndoEntry(url: u3, operation: .rating(previous: 0, current: 4), selectedURLAfter: u3)
+        let e4 = CullUndoEntry(url: u3, operation: .flag(previous: .picked, current: .unflagged), selectedURLAfter: u3)
+        history.record(e1)
+        history.record(e2)
+        history.record(e3)
+        history.record(e4)
+        try check(history.undoCount == 4 && history.canUndo && !history.canRedo && history.peekUndo == e4,
+                  "15a recorded 4 cull actions cleanly")
+
+        let uPop4 = history.popUndo(validURLs: allValid)
+        let uPop3 = history.popUndo(validURLs: allValid)
+        try check(uPop4 == e4 && uPop3 == e3 && history.undoCount == 2 && history.redoCount == 2 && history.peekRedo == e3,
+                  "15a LIFO undo returns e4 then e3 and populates redo stack")
+
+        let rPop3 = history.popRedo(validURLs: allValid)
+        try check(rPop3 == e3 && history.undoCount == 3 && history.redoCount == 1,
+                  "15a redo re-applies e3 and restores undo count")
+
+        // 15b. Recording a new action after undo clears stale redo branch
+        let e5 = CullUndoEntry(url: u4, operation: .flag(previous: .unflagged, current: .picked), selectedURLAfter: u4, showedSummaryAfter: true)
+        history.record(e5)
+        try check(!history.canRedo && history.redoCount == 0 && history.peekUndo == e5,
+                  "15b new record clears redo stack cleanly")
+
+        // 15c. Bounded maxSteps cap drops oldest entries
+        var capped = CullingUndoHistory(maxSteps: 3)
+        for i in 1...5 {
+            let url = URL(fileURLWithPath: "/tmp/roll/cap_\(i).NEF")
+            capped.record(CullUndoEntry(url: url, operation: .rating(previous: i - 1, current: i)))
+        }
+        try check(capped.undoCount == 3, "15c history caps strictly at maxSteps=3 (got \(capped.undoCount))")
+        let validCap = Set((1...5).map { URL(fileURLWithPath: "/tmp/roll/cap_\($0).NEF") })
+        let p5 = capped.popUndo(validURLs: validCap)
+        let p4 = capped.popUndo(validURLs: validCap)
+        let p3 = capped.popUndo(validURLs: validCap)
+        let pNil = capped.popUndo(validURLs: validCap)
+        try check(p5?.operation == .rating(previous: 4, current: 5)
+                  && p4?.operation == .rating(previous: 3, current: 4)
+                  && p3?.operation == .rating(previous: 2, current: 3)
+                  && pNil == nil,
+                  "15c oldest entries 1 & 2 evicted while keeping 3..5 in LIFO order")
+
+        // 15d. Compare Mode elimination undo/redo & auto-exit vs manual-exit distinction
+        let elimSnapOpen = CullCompareSnapshot(
+            urlsBefore: [u1, u2, u3],
+            focusIndexBefore: 1,
+            urlsAfter: [u1, u3],
+            focusIndexAfter: 1,
+            exitedCompareAutomatically: false
+        )
+        let restoredOpen = try XCTUnwrapCompat(
+            elimSnapOpen.resolvedUndoStrip(targetURL: u2, currentCompareURLs: [u1, u3], validURLs: allValid),
+            "15d open Compare Mode restores eliminated u2 into index 1"
+        )
+        try check(restoredOpen.urls == [u1, u2, u3] && restoredOpen.focusIndex == 1,
+                  "15d restored strip matches [u1, u2, u3] @ focus 1 (got \(restoredOpen))")
+
+        let manualExitUndo = elimSnapOpen.resolvedUndoStrip(targetURL: u2, currentCompareURLs: [], validURLs: allValid)
+        try check(manualExitUndo == nil,
+                  "15d manual Compare Mode exit keeps single-frame mode on undo")
+
+        let elimSnapLast = CullCompareSnapshot(
+            urlsBefore: [u1],
+            focusIndexBefore: 0,
+            urlsAfter: [],
+            focusIndexAfter: 0,
+            exitedCompareAutomatically: true
+        )
+        let restoredAutoExit = try XCTUnwrapCompat(
+            elimSnapLast.resolvedUndoStrip(targetURL: u1, currentCompareURLs: [], validURLs: allValid),
+            "15d eliminating last frame re-opens Compare Mode on undo"
+        )
+        try check(restoredAutoExit.urls == [u1] && restoredAutoExit.focusIndex == 0,
+                  "15d auto-exit Compare undo restores [u1] @ 0")
+
+        // 15e. Compare Mode sole-winner pick undo & redo symmetry
+        let redoOpen = try XCTUnwrapCompat(
+            elimSnapOpen.resolvedRedoStrip(targetURL: u2, currentCompareURLs: [u1, u2, u3], validURLs: allValid),
+            "15e redoing compare elimination removes u2 cleanly"
+        )
+        try check(redoOpen.urls == [u1, u3] && redoOpen.focusIndex == 1 && !redoOpen.shouldExitCompare,
+                  "15e redo removes u2 and keeps [u1, u3] @ 1")
+
+        let pickWinnerSnap = CullCompareSnapshot(
+            urlsBefore: [u1],
+            focusIndexBefore: 0,
+            urlsAfter: [],
+            focusIndexAfter: 0,
+            exitedCompareAutomatically: true
+        )
+        let redoWinner = try XCTUnwrapCompat(
+            pickWinnerSnap.resolvedRedoStrip(targetURL: u1, currentCompareURLs: [u1], validURLs: allValid),
+            "15e redoing sole-winner pick exits Compare Mode cleanly"
+        )
+        try check(redoWinner.shouldExitCompare && redoWinner.urls.isEmpty,
+                  "15e redo sole-winner pick signals shouldExitCompare=true")
+
+        // 15f. Trash pruning, stale URL skipping & clear()
+        var pruneHist = CullingUndoHistory(maxSteps: 10)
+        pruneHist.record(CullUndoEntry(url: u1, operation: .flag(previous: .unflagged, current: .picked), selectedURLAfter: u2))
+        pruneHist.record(CullUndoEntry(url: u2, operation: .flag(previous: .unflagged, current: .rejected), selectedURLAfter: u3, compareSnapshot: elimSnapOpen))
+        pruneHist.record(CullUndoEntry(url: u3, operation: .flag(previous: .unflagged, current: .picked), selectedURLAfter: u4, compareSnapshot: elimSnapOpen))
+        pruneHist.prune(removing: [u2])
+        try check(pruneHist.undoCount == 2 && pruneHist.peekUndo?.url == u3,
+                  "15f pruning trashed u2 removes u2 entry and preserves u1 & u3")
+        try check(pruneHist.peekUndo?.compareSnapshot?.urlsBefore == [u1, u3],
+                  "15f pruning trashed u2 also cleans u2 from surviving compare snapshots")
+
+        // Stale URL skipping if u3 disappeared without explicit prune
+        let poppedSurviving = pruneHist.popUndo(validURLs: [u1])
+        try check(poppedSurviving?.url == u1 && !pruneHist.canUndo,
+                  "15f popUndo skips missing u3 and cleanly returns surviving u1")
+
+        pruneHist.clear()
+        try check(!pruneHist.canUndo && !pruneHist.canRedo && pruneHist.undoCount == 0 && pruneHist.redoCount == 0,
+                  "15f clear() empties both undo and redo stacks")
+
+        print("[PASS] 15. Quick Culling & Compare Mode Undo / Redo History (flag, rating, cap, compare strip restore & trash pruning)")
     }
 }

@@ -100,6 +100,14 @@ struct FrameSwitchEvent: Equatable {
     let timestamp: CFAbsoluteTime
 }
 
+/// Brief visual confirmation banner displayed when undoing or redoing a Quick Culling / Compare action.
+struct FocusCullingUndoFeedback: Equatable {
+    let id: UUID
+    let isRedo: Bool
+    let frameCode: String?
+    let operation: CullUndoOperation
+}
+
 /// Aggregated sidebar metadata for a roll: total frames, picked/rejected counts, and capture date span (§3.8).
 struct RollMetadataSummary: Equatable, Sendable {
     let totalCount: Int
@@ -468,6 +476,7 @@ final class EditorViewModel: ObservableObject {
         }
     }
     @Published var focusCullingFeedbackFlag: PickFlag?
+    @Published var focusCullingUndoFeedback: FocusCullingUndoFeedback?
     @Published var compareURLs: [URL] = [] {
         didSet {
             if !compareURLs.isEmpty {
@@ -479,7 +488,9 @@ final class EditorViewModel: ObservableObject {
     @Published var compareImages: [URL: NSImage] = [:]
 
     var isCompareMode: Bool { !compareURLs.isEmpty }
-    var canUndoCull: Bool { !cullingUndoStack.isEmpty }
+    @Published private(set) var canUndoCull: Bool = false
+    @Published private(set) var canRedoCull: Bool = false
+    @Published private(set) var nextUndoableCullEntry: CullUndoEntry?
 
     // Active Rolls Workbench & Safe Reject Trash
     @Published var rolls: [FilmRoll] = []
@@ -577,12 +588,13 @@ final class EditorViewModel: ObservableObject {
     private var compareLoadTask: Task<Void, Never>?
     private var compareFullResTask: Task<Void, Never>?
     private var autoAdvanceTask: Task<Void, Never>?
+    private var cullUndoFeedbackTask: Task<Void, Never>?
     private var loupeImageCache: [URL: NSImage] = [:]
     private var loupeImageLRU: [URL] = []
     private var developedFullResLoupeEdits: EditParameters?
     private var captureTimestamps: [URL: Date] = [:]
     private var loadedLightTableEXIFURLs: Set<URL> = []
-    private var cullingUndoStack: [(url: URL, previousFlag: PickFlag)] = []
+    private var cullingUndoHistory = CullingUndoHistory()
     private var savedSidebarBeforeFocus: Bool = true
     private struct DarkroomProxyDecodeRequest {
         let url: URL
@@ -927,6 +939,7 @@ final class EditorViewModel: ObservableObject {
         cancelDarkroomDecodeAndScrubState()
         cancelPendingFullResWork(clearTextures: false)
         proxyCache.clear()
+        clearCullUndoHistory()
 
         self.libraryItems = newItems
         let targetURL = preferredURL ?? newItems.first?.url
@@ -970,6 +983,7 @@ final class EditorViewModel: ObservableObject {
         cancelDarkroomDecodeAndScrubState()
         cancelPendingFullResWork(clearTextures: false)
         proxyCache.clear()
+        clearCullUndoHistory()
         activeRollID = id
         rollStore.setActiveRoll(id)
         workspaceMode = .contactSheet
@@ -1031,6 +1045,7 @@ final class EditorViewModel: ObservableObject {
                 let key = u.standardizedFileURL.path
                 darkroomUndoHistories.removeValue(forKey: key)
             }
+            clearCullUndoHistory()
         } else if let roll = rolls.first(where: { $0.id == id }), roll.isAvailable {
             let urls = LibraryScanner.scan(urls: [roll.folderURL], recursive: false)
             catalogStore.removeRecords(for: urls)
@@ -1362,6 +1377,8 @@ final class EditorViewModel: ObservableObject {
 
             catalogStore.removeRecords(for: trashedURLs)
             proxyCache.remove(urls: trashedURLs)
+            cullingUndoHistory.prune(removing: trashedSet)
+            syncCullUndoAvailability()
             libraryItems.removeAll { trashedSet.contains($0.url) }
             for u in trashedURLs {
                 thumbnails.removeValue(forKey: u)
@@ -2077,6 +2094,7 @@ final class EditorViewModel: ObservableObject {
     func exitFocusCulling() {
         autoAdvanceTask?.cancel()
         autoAdvanceTask = nil
+        clearCullUndoFeedback()
         exitCompareMode()
         resetLightTableZoom()
         isCullingSummaryVisible = false
@@ -2088,25 +2106,135 @@ final class EditorViewModel: ObservableObject {
         BlixFeedback.shared.play(.lightSwitch)
     }
 
+    private func syncCullUndoAvailability() {
+        let nextCanUndo = cullingUndoHistory.canUndo
+        let nextCanRedo = cullingUndoHistory.canRedo
+        let nextEntry = cullingUndoHistory.peekUndo
+        if canUndoCull != nextCanUndo { canUndoCull = nextCanUndo }
+        if canRedoCull != nextCanRedo { canRedoCull = nextCanRedo }
+        if nextUndoableCullEntry != nextEntry { nextUndoableCullEntry = nextEntry }
+    }
+
+    private func clearCullUndoHistory() {
+        cullingUndoHistory.clear()
+        clearCullUndoFeedback()
+        syncCullUndoAvailability()
+    }
+
+    private func clearCullUndoFeedback() {
+        cullUndoFeedbackTask?.cancel()
+        cullUndoFeedbackTask = nil
+        if focusCullingUndoFeedback != nil {
+            focusCullingUndoFeedback = nil
+        }
+    }
+
+    private func showCullUndoFeedback(isRedo: Bool, url: URL, operation: CullUndoOperation) {
+        cullUndoFeedbackTask?.cancel()
+        let code = libraryItems.first(where: { $0.url == url })?.frameCode
+        let feedback = FocusCullingUndoFeedback(
+            id: UUID(),
+            isRedo: isRedo,
+            frameCode: code,
+            operation: operation
+        )
+        focusCullingUndoFeedback = feedback
+        let feedbackID = feedback.id
+        cullUndoFeedbackTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 950_000_000)
+            guard let self, !Task.isCancelled, self.focusCullingUndoFeedback?.id == feedbackID else { return }
+            withAnimation(.easeOut(duration: 0.16)) {
+                self.focusCullingUndoFeedback = nil
+            }
+            self.cullUndoFeedbackTask = nil
+        }
+    }
+
+    private func applyFlagSilently(_ flag: PickFlag, for url: URL) {
+        catalogStore.update(url: url, flag: flag)
+        catalogStore.save()
+        if let idx = libraryItems.firstIndex(where: { $0.url == url }) {
+            libraryItems[idx].flag = flag
+        }
+        updateStats(for: activeRollID, items: libraryItems)
+    }
+
+    private func applyRatingSilently(_ rating: Int, for url: URL) {
+        let clamped = max(0, min(5, rating))
+        catalogStore.update(url: url, rating: clamped)
+        catalogStore.save()
+        if let idx = libraryItems.firstIndex(where: { $0.url == url }) {
+            libraryItems[idx].rating = clamped
+        }
+    }
+
+    private func navigateForCullHistory(to targetURL: URL, direction: Int) {
+        cancelRapidBrowseTracking()
+        let oldURL = selectedItemURL
+        let now = CFAbsoluteTimeGetCurrent()
+        if let oldURL, oldURL != targetURL {
+            navigationDirection = direction
+            frameTransitionToken &+= 1
+            lastFrameSwitchOutgoingImage = fastCachedPreviewImage(for: oldURL)
+            lastFrameSwitchTweezersImage = nil
+            lastFrameSwitch = FrameSwitchEvent(
+                id: UUID(),
+                targetURL: targetURL,
+                outgoingURL: oldURL,
+                kind: .step(direction: direction),
+                timestamp: now
+            )
+            selectedItemURL = targetURL
+            BlixFeedback.shared.slideDrop()
+            if workspaceMode == .contactSheet && (isLoupeMode || isFocusCullingMode) {
+                loadLoupePreview(
+                    for: targetURL,
+                    deferHQForRapidBrowse: false,
+                    hqCommitNotBefore: now + BlixMotion.slideCrossfadeDuration,
+                    preloadImmediately: isOpticalLoupeActive
+                )
+            }
+        } else {
+            selectedItemURL = targetURL
+            BlixFeedback.shared.play(.filmAdvance)
+            if workspaceMode == .contactSheet && (isLoupeMode || isFocusCullingMode) && loupeImageURL != targetURL {
+                loadLoupePreview(for: targetURL)
+            }
+        }
+    }
+
     func setCullFlagAndAdvance(_ flag: PickFlag) {
         cullCurrentPhoto(as: flag)
     }
 
     func cullCurrentPhoto(as flag: PickFlag) {
-        guard let target = selectedItemURL else { return }
+        guard !isCullingSummaryVisible, let target = selectedItemURL else { return }
         let listBefore = filteredItems
         let currentIdx = listBefore.firstIndex(where: { $0.url == target })
         let previousFlag = libraryItems.first(where: { $0.url == target })?.flag ?? .unflagged
-        let outgoingImage = fastCachedPreviewImage(for: target)
+        let willAutoAdvance = isFocusCullingMode && autoAdvanceOnFlag
 
-        cullingUndoStack.append((url: target, previousFlag: previousFlag))
-        if cullingUndoStack.count > 40 {
-            cullingUndoStack.removeFirst()
+        // Avoid polluting the undo stack with pure no-op taps when auto-advance is off
+        if !willAutoAdvance && previousFlag == flag {
+            return
         }
 
+        clearCullUndoFeedback()
+        let outgoingImage = fastCachedPreviewImage(for: target)
         setFlag(flag, for: target)
 
-        guard isFocusCullingMode && autoAdvanceOnFlag else { return }
+        guard willAutoAdvance else {
+            cullingUndoHistory.record(
+                CullUndoEntry(
+                    url: target,
+                    operation: .flag(previous: previousFlag, current: flag),
+                    selectedURLAfter: target,
+                    showedSummaryAfter: false
+                )
+            )
+            syncCullUndoAvailability()
+            return
+        }
 
         autoAdvanceTask?.cancel()
         cancelRapidBrowseTracking()
@@ -2122,6 +2250,16 @@ final class EditorViewModel: ObservableObject {
             }
             return nil
         }()
+
+        cullingUndoHistory.record(
+            CullUndoEntry(
+                url: target,
+                operation: .flag(previous: previousFlag, current: flag),
+                selectedURLAfter: nextURL ?? target,
+                showedSummaryAfter: nextURL == nil
+            )
+        )
+        syncCullUndoAvailability()
 
         if let next = nextURL {
             let switchKind: FrameSwitchKind
@@ -2171,18 +2309,171 @@ final class EditorViewModel: ObservableObject {
         }
     }
 
+    func unflagCurrentPhotoInFocusCulling() {
+        guard !isCullingSummaryVisible, !isCompareMode, let target = selectedItemURL else { return }
+        let previousFlag = libraryItems.first(where: { $0.url == target })?.flag ?? .unflagged
+        guard previousFlag != .unflagged else { return }
+        clearCullUndoFeedback()
+        cullingUndoHistory.record(
+            CullUndoEntry(
+                url: target,
+                operation: .flag(previous: previousFlag, current: .unflagged),
+                selectedURLAfter: target,
+                showedSummaryAfter: false
+            )
+        )
+        syncCullUndoAvailability()
+        setFlag(.unflagged, for: target)
+    }
+
+    func setRatingInFocusCulling(_ rating: Int) {
+        guard !isCullingSummaryVisible, !isCompareMode, let target = selectedItemURL else { return }
+        let clamped = max(0, min(5, rating))
+        let previousRating = libraryItems.first(where: { $0.url == target })?.rating ?? 0
+        guard previousRating != clamped else { return }
+        clearCullUndoFeedback()
+        cullingUndoHistory.record(
+            CullUndoEntry(
+                url: target,
+                operation: .rating(previous: previousRating, current: clamped),
+                selectedURLAfter: target,
+                showedSummaryAfter: false
+            )
+        )
+        syncCullUndoAvailability()
+        setRating(clamped, for: target)
+    }
+
     func undoLastCull() {
-        guard let last = cullingUndoStack.popLast() else { return }
+        let validURLs = Set(libraryItems.map(\.url))
+        guard let entry = cullingUndoHistory.popUndo(validURLs: validURLs) else {
+            syncCullUndoAvailability()
+            return
+        }
+        syncCullUndoAvailability()
+
         autoAdvanceTask?.cancel()
+        autoAdvanceTask = nil
         focusCullingFeedbackFlag = nil
         isCullingSummaryVisible = false
-        setFlag(last.previousFlag, for: last.url)
-        if filteredItems.contains(where: { $0.url == last.url }) {
-            selectItem(last.url)
-        } else {
-            filter.flagFilter = .all
-            selectItem(last.url)
+
+        switch entry.operation {
+        case .flag(let previousFlag, _):
+            applyFlagSilently(previousFlag, for: entry.url)
+        case .rating(let previousRating, _):
+            applyRatingSilently(previousRating, for: entry.url)
         }
+
+        if let compareSnap = entry.compareSnapshot,
+           let restored = compareSnap.resolvedUndoStrip(
+               targetURL: entry.url,
+               currentCompareURLs: compareURLs,
+               validURLs: validURLs
+           ) {
+            let missingURLs = restored.urls.filter { compareImages[$0] == nil }
+            withAnimation(.easeInOut(duration: 0.18)) {
+                compareURLs = restored.urls
+                compareFocusIndex = restored.focusIndex
+                selectedItemURL = restored.urls[restored.focusIndex]
+            }
+            if !missingURLs.isEmpty {
+                loadCompareImages(for: missingURLs)
+            }
+            BlixFeedback.shared.play(.filmAdvance)
+            showCullUndoFeedback(isRedo: false, url: entry.url, operation: entry.operation)
+            return
+        }
+
+        // Keep user's current filter intact whenever the restored frame reappears in it
+        if !filteredItems.contains(where: { $0.url == entry.url }) {
+            switch entry.operation {
+            case .flag:
+                filter.flagFilter = .all
+            case .rating(let prevRating, _):
+                if filter.minRating > prevRating {
+                    filter.minRating = 0
+                }
+            }
+            if !filteredItems.contains(where: { $0.url == entry.url }) {
+                filter.flagFilter = .all
+                filter.minRating = 0
+            }
+        }
+
+        navigateForCullHistory(to: entry.url, direction: -1)
+        showCullUndoFeedback(isRedo: false, url: entry.url, operation: entry.operation)
+    }
+
+    func redoLastCull() {
+        let validURLs = Set(libraryItems.map(\.url))
+        guard let entry = cullingUndoHistory.popRedo(validURLs: validURLs) else {
+            syncCullUndoAvailability()
+            return
+        }
+        syncCullUndoAvailability()
+
+        autoAdvanceTask?.cancel()
+        autoAdvanceTask = nil
+        focusCullingFeedbackFlag = nil
+        isCullingSummaryVisible = false
+
+        switch entry.operation {
+        case .flag(_, let currentFlag):
+            applyFlagSilently(currentFlag, for: entry.url)
+        case .rating(_, let currentRating):
+            applyRatingSilently(currentRating, for: entry.url)
+        }
+
+        if let compareSnap = entry.compareSnapshot,
+           let updated = compareSnap.resolvedRedoStrip(
+               targetURL: entry.url,
+               currentCompareURLs: compareURLs,
+               validURLs: validURLs
+           ) {
+            if updated.shouldExitCompare {
+                exitCompareMode()
+                if entry.showedSummaryAfter && isFocusCullingMode {
+                    withAnimation(.easeInOut(duration: 0.22)) {
+                        isCullingSummaryVisible = true
+                    }
+                    BlixFeedback.shared.play(.editionStamp)
+                } else if let nextURL = entry.selectedURLAfter,
+                          filteredItems.contains(where: { $0.url == nextURL }) {
+                    navigateForCullHistory(to: nextURL, direction: 1)
+                } else {
+                    BlixFeedback.shared.play(.filmAdvance)
+                }
+            } else {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    compareURLs = updated.urls
+                    compareFocusIndex = updated.focusIndex
+                    selectedItemURL = updated.urls[updated.focusIndex]
+                }
+                BlixFeedback.shared.play(.filmAdvance)
+            }
+            showCullUndoFeedback(isRedo: true, url: entry.url, operation: entry.operation)
+            return
+        }
+
+        if entry.showedSummaryAfter && isFocusCullingMode {
+            withAnimation(.easeInOut(duration: 0.22)) {
+                isCullingSummaryVisible = true
+            }
+            BlixFeedback.shared.play(.editionStamp)
+        } else if let nextURL = entry.selectedURLAfter,
+                  nextURL != entry.url,
+                  filteredItems.contains(where: { $0.url == nextURL }) {
+            navigateForCullHistory(to: nextURL, direction: 1)
+        } else if filteredItems.contains(where: { $0.url == entry.url }) {
+            navigateForCullHistory(to: entry.url, direction: 1)
+        } else {
+            if let fallback = filteredItems.first?.url {
+                navigateForCullHistory(to: fallback, direction: 1)
+            } else {
+                BlixFeedback.shared.play(.filmAdvance)
+            }
+        }
+        showCullUndoFeedback(isRedo: true, url: entry.url, operation: entry.operation)
     }
 
     func toggleCompareMode() {
@@ -2287,43 +2578,106 @@ final class EditorViewModel: ObservableObject {
 
     func eliminateFromCompare(at index: Int) {
         guard index >= 0 && index < compareURLs.count else { return }
+        clearCullUndoFeedback()
+        let urlsBefore = compareURLs
         let removedURL = compareURLs[index]
         let prevFlag = libraryItems.first(where: { $0.url == removedURL })?.flag ?? .unflagged
-        cullingUndoStack.append((url: removedURL, previousFlag: prevFlag))
         setFlag(.rejected, for: removedURL)
 
+        var urlsAfter = urlsBefore
+        urlsAfter.remove(at: index)
+        let focusAfter = urlsAfter.isEmpty ? 0 : min(compareFocusIndex, urlsAfter.count - 1)
+        let nextSelected = urlsAfter.isEmpty ? selectedItemURL : urlsAfter[focusAfter]
+
+        cullingUndoHistory.record(
+            CullUndoEntry(
+                url: removedURL,
+                operation: .flag(previous: prevFlag, current: .rejected),
+                selectedURLAfter: nextSelected,
+                showedSummaryAfter: false,
+                compareSnapshot: CullCompareSnapshot(
+                    urlsBefore: urlsBefore,
+                    focusIndexBefore: index,
+                    urlsAfter: urlsAfter,
+                    focusIndexAfter: focusAfter,
+                    exitedCompareAutomatically: urlsAfter.isEmpty
+                )
+            )
+        )
+        syncCullUndoAvailability()
+
         withAnimation(.easeInOut(duration: 0.18)) {
-            compareURLs.remove(at: index)
-            if compareURLs.isEmpty {
-                compareFocusIndex = 0
-            } else {
-                compareFocusIndex = min(compareFocusIndex, compareURLs.count - 1)
-                selectedItemURL = compareURLs[compareFocusIndex]
+            compareURLs = urlsAfter
+            compareFocusIndex = focusAfter
+            if !urlsAfter.isEmpty {
+                selectedItemURL = urlsAfter[focusAfter]
             }
         }
     }
 
     func pickInCompare(at index: Int) {
         guard index >= 0 && index < compareURLs.count else { return }
+        let urlsBefore = compareURLs
         let targetURL = compareURLs[index]
         let prevFlag = libraryItems.first(where: { $0.url == targetURL })?.flag ?? .unflagged
-        cullingUndoStack.append((url: targetURL, previousFlag: prevFlag))
+        let willAutoExitAndAdvance = (compareURLs.count == 1 && isFocusCullingMode && autoAdvanceOnFlag)
+
+        // Skip duplicate no-op pick when already picked and staying in compare strip
+        if !willAutoExitAndAdvance && prevFlag == .picked {
+            selectedItemURL = targetURL
+            return
+        }
+
+        clearCullUndoFeedback()
         setFlag(.picked, for: targetURL)
         selectedItemURL = targetURL
 
         // If this was the sole surviving winner in Focus Culling, advance smoothly to the next unviewed photo
-        if compareURLs.count == 1 && isFocusCullingMode && autoAdvanceOnFlag {
+        if willAutoExitAndAdvance {
             let list = filteredItems
             let nextURL: URL? = {
                 guard let idx = list.firstIndex(where: { $0.url == targetURL }), idx + 1 < list.count else { return nil }
                 return list[idx + 1].url
             }()
+            cullingUndoHistory.record(
+                CullUndoEntry(
+                    url: targetURL,
+                    operation: .flag(previous: prevFlag, current: .picked),
+                    selectedURLAfter: nextURL ?? targetURL,
+                    showedSummaryAfter: nextURL == nil,
+                    compareSnapshot: CullCompareSnapshot(
+                        urlsBefore: urlsBefore,
+                        focusIndexBefore: index,
+                        urlsAfter: [],
+                        focusIndexAfter: 0,
+                        exitedCompareAutomatically: true
+                    )
+                )
+            )
+            syncCullUndoAvailability()
             exitCompareMode()
             if let next = nextURL {
                 selectItem(next)
             } else {
                 isCullingSummaryVisible = true
             }
+        } else {
+            cullingUndoHistory.record(
+                CullUndoEntry(
+                    url: targetURL,
+                    operation: .flag(previous: prevFlag, current: .picked),
+                    selectedURLAfter: targetURL,
+                    showedSummaryAfter: false,
+                    compareSnapshot: CullCompareSnapshot(
+                        urlsBefore: urlsBefore,
+                        focusIndexBefore: index,
+                        urlsAfter: urlsBefore,
+                        focusIndexAfter: index,
+                        exitedCompareAutomatically: false
+                    )
+                )
+            )
+            syncCullUndoAvailability()
         }
     }
 
@@ -2736,6 +3090,7 @@ final class EditorViewModel: ObservableObject {
         if workspaceMode == .contactSheet && isCompareMode {
             pickInCompare(at: compareFocusIndex)
         } else if workspaceMode == .contactSheet && isFocusCullingMode {
+            guard !isCullingSummaryVisible else { return }
             cullCurrentPhoto(as: .picked)
         } else {
             setFlag(.picked)
@@ -2747,6 +3102,7 @@ final class EditorViewModel: ObservableObject {
         if workspaceMode == .contactSheet && isCompareMode {
             eliminateFromCompare(at: compareFocusIndex)
         } else if workspaceMode == .contactSheet && isFocusCullingMode {
+            guard !isCullingSummaryVisible else { return }
             cullCurrentPhoto(as: .rejected)
         } else {
             setFlag(.rejected)
@@ -2755,7 +3111,14 @@ final class EditorViewModel: ObservableObject {
 
     func handleUnflagShortcut() {
         guard !(NSApp.keyWindow?.firstResponder is NSTextView), !showShortcutsPopover else { return }
-        setFlag(.unflagged)
+        if workspaceMode == .contactSheet && isCompareMode {
+            return
+        }
+        if workspaceMode == .contactSheet && isFocusCullingMode {
+            unflagCurrentPhotoInFocusCulling()
+        } else {
+            setFlag(.unflagged)
+        }
     }
 
     func handleToggleBeforeShortcut() {
@@ -4404,7 +4767,7 @@ final class EditorViewModel: ObservableObject {
         captureTimestamps.removeAll()
         loadedLightTableEXIFURLs.removeAll()
         compareImages.removeAll()
-        cullingUndoStack.removeAll()
+        clearCullUndoHistory()
         darkroomUndoHistories.removeAll()
         clearContinuousEditTracking()
         syncDarkroomUndoAvailability()
