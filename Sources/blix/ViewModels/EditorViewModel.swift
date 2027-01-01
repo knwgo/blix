@@ -4071,8 +4071,7 @@ final class EditorViewModel: ObservableObject {
         var next = params
         next.lensCharacter = recipe.lensCharacter
         next.vignette = recipe.vignette
-        next.sharpness = recipe.sharpness
-        next.clarity = recipe.clarity
+        next.silverDiffusion = recipe.silverDiffusion
         next.mist = recipe.mist
         next.halation = recipe.halation
         next.grain = recipe.grain
@@ -4408,8 +4407,7 @@ final class EditorViewModel: ObservableObject {
         }
         if abs(params.lensCharacter - recipe.lensCharacter) > 1e-3 { return true }
         if abs(params.vignette - recipe.vignette) > 1e-3 { return true }
-        if abs(params.sharpness - recipe.sharpness) > 1e-3 { return true }
-        if abs(params.clarity - recipe.clarity) > 1e-3 { return true }
+        if abs(params.silverDiffusion - recipe.silverDiffusion) > 1e-3 { return true }
         if abs(params.mist - recipe.mist) > 1e-3 { return true }
         if !Self.matchesHalation(params.halation, recipe.halation) { return true }
         if !Self.matchesGrain(params.grain, recipe.grain) { return true }
@@ -4422,8 +4420,7 @@ final class EditorViewModel: ObservableObject {
         next.filmLUT.intensity = 1.0
         next.lensCharacter = recipe.lensCharacter
         next.vignette = recipe.vignette
-        next.sharpness = recipe.sharpness
-        next.clarity = recipe.clarity
+        next.silverDiffusion = recipe.silverDiffusion
         next.mist = recipe.mist
         next.halation = recipe.halation
         next.grain = recipe.grain
@@ -4484,13 +4481,12 @@ final class EditorViewModel: ObservableObject {
         // Strict orthogonal layering:
         // - Tone (exposure, contrast, highlights, shadows, scannerTone, fade, curves),
         //   Color (CMY / Temp-Tint, saturation, splitToning), and Crop (geometry) belong 100% to the photo.
-        // - Film LUT + Optics (lensCharacter, vignette, halation, mist, clarity, sharpness, grain) belong 100% to the stock.
+        // - Film LUT + Optics (lensCharacter, vignette, halation, mist, silverDiffusion, grain) belong 100% to the stock.
         next.lensCharacter = nextRecipe.lensCharacter
         next.vignette = nextRecipe.vignette
         next.halation = nextRecipe.halation
         next.mist = nextRecipe.mist
-        next.clarity = nextRecipe.clarity
-        next.sharpness = nextRecipe.sharpness
+        next.silverDiffusion = nextRecipe.silverDiffusion
         if stock != nil && userMutedGrainOnPreviousStock {
             next.grain = .none
         } else {

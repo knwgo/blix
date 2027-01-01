@@ -634,13 +634,18 @@ struct VerifyRunner {
             try check(abs(vigCenter - lumaBase) < 0.02, "Vignette preserves center (\(lumaBase) vs \(vigCenter))")
             try check(vigCorner < vigCenter - 0.12, "Vignette darkens corner (\(vigCorner) < \(vigCenter))")
 
-            // 8g. Clarity + De-sharpen + Black Mist render cleanly without NaN, halo, or ghosting
+            // 8g. Silver Diffusion + Black Mist render cleanly without NaN, halo, or ghosting
             var optParams = EditParameters()
-            optParams.clarity = 0.6
-            optParams.sharpness = -0.5
+            optParams.silverDiffusion = 0.55
             optParams.mist = 0.4
             let optCenter = try sampleCenter(try engine.render(source: grayTex, params: optParams, lut: nil))
-            try check(!optCenter.0.isNaN && !optCenter.1.isNaN && !optCenter.2.isNaN, "Clarity/Sharpness/Mist clean render")
+            try check(!optCenter.0.isNaN && !optCenter.1.isNaN && !optCenter.2.isNaN, "SilverDiffusion/Mist clean render")
+
+            var pureDiffParams = EditParameters()
+            pureDiffParams.silverDiffusion = 1.0
+            let pureDiffCenter = try sampleCenter(try engine.render(source: grayTex, params: pureDiffParams, lut: nil))
+            try check(abs(pureDiffCenter.0 - lumaBase) < 5e-4,
+                      "Silver Diffusion 100% preserves exact uniform neutral luminance (base=\(lumaBase) vs \(pureDiffCenter.0))")
 
             // Step-edge synthetic texture (128x128: left 0.04, right 0.35)
             let edgeSize = 128
@@ -672,35 +677,24 @@ struct VerifyRunner {
                 return (0..<edgeSize).map { HalfFloat.toFloat(px[$0 * 4]) }
             }
 
-            var negEdgeHaloDark: Float = 0
-            var negEdgeHaloBright: Float = 0
-            for clarVal: Float in [1.0, -1.0] {
-                var p = EditParameters()
-                p.clarity = clarVal
-                let out = try engine.render(source: edgeTex, params: p, lut: nil)
-                let row = readRowLuma(out, y: edgeSize / 2)
-                let farDark = row[16]
-                let nearDark = row[60]
-                let nearBright = row[68]
-                let farBright = row[112]
-                if clarVal < 0 {
-                    negEdgeHaloDark = abs(nearDark - farDark)
-                    negEdgeHaloBright = abs(nearBright - farBright)
-                }
-                try check(abs(nearDark - farDark) < 0.035 && abs(nearBright - farBright) < 0.035,
-                          "Clarity \(clarVal) must not create strong-edge halo (dark \(farDark) vs \(nearDark), bright \(farBright) vs \(nearBright))")
+            var diffMaxParams = EditParameters()
+            diffMaxParams.silverDiffusion = 1.0
+            let diffEdgeOut = try engine.render(source: edgeTex, params: diffMaxParams, lut: nil)
+            let diffEdgeRow = readRowLuma(diffEdgeOut, y: edgeSize / 2)
+            let farDark = diffEdgeRow[16]
+            let nearDark = diffEdgeRow[60]
+            let nearBright = diffEdgeRow[68]
+            let farBright = diffEdgeRow[112]
+            let edgeHaloDark = abs(nearDark - farDark)
+            let edgeHaloBright = abs(nearBright - farBright)
+            try check(edgeHaloDark < 0.035 && edgeHaloBright < 0.035,
+                      "Silver Diffusion 100% must remain frame-anchored without wide halo on 128px step edge (dark \(farDark) vs \(nearDark), bright \(farBright) vs \(nearBright))")
+            for x in 16..<(edgeSize - 17) {
+                try check(diffEdgeRow[x] <= diffEdgeRow[x + 1] + 1e-4,
+                          "Silver Diffusion 100% must be strictly monotonic across step edge without ringing/ghosting at x=\(x)")
             }
 
-            var desharpParams = EditParameters()
-            desharpParams.sharpness = -1.0
-            let desharpOut = try engine.render(source: edgeTex, params: desharpParams, lut: nil)
-            let desharpRow = readRowLuma(desharpOut, y: edgeSize / 2)
-            for x in 58..<70 {
-                try check(desharpRow[x] <= desharpRow[x + 1] + 1e-4,
-                          "De-sharpen -1.0 must be monotonic across step edge without ghosting at x=\(x)")
-            }
-
-            // High-res (4096x32, resScale = 2.0) step-edge test to verify zero multi-res grid/ghosting
+            // High-res (4096x32, filmPx = 1.86) step-edge test to verify zero multi-res grid/ghosting
             let hiW = 4096, hiH = 32
             let hiDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: hiW, height: hiH, mipmapped: false)
             hiDesc.usage = [.shaderRead]
@@ -717,59 +711,72 @@ struct VerifyRunner {
             hiBytes.withUnsafeBytes { ptr in
                 hiEdgeTex.replace(region: MTLRegionMake2D(0, 0, hiW, hiH), mipmapLevel: 0, withBytes: ptr.baseAddress!, bytesPerRow: hiW * 8)
             }
-            let hiDesharpOut = try engine.render(source: hiEdgeTex, params: desharpParams, lut: nil)
+            let hiBaseOut = try engine.render(source: hiEdgeTex, params: EditParameters(), lut: nil)
+            let hiDiffOut = try engine.render(source: hiEdgeTex, params: diffMaxParams, lut: nil)
+            var hiBaseRowPx = [UInt16](repeating: 0, count: hiW * 4)
             var hiRowPx = [UInt16](repeating: 0, count: hiW * 4)
-            hiDesharpOut.getBytes(&hiRowPx, bytesPerRow: hiW * 8, from: MTLRegionMake2D(0, hiH / 2, hiW, 1), mipmapLevel: 0)
+            hiBaseOut.getBytes(&hiBaseRowPx, bytesPerRow: hiW * 8, from: MTLRegionMake2D(0, hiH / 2, hiW, 1), mipmapLevel: 0)
+            hiDiffOut.getBytes(&hiRowPx, bytesPerRow: hiW * 8, from: MTLRegionMake2D(0, hiH / 2, hiW, 1), mipmapLevel: 0)
+            let hiBaseRow = (0..<hiW).map { HalfFloat.toFloat(hiBaseRowPx[$0 * 4]) }
             let hiRow = (0..<hiW).map { HalfFloat.toFloat(hiRowPx[$0 * 4]) }
-            for x in (hiW / 2 - 20)..<(hiW / 2 + 20) {
+            for x in (hiW / 2 - 48)..<(hiW / 2 + 48) {
                 try check(hiRow[x] <= hiRow[x + 1] + 1e-4,
-                          "High-res 4096px De-sharpen -1.0 must be strictly monotonic without grid ghosting at x=\(x)")
+                          "High-res 4096px Silver Diffusion 100% must be strictly monotonic without grid ghosting at x=\(x)")
             }
+            let baseStepSlope = hiBaseRow[hiW / 2] - hiBaseRow[hiW / 2 - 1]
+            let diffStepSlope = hiRow[hiW / 2] - hiRow[hiW / 2 - 1]
+            try check(diffStepSlope < baseStepSlope * 0.28,
+                      "High-res 4096px Silver Diffusion 100% meaningfully dissolves 1px digital razor step (\(baseStepSlope) -> \(diffStepSlope))")
 
-            // Mid-frequency stripe texture (6px bars: 0.14 vs 0.24 linear) verifying both +1.0 and -1.0 Clarity work
-            let stripeTex = try XCTUnwrapCompat(engine.device.makeTexture(descriptor: edgeDesc))
-            var stripeBytes = [UInt16](repeating: 0, count: edgeSize * edgeSize * 4)
+            // High-res fine stripe texture at 2048x32 (`filmPx ~ 0.93`) verifying progressive softening across 0 -> 0.35 -> 1.0
+            let hrStripeW = 2048, hrStripeH = 32
+            let hrStripeDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: hrStripeW, height: hrStripeH, mipmapped: false)
+            hrStripeDesc.usage = [.shaderRead]
+            hrStripeDesc.storageMode = engine.device.hasUnifiedMemory ? .shared : .managed
+            let hrStripeTex = try XCTUnwrapCompat(engine.device.makeTexture(descriptor: hrStripeDesc))
+            var hrStripeBytes = [UInt16](repeating: 0, count: hrStripeW * hrStripeH * 4)
             let loBar = HalfFloat.toBits(0.14)
-            let hiBar = HalfFloat.toBits(0.24)
-            for y in 0..<edgeSize {
-                for x in 0..<edgeSize {
-                    let val = ((x / 6) % 2 == 0) ? loBar : hiBar
-                    let i = (y * edgeSize + x) * 4
-                    stripeBytes[i] = val
-                    stripeBytes[i + 1] = val
-                    stripeBytes[i + 2] = val
-                    stripeBytes[i + 3] = oneF16
+            let hiBar = HalfFloat.toBits(0.82)
+            for y in 0..<hrStripeH {
+                for x in 0..<hrStripeW {
+                    let val = ((x / 2) % 2 == 0) ? loBar : hiBar // 2px high-contrast razor fur/hair grating
+                    let i = (y * hrStripeW + x) * 4
+                    hrStripeBytes[i] = val; hrStripeBytes[i + 1] = val; hrStripeBytes[i + 2] = val; hrStripeBytes[i + 3] = oneF16
                 }
             }
-            stripeBytes.withUnsafeBytes { ptr in
-                stripeTex.replace(region: MTLRegionMake2D(0, 0, edgeSize, edgeSize), mipmapLevel: 0, withBytes: ptr.baseAddress!, bytesPerRow: edgeSize * 8)
+            hrStripeBytes.withUnsafeBytes { ptr in
+                hrStripeTex.replace(region: MTLRegionMake2D(0, 0, hrStripeW, hrStripeH), mipmapLevel: 0, withBytes: ptr.baseAddress!, bytesPerRow: hrStripeW * 8)
             }
-            func stripeContrast(_ tex: MTLTexture) -> Float {
-                let row = readRowLuma(tex, y: edgeSize / 2)
-                let slice = row[24..<104]
+            func hrStripeContrast(_ tex: MTLTexture) -> Float {
+                var px = [UInt16](repeating: 0, count: hrStripeW * 4)
+                tex.getBytes(&px, bytesPerRow: hrStripeW * 8, from: MTLRegionMake2D(0, hrStripeH / 2, hrStripeW, 1), mipmapLevel: 0)
+                let slice = (256..<1792).map { HalfFloat.toFloat(px[$0 * 4]) }
                 return (slice.max() ?? 0) - (slice.min() ?? 0)
             }
-            let baseStripeC = stripeContrast(try engine.render(source: stripeTex, params: EditParameters(), lut: nil))
-            var clarPosParams = EditParameters(); clarPosParams.clarity = 1.0
-            var clarNegParams = EditParameters(); clarNegParams.clarity = -1.0
-            let posStripeC = stripeContrast(try engine.render(source: stripeTex, params: clarPosParams, lut: nil))
-            let negStripeC = stripeContrast(try engine.render(source: stripeTex, params: clarNegParams, lut: nil))
-            try check(posStripeC > baseStripeC * 1.25, "Clarity +1.0 boosts mid-frequency contrast (\(baseStripeC) -> \(posStripeC))")
-            try check(negStripeC < baseStripeC * 0.65, "Clarity -1.0 meaningfully softens mid-frequency contrast (\(baseStripeC) -> \(negStripeC))")
+            var diffMidParams = EditParameters(); diffMidParams.silverDiffusion = 0.30
+            let c0 = hrStripeContrast(try engine.render(source: hrStripeTex, params: EditParameters(), lut: nil))
+            let cMid = hrStripeContrast(try engine.render(source: hrStripeTex, params: diffMidParams, lut: nil))
+            let cMax = hrStripeContrast(try engine.render(source: hrStripeTex, params: diffMaxParams, lut: nil))
+            try check(cMid < c0 * 0.72 && cMax < cMid * 0.35,
+                      "Silver Diffusion progressively softens high-contrast 2px razor stripes unlike edge-preserving guided filters (\(c0) -> \(cMid) -> \(cMax))")
 
-            // 8g-2. Negative Clarity (-1.0) full-RGB guided-filter regression checks:
+            // 8g-2. Frieser Linear-Light PSF & Yule-Nielsen Paper Scatter regression checks:
             // (1) Zero chroma-noise amplification on tinted dark rock crevice surrounded by bright snow
             do {
-                let creviceTex = try XCTUnwrapCompat(engine.device.makeTexture(descriptor: edgeDesc))
-                var creviceBytes = [UInt16](repeating: 0, count: edgeSize * edgeSize * 4)
+                let creviceW = 512, creviceH = 64
+                let crevDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: creviceW, height: creviceH, mipmapped: false)
+                crevDesc.usage = [.shaderRead]
+                crevDesc.storageMode = engine.device.hasUnifiedMemory ? .shared : .managed
+                let creviceTex = try XCTUnwrapCompat(engine.device.makeTexture(descriptor: crevDesc))
+                var creviceBytes = [UInt16](repeating: 0, count: creviceW * creviceH * 4)
                 let snowF16 = HalfFloat.toBits(0.75)
                 let crevR = HalfFloat.toBits(0.05)
                 let crevG = HalfFloat.toBits(0.04)
                 let crevB = HalfFloat.toBits(0.08)
-                for y in 0..<edgeSize {
-                    for x in 0..<edgeSize {
-                        let inCrevice = (x >= 58 && x < 70 && y >= 32 && y < 96)
-                        let i = (y * edgeSize + x) * 4
+                for y in 0..<creviceH {
+                    for x in 0..<creviceW {
+                        let inCrevice = (x >= 252 && x < 260 && y >= 12 && y < 52)
+                        let i = (y * creviceW + x) * 4
                         creviceBytes[i] = inCrevice ? crevR : snowF16
                         creviceBytes[i + 1] = inCrevice ? crevG : snowF16
                         creviceBytes[i + 2] = inCrevice ? crevB : snowF16
@@ -777,14 +784,14 @@ struct VerifyRunner {
                     }
                 }
                 creviceBytes.withUnsafeBytes { ptr in
-                    creviceTex.replace(region: MTLRegionMake2D(0, 0, edgeSize, edgeSize), mipmapLevel: 0, withBytes: ptr.baseAddress!, bytesPerRow: edgeSize * 8)
+                    creviceTex.replace(region: MTLRegionMake2D(0, 0, creviceW, creviceH), mipmapLevel: 0, withBytes: ptr.baseAddress!, bytesPerRow: creviceW * 8)
                 }
                 let creviceBaseOut = try engine.render(source: creviceTex, params: EditParameters(), lut: nil)
-                let creviceNegOut = try engine.render(source: creviceTex, params: clarNegParams, lut: nil)
-                var crevBaseRow = [UInt16](repeating: 0, count: edgeSize * 4)
-                var crevNegRow = [UInt16](repeating: 0, count: edgeSize * 4)
-                creviceBaseOut.getBytes(&crevBaseRow, bytesPerRow: edgeSize * 8, from: MTLRegionMake2D(0, edgeSize / 2, edgeSize, 1), mipmapLevel: 0)
-                creviceNegOut.getBytes(&crevNegRow, bytesPerRow: edgeSize * 8, from: MTLRegionMake2D(0, edgeSize / 2, edgeSize, 1), mipmapLevel: 0)
+                let creviceDiffOut = try engine.render(source: creviceTex, params: diffMaxParams, lut: nil)
+                var crevBaseRow = [UInt16](repeating: 0, count: creviceW * 4)
+                var crevDiffRow = [UInt16](repeating: 0, count: creviceW * 4)
+                creviceBaseOut.getBytes(&crevBaseRow, bytesPerRow: creviceW * 8, from: MTLRegionMake2D(0, creviceH / 2, creviceW, 1), mipmapLevel: 0)
+                creviceDiffOut.getBytes(&crevDiffRow, bytesPerRow: creviceW * 8, from: MTLRegionMake2D(0, creviceH / 2, creviceW, 1), mipmapLevel: 0)
                 func rgbAt(_ row: [UInt16], _ x: Int) -> (r: Float, g: Float, b: Float) {
                     (HalfFloat.toFloat(row[x * 4]), HalfFloat.toFloat(row[x * 4 + 1]), HalfFloat.toFloat(row[x * 4 + 2]))
                 }
@@ -794,99 +801,57 @@ struct VerifyRunner {
                 func pixelLuma(_ c: (r: Float, g: Float, b: Float)) -> Float {
                     0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
                 }
-                let baseCrevCenter = rgbAt(crevBaseRow, edgeSize / 2)
-                let negCrevCenter = rgbAt(crevNegRow, edgeSize / 2)
+                let baseCrevCenter = rgbAt(crevBaseRow, creviceW / 2)
+                let diffCrevCenter = rgbAt(crevDiffRow, creviceW / 2)
                 let baseCrevChroma = pixelChroma(baseCrevCenter)
                 var maxCrevRowChroma: Float = 0
-                for x in 16..<(edgeSize - 16) {
-                    maxCrevRowChroma = max(maxCrevRowChroma, pixelChroma(rgbAt(crevNegRow, x)))
+                for x in 32..<(creviceW - 32) {
+                    maxCrevRowChroma = max(maxCrevRowChroma, pixelChroma(rgbAt(crevDiffRow, x)))
                 }
-                try check(maxCrevRowChroma <= baseCrevChroma + 0.005,
-                          "Clarity -1.0 must not amplify chroma noise on tinted dark crevice in bright snow (baseChroma=\(baseCrevChroma), maxOutChroma=\(maxCrevRowChroma))")
-                try check(pixelLuma(negCrevCenter) > pixelLuma(baseCrevCenter) + 0.01,
-                          "Clarity -1.0 smoothly softens dark crevice luma upward toward surrounding snow (\(pixelLuma(baseCrevCenter)) -> \(pixelLuma(negCrevCenter)))")
+                try check(maxCrevRowChroma <= baseCrevChroma + 0.012,
+                          "Silver Diffusion 100% must not amplify rainbow chroma noise on dark crevice in bright snow (base=\(baseCrevChroma), max=\(maxCrevRowChroma))")
+                try check(pixelLuma(diffCrevCenter) > pixelLuma(baseCrevCenter) + 0.015,
+                          "Silver Diffusion 100% irradiates surrounding snow light smoothly into dark crevice (\(pixelLuma(baseCrevCenter)) -> \(pixelLuma(diffCrevCenter)))")
 
-                // (2) Zero solarization / strict monotonicity on smooth ramp (0.01 -> 0.90 linear) embedded in bright 0.75 field,
-                // plus cohesive bright-highlight stripe softening (0.65 <-> 0.88 linear, not skipped by midMask)
-                let negClarRampTex = try XCTUnwrapCompat(engine.device.makeTexture(descriptor: edgeDesc))
-                var negClarRampBytes = [UInt16](repeating: 0, count: edgeSize * edgeSize * 4)
+                // (2) Zero solarization / strict monotonicity on smooth ramp (0.01 -> 0.90 linear) embedded in bright 0.75 field
+                let rampTex = try XCTUnwrapCompat(engine.device.makeTexture(descriptor: edgeDesc))
+                var rampBytes = [UInt16](repeating: 0, count: edgeSize * edgeSize * 4)
                 for y in 0..<edgeSize {
                     let inBand = (y >= 56 && y < 72)
                     for x in 0..<edgeSize {
                         let t = Float(x) / Float(edgeSize - 1)
                         let val = inBand ? HalfFloat.toBits(0.01 + t * 0.89) : snowF16
                         let i = (y * edgeSize + x) * 4
-                        negClarRampBytes[i] = val; negClarRampBytes[i + 1] = val; negClarRampBytes[i + 2] = val; negClarRampBytes[i + 3] = oneF16
+                        rampBytes[i] = val; rampBytes[i + 1] = val; rampBytes[i + 2] = val; rampBytes[i + 3] = oneF16
                     }
                 }
-                negClarRampBytes.withUnsafeBytes { ptr in
-                    negClarRampTex.replace(region: MTLRegionMake2D(0, 0, edgeSize, edgeSize), mipmapLevel: 0, withBytes: ptr.baseAddress!, bytesPerRow: edgeSize * 8)
+                rampBytes.withUnsafeBytes { ptr in
+                    rampTex.replace(region: MTLRegionMake2D(0, 0, edgeSize, edgeSize), mipmapLevel: 0, withBytes: ptr.baseAddress!, bytesPerRow: edgeSize * 8)
                 }
-                let negClarRampOut = try engine.render(source: negClarRampTex, params: clarNegParams, lut: nil)
-                let negClarRampRow = readRowLuma(negClarRampOut, y: edgeSize / 2)
+                let rampOut = try engine.render(source: rampTex, params: diffMaxParams, lut: nil)
+                let rampRow = readRowLuma(rampOut, y: edgeSize / 2)
                 var worstRampDrop: Float = 0
                 for x in 0..<(edgeSize - 1) {
-                    worstRampDrop = max(worstRampDrop, negClarRampRow[x] - negClarRampRow[x + 1])
+                    worstRampDrop = max(worstRampDrop, rampRow[x] - rampRow[x + 1])
                 }
-                try check(worstRampDrop <= 0.002,
-                          "Clarity -1.0 ramp (0.01->0.90) in bright 0.75 field must stay strictly monotonic without solarization ring (worstDrop=\(worstRampDrop))")
+                try check(worstRampDrop <= 0.001,
+                          "Silver Diffusion 100% ramp (0.01->0.90) must stay strictly monotonic without solarization ring (worstDrop=\(worstRampDrop))")
 
-                let hiStripeTex = try XCTUnwrapCompat(engine.device.makeTexture(descriptor: edgeDesc))
-                var hiStripeBytes = [UInt16](repeating: 0, count: edgeSize * edgeSize * 4)
-                let hiLoBar = HalfFloat.toBits(0.65)
-                let hiHiBar = HalfFloat.toBits(0.88)
-                for y in 0..<edgeSize {
-                    for x in 0..<edgeSize {
-                        let val = ((x / 6) % 2 == 0) ? hiLoBar : hiHiBar
-                        let i = (y * edgeSize + x) * 4
-                        hiStripeBytes[i] = val; hiStripeBytes[i + 1] = val; hiStripeBytes[i + 2] = val; hiStripeBytes[i + 3] = oneF16
-                    }
-                }
-                hiStripeBytes.withUnsafeBytes { ptr in
-                    hiStripeTex.replace(region: MTLRegionMake2D(0, 0, edgeSize, edgeSize), mipmapLevel: 0, withBytes: ptr.baseAddress!, bytesPerRow: edgeSize * 8)
-                }
-                let baseHiStripeC = stripeContrast(try engine.render(source: hiStripeTex, params: EditParameters(), lut: nil))
-                let negHiStripeC = stripeContrast(try engine.render(source: hiStripeTex, params: clarNegParams, lut: nil))
-                try check(negHiStripeC < baseHiStripeC * 0.72,
-                          "Clarity -1.0 softens bright highlight stripes (0.65<->0.88) cohesively without midMask drop-off (\(baseHiStripeC) -> \(negHiStripeC))")
-
-                // (3) High-contrast rock-on-snow fine texture (0.15 <-> 0.85 linear 4px stripes) ALSO softens meaningfully (< 0.80x)
-                let snowRockTex = try XCTUnwrapCompat(engine.device.makeTexture(descriptor: edgeDesc))
-                var snowRockBytes = [UInt16](repeating: 0, count: edgeSize * edgeSize * 4)
-                let rockLo = HalfFloat.toBits(0.15)
-                let snowHi = HalfFloat.toBits(0.85)
-                for y in 0..<edgeSize {
-                    for x in 0..<edgeSize {
-                        let val = ((x / 4) % 2 == 0) ? rockLo : snowHi
-                        let i = (y * edgeSize + x) * 4
-                        snowRockBytes[i] = val; snowRockBytes[i + 1] = val; snowRockBytes[i + 2] = val; snowRockBytes[i + 3] = oneF16
-                    }
-                }
-                snowRockBytes.withUnsafeBytes { ptr in
-                    snowRockTex.replace(region: MTLRegionMake2D(0, 0, edgeSize, edgeSize), mipmapLevel: 0, withBytes: ptr.baseAddress!, bytesPerRow: edgeSize * 8)
-                }
-                let baseSnowRockC = stripeContrast(try engine.render(source: snowRockTex, params: EditParameters(), lut: nil))
-                let negSnowRockC = stripeContrast(try engine.render(source: snowRockTex, params: clarNegParams, lut: nil))
-                try check(negSnowRockC < baseSnowRockC * 0.80,
-                          "Clarity -1.0 softens high-contrast rock-on-snow fine texture (0.15<->0.85) cohesively (< 0.80x: \(baseSnowRockC) -> \(negSnowRockC))")
-
-                // (4) Coexistence of negative clarity (-1.0) + scannerTone (0.60) using dual glowPool slots + softFinePool
-                var negScanParams = EditParameters()
-                negScanParams.clarity = -1.0
-                negScanParams.scannerTone = 0.60
-                let negScanCenter = try sampleCenter(try engine.render(source: creviceTex, params: negScanParams, lut: nil))
-                try check(!negScanCenter.0.isNaN && !negScanCenter.1.isNaN && !negScanCenter.2.isNaN
-                          && negScanCenter.0 > pixelLuma(negCrevCenter) + 0.02,
-                          "Clarity -1.0 + scannerTone 0.60 coexist cleanly across dual glow slots (center=\(negScanCenter))")
+                // (3) Coexistence of Silver Diffusion (1.0) + scannerTone (0.60)
+                var diffScanParams = EditParameters()
+                diffScanParams.silverDiffusion = 1.0
+                diffScanParams.scannerTone = 0.60
+                let diffScanCenter = try sampleCenter(try engine.render(source: creviceTex, params: diffScanParams, lut: nil))
+                try check(!diffScanCenter.0.isNaN && !diffScanCenter.1.isNaN && !diffScanCenter.2.isNaN
+                          && diffScanCenter.0 > pixelLuma(diffCrevCenter) + 0.015,
+                          "Silver Diffusion 100% + scannerTone 0.60 coexist cleanly across scratch pools (center=\(diffScanCenter))")
 
                 print(String(
-                    format: "       [Negative Clarity 2-Scale RGB] edgeHalo=(dark=%.4f, bright=%.4f) | midStripe=%.3fx | hiStripe=%.3fx | snowRock=%.3fx | creviceChroma=%.4f->%.4f luma=%.4f->%.4f | rampWorstDrop=%.5f",
-                    negEdgeHaloDark, negEdgeHaloBright,
-                    negStripeC / max(baseStripeC, 1e-6),
-                    negHiStripeC / max(baseHiStripeC, 1e-6),
-                    negSnowRockC / max(baseSnowRockC, 1e-6),
+                    format: "       [Silver Diffusion 3-Stage] edgeHalo=(dark=%.4f, bright=%.4f) | 2pxGrating=(30%%:%.3fx, 100%%:%.3fx) | creviceChroma=%.4f->%.4f luma=%.4f->%.4f | rampWorstDrop=%.5f",
+                    edgeHaloDark, edgeHaloBright,
+                    cMid / max(c0, 1e-6), cMax / max(c0, 1e-6),
                     baseCrevChroma, maxCrevRowChroma,
-                    pixelLuma(baseCrevCenter), pixelLuma(negCrevCenter),
+                    pixelLuma(baseCrevCenter), pixelLuma(diffCrevCenter),
                     worstRampDrop
                 ))
             }
@@ -940,29 +905,77 @@ struct VerifyRunner {
             try check(darkRedFade.0 > darkRedFade.1 + 0.10 && abs(darkRedFade.1 - darkRedFade.2) < 1e-3,
                       "Film Fade preserves dark red hue without cyan cast (\(darkRedFade))")
 
-            // 8m. Positive Sharpness suppresses flat-wall micro-noise while boosting real edges
-            let flatNoiseTex = try XCTUnwrapCompat(engine.device.makeTexture(descriptor: edgeDesc))
-            var noiseBytes = [UInt16](repeating: 0, count: edgeSize * edgeSize * 4)
-            let nLo = HalfFloat.toBits(0.180)
-            let nHi = HalfFloat.toBits(0.181)
-            for y in 0..<edgeSize {
-                for x in 0..<edgeSize {
-                    let v = ((x + y) % 2 == 0) ? nLo : nHi
-                    let i = (y * edgeSize + x) * 4
-                    noiseBytes[i] = v; noiseBytes[i + 1] = v; noiseBytes[i + 2] = v; noiseBytes[i + 3] = oneF16
+            // 8m. Stage 2 Stochastic Grain-Edge Coalescence (Newson 2017):
+            //     A razor vertical hair strand stays translationally invariant along Y when grain is OFF,
+            //     but undergoes organic crystal-center lateral contour breakup when BOTH grain and Silver Diffusion are active.
+            do {
+                let hairW = 4096, hairH = 64
+                let hairDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: hairW, height: hairH, mipmapped: false)
+                hairDesc.usage = [.shaderRead]
+                hairDesc.storageMode = engine.device.hasUnifiedMemory ? .shared : .managed
+                let hairTex = try XCTUnwrapCompat(engine.device.makeTexture(descriptor: hairDesc))
+                var hairBytes = [UInt16](repeating: 0, count: hairW * hairH * 4)
+                let bgF16 = HalfFloat.toBits(0.06)
+                let strandF16 = HalfFloat.toBits(0.86)
+                let hc = hairW / 2
+                for y in 0..<hairH {
+                    for x in 0..<hairW {
+                        let v = (x == hc || x == hc + 1) ? strandF16 : bgF16
+                        let i = (y * hairW + x) * 4
+                        hairBytes[i] = v; hairBytes[i + 1] = v; hairBytes[i + 2] = v; hairBytes[i + 3] = oneF16
+                    }
                 }
+                hairBytes.withUnsafeBytes { ptr in
+                    hairTex.replace(region: MTLRegionMake2D(0, 0, hairW, hairH), mipmapLevel: 0, withBytes: ptr.baseAddress!, bytesPerRow: hairW * 8)
+                }
+
+                // (a) Grain OFF + Silver Diffusion ON -> zero Y-axis distortion (pure optical diffusion)
+                var diffNoGrain = EditParameters()
+                diffNoGrain.silverDiffusion = 0.45
+                diffNoGrain.grain = .none
+                let outNoGrain = try engine.render(source: hairTex, params: diffNoGrain, lut: nil, grainSeed: 777)
+                var colPxNoG = [UInt16](repeating: 0, count: hairH * 4)
+                outNoGrain.getBytes(&colPxNoG, bytesPerRow: 8, from: MTLRegionMake2D(hc, 0, 1, hairH), mipmapLevel: 0)
+                let yValsNoG = (8..<(hairH - 8)).map { HalfFloat.toFloat(colPxNoG[$0 * 4]) }
+                let ySpanNoG = (yValsNoG.max() ?? 0) - (yValsNoG.min() ?? 0)
+                try check(ySpanNoG < 1e-4,
+                          "Silver Diffusion with Grain=OFF must keep vertical hair strictly smooth along Y (ySpan=\(ySpanNoG))")
+
+                // (b) Grain ON (silverDiffusion=0 vs silverDiffusion=0.45): compare horizontal centroid jitter of the bright hair across rows
+                func hairCentroidJitter(_ tex: MTLTexture) -> Float {
+                    let win = 16
+                    var winPx = [UInt16](repeating: 0, count: win * hairH * 4)
+                    tex.getBytes(&winPx, bytesPerRow: win * 8, from: MTLRegionMake2D(hc - win / 2, 0, win, hairH), mipmapLevel: 0)
+                    var centroids: [Float] = []
+                    for y in 6..<(hairH - 6) {
+                        var wSum: Float = 0
+                        var xSum: Float = 0
+                        for dx in 0..<win {
+                            let lum = max(0, HalfFloat.toFloat(winPx[(y * win + dx) * 4]) - 0.32)
+                            wSum += lum
+                            xSum += lum * Float(dx)
+                        }
+                        if wSum > 1e-4 {
+                            centroids.append(xSum / wSum)
+                        }
+                    }
+                    guard centroids.count > 4 else { return 0 }
+                    let mean = centroids.reduce(0, +) / Float(centroids.count)
+                    let variance = centroids.reduce(0) { $0 + ($1 - mean) * ($1 - mean) } / Float(centroids.count)
+                    return sqrt(variance)
+                }
+
+                var grainOnlyP = EditParameters()
+                grainOnlyP.silverDiffusion = 0.0
+                grainOnlyP.grain = GrainProfile.coarse800.defaultSettings
+                var grainFusedP = grainOnlyP
+                grainFusedP.silverDiffusion = 0.45
+
+                let jitterUnfused = hairCentroidJitter(try engine.render(source: hairTex, params: grainOnlyP, lut: nil, grainSeed: 777))
+                let jitterFused = hairCentroidJitter(try engine.render(source: hairTex, params: grainFusedP, lut: nil, grainSeed: 777))
+                try check(jitterFused > jitterUnfused * 2.2 && jitterFused > 0.25,
+                          "Stage 2 Grain-Edge Coalescence stochastically erodes 2px digital hair contour into grain cells (centroidStd \(jitterUnfused) -> \(jitterFused) px)")
             }
-            noiseBytes.withUnsafeBytes { ptr in
-                flatNoiseTex.replace(region: MTLRegionMake2D(0, 0, edgeSize, edgeSize), mipmapLevel: 0, withBytes: ptr.baseAddress!, bytesPerRow: edgeSize * 8)
-            }
-            var sharpPosParams = EditParameters(); sharpPosParams.sharpness = 1.0
-            let flatBaseC = stripeContrast(try engine.render(source: flatNoiseTex, params: EditParameters(), lut: nil))
-            let flatSharpC = stripeContrast(try engine.render(source: flatNoiseTex, params: sharpPosParams, lut: nil))
-            try check(abs(flatSharpC - flatBaseC) < 0.003,
-                      "Positive Sharpness +1.0 suppresses flat-wall micro-noise (\(flatBaseC) -> \(flatSharpC))")
-            let edgeSharpC = stripeContrast(try engine.render(source: stripeTex, params: sharpPosParams, lut: nil))
-            try check(edgeSharpC > baseStripeC * 1.05,
-                      "Positive Sharpness +1.0 boosts real edge contrast (\(baseStripeC) -> \(edgeSharpC))")
 
             // 8n. Film LUT default strength is 100% and B&W stocks lock to 100% pure monochrome
             try check(abs(EditParameters().filmLUT.intensity - 1.0) < 1e-4, "Default film LUT intensity is 100%")
@@ -1495,15 +1508,14 @@ struct VerifyRunner {
                 try check(!singleLeak.isActive, "Single-RAW open (frameCount=1) must never trigger roll-leader loadingFog")
             }
 
-            // 8r. Post-optics Film Grain stays crisp even under negative sharpness (-1.0) & negative clarity (-1.0)
+            // 8r. Macroscopic print-grain RMS stays intact even under 100% Silver Diffusion + Yule-Nielsen paper scatter
             var softOpticsGrainParams = EditParameters()
-            softOpticsGrainParams.sharpness = -1.0
-            softOpticsGrainParams.clarity = -1.0
+            softOpticsGrainParams.silverDiffusion = 1.0
             softOpticsGrainParams.grain = GrainProfile.medium400.defaultSettings
             let softGrainTex = try engine.render(source: bigGray, params: softOpticsGrainParams, lut: nil)
             let softGrainPx = readPatch(softGrainTex, x: 1792, y: 1100, size: 512)
             let sgStd = try patchStats(softGrainPx, nanLabel: "Soft-optics grain NaN").stdR
-            try check(sgStd > stdR * 0.85, "Film grain runs after soft-lens de-sharpen & negative clarity so grain remains crisp (std=\(sgStd))")
+            try check(sgStd > stdR * 0.85, "Print grain preserves macroscopic RMS under 100% Silver Diffusion (std=\(sgStd) vs \(stdR))")
 
             // 8s. High-res thin 2px specular line preserves Halation across >4x downsample + generates mipmaps when requested
             let specW = 2048, specH = 128
@@ -1755,8 +1767,8 @@ struct VerifyRunner {
                 var hp = EditParameters()
                 hp.halation = HalationSettings(mode: .halation, intensity: 0.65, threshold: 0.80, radius: 1.5)
                 if withOptics {
-                    hp.sharpness = -0.35
-                    hp.clarity = 0.25
+                    hp.silverDiffusion = 0.35
+                    hp.scannerTone = 0.25
                     hp.mist = 0.20
                 }
                 let out = try engine.render(source: st, params: hp, lut: nil)
@@ -2905,6 +2917,7 @@ struct VerifyRunner {
                   && rec.edits.filmLUT.inputSpace == .sRGB
                   && abs(rec.edits.scannerTone) < 1e-5
                   && abs(rec.edits.lensCharacter) < 1e-5
+                  && abs(rec.edits.silverDiffusion) < 1e-5
                   && rec.edits.curves == ToneCurves.default
                   && abs(rec.edits.splitToning.shadowHue - 0.58) < 1e-5
                   && abs(rec.edits.splitToning.balance - 0.25) < 1e-5
@@ -2917,6 +2930,11 @@ struct VerifyRunner {
         let partialPhysics = try JSONDecoder().decode(GrainPhysicsOptions.self, from: #"{"enableMultiLayerNPS":false}"#.data(using: .utf8)!)
         try check(!partialPhysics.enableMultiLayerNPS && partialPhysics.enableCrowdedEmulsions && partialPhysics.enableEmulsionMTF && partialPhysics.enableExposureCoupling,
                   "GrainPhysicsOptions partial JSON decodes remaining flags to true")
+
+        let legacySoftJSON = #"{"clarity":-0.10,"sharpness":-0.05}"#.data(using: .utf8)!
+        let migratedSoft = try JSONDecoder().decode(EditParameters.self, from: legacySoftJSON)
+        try check(migratedSoft.silverDiffusion > 0.07 && migratedSoft.silverDiffusion < 0.09,
+                  "Legacy negative clarity/sharpness JSON migrates smoothly to silverDiffusion (\(migratedSoft.silverDiffusion))")
 
         // 9-tier GrainProfile Codable backward compatibility (legacy 5 + new 4 + unknown fallback -> .none) & monochrome GPU zero-chroma gate
         try check(GrainProfile.allCases.count == 9, "Expected 9 GrainProfile cases, got \(GrainProfile.allCases.count)")
@@ -3062,8 +3080,7 @@ struct VerifyRunner {
                       && r.scannerTone >= 0.0 && r.scannerTone <= 1.0
                       && r.lensCharacter >= 0.0 && r.lensCharacter <= 1.0
                       && r.vignette >= 0.0 && r.vignette <= 1.0
-                      && r.sharpness >= -1.0 && r.sharpness <= 1.0
-                      && r.clarity >= -1.0 && r.clarity <= 1.0
+                      && r.silverDiffusion >= 0.0 && r.silverDiffusion <= 1.0
                       && r.mist >= 0.0 && r.mist <= 1.0
                       && r.fade >= 0.0 && r.fade <= 1.0
                       && r.halation.intensity >= 0.0 && r.halation.intensity <= 1.0
@@ -3079,8 +3096,8 @@ struct VerifyRunner {
                 try check(abs(r.exposure) < 1e-6 && abs(r.contrast) < 1e-6
                           && abs(r.highlights) < 1e-6 && abs(r.shadows) < 1e-6
                           && abs(r.scannerTone) < 1e-6 && abs(r.lensCharacter) < 1e-6
-                          && abs(r.vignette) < 1e-6 && abs(r.sharpness) < 1e-6
-                          && abs(r.clarity) < 1e-6 && abs(r.mist) < 1e-6
+                          && abs(r.vignette) < 1e-6 && abs(r.silverDiffusion) < 1e-6
+                          && abs(r.mist) < 1e-6
                           && abs(r.fade) < 1e-6 && abs(r.halation.intensity) < 1e-6,
                           "Blix reference stock \(stock.id) must keep zero tone and zero spatial-optics offsets (\(r))")
                 switch stock.id {
@@ -3113,11 +3130,12 @@ struct VerifyRunner {
                       && abs(r.highlights) < 1e-6
                       && abs(r.shadows) < 1e-6
                       && abs(r.scannerTone) < 1e-6
-                      && abs(r.fade) < 1e-6,
-                      "Stock \(stock.id) must keep all 6 Tone-tab recipe parameters strictly 0.0 (\(r))")
-            if stock.id != "kodakFunSaver800" {
-                try check(abs(r.clarity) < 1e-6 && abs(r.mist) < 1e-6 && abs(r.sharpness) < 1e-6,
-                          "Non-FunSaver stock \(stock.id) must keep clarity/mist/sharpness == 0.0 (\(r))")
+                      && abs(r.fade) < 1e-6
+                      && abs(r.mist) < 1e-6,
+                      "Stock \(stock.id) must keep all 6 Tone-tab recipe parameters and Black Mist strictly 0.0 (\(r))")
+            if stock.brand != "Blix" {
+                try check(r.silverDiffusion >= 0.06 && r.silverDiffusion <= 0.45,
+                          "Historical stock \(stock.id) must carry datasheet-calibrated Silver Diffusion in [0.06, 0.45] (got \(r.silverDiffusion))")
             }
         }
         try check(bxCheckedCount == 3 && bwGrainCount == 17 && colorGrainCount == 53,
@@ -3200,10 +3218,37 @@ struct VerifyRunner {
         let fsRecipe = fsStock.characterRecipe
         try check(fsRecipe.lensCharacter >= 0.55
                   && fsRecipe.vignette >= 0.40
-                  && fsRecipe.clarity < -0.02
+                  && fsRecipe.silverDiffusion >= 0.40
                   && fsRecipe.halation.mode == .bloom && fsRecipe.halation.intensity >= 0.15
                   && fsRecipe.grain.profile == .coarse800 && fsRecipe.grain.intensity > 0.15,
-                  "kodakFunSaver800 carries disposable meniscus optics + micro-softness + bloom + coarse800 Optics recipe (\(fsRecipe))")
+                  "kodakFunSaver800 carries disposable meniscus optics + Silver Diffusion + bloom + coarse800 Optics recipe (\(fsRecipe))")
+
+        // 4-Factor Datasheet Silver Diffusion physical ordering staircase across processes & ISOs
+        let silverDiffusionStaircase: [String] = [
+            "blixNeutral100",
+            "kodachrome25",
+            "provia100f",
+            "ektar100",
+            "portra160",
+            "kodakGold200",
+            "portra400",
+            "kodakUltramax400",
+            "fujiEterna500T",
+            "superia1600",
+            "fujiInstaxColor",
+            "kodakFunSaver800",
+            "polaroidPX680"
+        ]
+        var prevDiffVal: Float = -1.0
+        var prevDiffID = ""
+        for sid in silverDiffusionStaircase {
+            let st = try XCTUnwrapCompat(CuratedFilmCatalog.stock(for: sid), "Missing \(sid)")
+            let d = st.characterRecipe.silverDiffusion
+            try check(d > prevDiffVal,
+                      "Silver Diffusion datasheet staircase must strictly increase: \(prevDiffID)(\(prevDiffVal)) -> \(sid)(\(d))")
+            prevDiffVal = d
+            prevDiffID = sid
+        }
 
         // 12h-2. Kodak consumer trio: FunSaver 800 (baked sunny Frontier .dlut) vs spectral_film_lut Gold 200 & UltraMax 400 (Portra Endura)
         let fsLUT = try XCTUnwrapCompat(catalog.loadLUT(for: "kodakFunSaver800"))
@@ -3231,7 +3276,7 @@ struct VerifyRunner {
         let goldRed      = readCenter(try engine.render(source: makeTex(0.45, 0.08, 0.06), params: goldPureP, lut: goldLUT))
         let goldCloud    = readCenter(try engine.render(source: makeTex(0.55, 0.58, 0.62), params: goldPureP, lut: goldLUT))
         let goldDarkBlue = readCenter(try engine.render(source: makeTex(0.047, 0.095, 0.242), params: goldPureP, lut: goldLUT))
-        let goldGrass    = readCenter(try engine.render(source: makeTex(0.11, 0.18, 0.06), params: goldPureP, lut: goldLUT))
+        let _ = readCenter(try engine.render(source: makeTex(0.11, 0.18, 0.06), params: goldPureP, lut: goldLUT))
         // Gold 200 / UltraMax 400 character gates are datasheet-derived (spectral_film_lut 0.20.1 on Kodak Portra Endura, see
         // 12h-10). The former hand-written "royal-sapphire UltraMax sky" / "pure b<0.14 amber" thresholds encoded the v0.0.1
         // head_dlut Filmic-inversion defect (saturated single channels lifted onto the print shoulder) and were retired.

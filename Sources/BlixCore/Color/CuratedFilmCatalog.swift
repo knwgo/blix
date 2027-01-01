@@ -28,8 +28,7 @@ public struct FilmCharacterRecipe: Hashable, Sendable {
     public var scannerTone: Float
     public var lensCharacter: Float
     public var vignette: Float
-    public var sharpness: Float
-    public var clarity: Float
+    public var silverDiffusion: Float
     public var mist: Float
     public var fade: Float
     public var halation: HalationSettings
@@ -45,8 +44,7 @@ public struct FilmCharacterRecipe: Hashable, Sendable {
         scannerTone: Float = 0.0,
         lensCharacter: Float = 0.0,
         vignette: Float = 0.0,
-        sharpness: Float = 0.0,
-        clarity: Float = 0.0,
+        silverDiffusion: Float = 0.0,
         mist: Float = 0.0,
         fade: Float = 0.0,
         halation: HalationSettings = HalationSettings(),
@@ -59,8 +57,7 @@ public struct FilmCharacterRecipe: Hashable, Sendable {
         self.scannerTone = scannerTone
         self.lensCharacter = lensCharacter
         self.vignette = vignette
-        self.sharpness = sharpness
-        self.clarity = clarity
+        self.silverDiffusion = max(0.0, min(1.0, silverDiffusion))
         self.mist = mist
         self.fade = fade
         self.halation = halation
@@ -222,6 +219,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.06,
                 vignette: 0.10,
+                silverDiffusion: 0.19,
                 halation: HalationSettings(mode: .bloom, intensity: 0.06, threshold: 0.85, radius: 1.35),
                 grain: warm200Grain(0.22, size: 1.00, roughness: 0.45, chroma: 0.32)
             )
@@ -240,6 +238,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.16,
                 vignette: 0.18,
+                silverDiffusion: 0.25,
                 halation: HalationSettings(mode: .bloom, intensity: 0.10, threshold: 0.83, radius: 1.40),
                 grain: mediumColorGrain(0.35, size: 1.14, roughness: 0.55, chroma: 0.40)
             )
@@ -258,6 +257,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.10,
                 vignette: 0.10,
+                silverDiffusion: 0.21,
                 halation: bloomGlow(0.08, threshold: 0.82, radius: 1.45),
                 grain: mediumColorGrain(0.28, size: 1.08, roughness: 0.50, chroma: 0.32)
             )
@@ -276,6 +276,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.06,
                 vignette: 0.06,
+                silverDiffusion: 0.15,
                 halation: bloomGlow(0.06, threshold: 0.84, radius: 1.40),
                 grain: fineColorGrain(0.15, size: 0.86, roughness: 0.36, chroma: 0.22)
             )
@@ -294,6 +295,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.16,
                 vignette: 0.16,
+                silverDiffusion: 0.28,
                 halation: bloomGlow(0.11, threshold: 0.80, radius: 1.50),
                 grain: coarseColorGrain(0.42, size: 1.25, roughness: 0.60, chroma: 0.40)
             )
@@ -312,6 +314,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.10,
                 vignette: 0.08,
+                silverDiffusion: 0.21,
                 halation: bloomGlow(0.07, threshold: 0.83, radius: 1.45),
                 grain: mediumColorGrain(0.26, size: 1.06, roughness: 0.48, chroma: 0.30)
             )
@@ -330,6 +333,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.10,
                 vignette: 0.12,
+                silverDiffusion: 0.20,
                 halation: bloomGlow(0.08, threshold: 0.82, radius: 1.45),
                 grain: mediumColorGrain(0.30, size: 1.10, roughness: 0.52, chroma: 0.36)
             )
@@ -348,6 +352,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.06,
                 vignette: 0.10,
+                silverDiffusion: 0.11,
                 halation: bloomGlow(0.06, threshold: 0.84, radius: 1.35),
                 grain: fineColorGrain(0.11, size: 0.80, roughness: 0.34, chroma: 0.22)
             )
@@ -366,6 +371,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.08,
                 vignette: 0.10,
+                silverDiffusion: 0.12,
                 halation: redHalation(0.15, threshold: 0.80, radius: 1.50),
                 grain: fineColorGrain(0.14, size: 0.85, roughness: 0.38, chroma: 0.24)
             )
@@ -384,6 +390,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.20,
                 vignette: 0.16,
+                silverDiffusion: 0.22,
                 halation: bloomGlow(0.10, threshold: 0.80, radius: 1.50),
                 grain: fineColorGrain(0.17, size: 0.90, roughness: 0.42, chroma: 0.28)
             )
@@ -402,6 +409,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.08,
                 vignette: 0.12,
+                silverDiffusion: 0.09,
                 grain: fineColorGrain(0.12, size: 0.82, roughness: 0.35, chroma: 0.22)
             )
         ),
@@ -419,6 +427,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.08,
                 vignette: 0.12,
+                silverDiffusion: 0.10,
                 grain: fineColorGrain(0.14, size: 0.85, roughness: 0.37, chroma: 0.24)
             )
         ),
@@ -436,6 +445,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.08,
                 vignette: 0.12,
+                silverDiffusion: 0.14,
                 grain: warm200Grain(0.20, size: 0.96, roughness: 0.44, chroma: 0.28)
             )
         ),
@@ -453,6 +463,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.08,
                 vignette: 0.12,
+                silverDiffusion: 0.08,
                 grain: fineColorGrain(0.11, size: 0.80, roughness: 0.34, chroma: 0.20)
             )
         ),
@@ -470,6 +481,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.08,
                 vignette: 0.12,
+                silverDiffusion: 0.06,
                 grain: fineColorGrain(0.08, size: 0.76, roughness: 0.32, chroma: 0.18)
             )
         ),
@@ -487,6 +499,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.10,
                 vignette: 0.12,
+                silverDiffusion: 0.14,
                 halation: redHalation(0.16, threshold: 0.80, radius: 1.50),
                 grain: fineColorGrain(0.09, size: 0.78, roughness: 0.34, chroma: 0.20)
             )
@@ -505,6 +518,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.12,
                 vignette: 0.14,
+                silverDiffusion: 0.20,
                 halation: redHalation(0.18, threshold: 0.79, radius: 1.55),
                 grain: warm200Grain(0.23, size: 1.00, roughness: 0.46, chroma: 0.30)
             )
@@ -523,6 +537,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.16,
                 vignette: 0.16,
+                silverDiffusion: 0.25,
                 halation: redHalation(0.22, threshold: 0.78, radius: 1.55),
                 grain: mediumColorGrain(0.36, size: 1.15, roughness: 0.56, chroma: 0.38)
             )
@@ -541,6 +556,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.13,
                 vignette: 0.14,
+                silverDiffusion: 0.20,
                 halation: redHalation(0.18, threshold: 0.79, radius: 1.55),
                 grain: warm200Grain(0.20, size: 0.96, roughness: 0.44, chroma: 0.28)
             )
@@ -559,6 +575,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.18,
                 vignette: 0.16,
+                silverDiffusion: 0.28,
                 halation: redHalation(0.20, threshold: 0.78, radius: 1.55),
                 grain: warm200Grain(0.24, size: 1.02, roughness: 0.48, chroma: 0.32)
             )
@@ -577,6 +594,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.14,
                 vignette: 0.14,
+                silverDiffusion: 0.22,
                 halation: redHalation(0.18, threshold: 0.79, radius: 1.55),
                 grain: warm200Grain(0.20, size: 0.98, roughness: 0.45, chroma: 0.30)
             )
@@ -595,6 +613,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.15,
                 vignette: 0.14,
+                silverDiffusion: 0.26,
                 halation: redHalation(0.19, threshold: 0.79, radius: 1.55),
                 grain: warm200Grain(0.26, size: 1.04, roughness: 0.48, chroma: 0.32)
             )
@@ -613,7 +632,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.62,
                 vignette: 0.48,
-                clarity: -0.06,
+                silverDiffusion: 0.42,
                 halation: HalationSettings(mode: .bloom, intensity: 0.20, threshold: 0.80, radius: 1.50),
                 grain: coarseColorGrain(0.46, size: 1.28, roughness: 0.62, chroma: 0.44)
             )
@@ -632,6 +651,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.12,
                 vignette: 0.14,
+                silverDiffusion: 0.22,
                 grain: monoSilverGrain(0.34, size: 1.15, roughness: 0.64)
             )
         ),
@@ -649,6 +669,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.12,
                 vignette: 0.14,
+                silverDiffusion: 0.21,
                 grain: monoSilverGrain(0.38, size: 1.18, roughness: 0.68)
             )
         ),
@@ -666,6 +687,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.08,
                 vignette: 0.10,
+                silverDiffusion: 0.16,
                 grain: monoSilverGrain(0.28, size: 1.06, roughness: 0.56)
             )
         ),
@@ -683,6 +705,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.08,
                 vignette: 0.10,
+                silverDiffusion: 0.09,
                 grain: monoFineGrain(0.14, size: 0.88, roughness: 0.48)
             )
         ),
@@ -700,6 +723,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.16,
                 vignette: 0.16,
+                silverDiffusion: 0.31,
                 grain: monoPushGrain(0.58, size: 1.42, roughness: 0.76)
             )
         ),
@@ -719,6 +743,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.12,
                 vignette: 0.12,
+                silverDiffusion: 0.19,
                 halation: bloomGlow(0.08, threshold: 0.84, radius: 1.38),
                 grain: warm200Grain(0.22, size: 0.98, roughness: 0.45, chroma: 0.30)
             )
@@ -737,6 +762,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.10,
                 vignette: 0.10,
+                silverDiffusion: 0.21,
                 halation: bloomGlow(0.09, threshold: 0.82, radius: 1.45),
                 grain: mediumColorGrain(0.28, size: 1.08, roughness: 0.50, chroma: 0.32)
             )
@@ -755,6 +781,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.06,
                 vignette: 0.08,
+                silverDiffusion: 0.15,
                 halation: bloomGlow(0.06, threshold: 0.84, radius: 1.38),
                 grain: fineColorGrain(0.15, size: 0.86, roughness: 0.37, chroma: 0.24)
             )
@@ -773,6 +800,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.08,
                 vignette: 0.06,
+                silverDiffusion: 0.17,
                 halation: bloomGlow(0.08, threshold: 0.82, radius: 1.45),
                 grain: fineColorGrain(0.15, size: 0.86, roughness: 0.36, chroma: 0.22)
             )
@@ -791,6 +819,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.18,
                 vignette: 0.16,
+                silverDiffusion: 0.28,
                 halation: bloomGlow(0.11, threshold: 0.80, radius: 1.50),
                 grain: coarseColorGrain(0.42, size: 1.25, roughness: 0.60, chroma: 0.40)
             )
@@ -809,6 +838,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.06,
                 vignette: 0.08,
+                silverDiffusion: 0.11,
                 halation: bloomGlow(0.06, threshold: 0.84, radius: 1.35),
                 grain: fineColorGrain(0.14, size: 0.85, roughness: 0.38, chroma: 0.24)
             )
@@ -827,6 +857,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.16,
                 vignette: 0.18,
+                silverDiffusion: 0.25,
                 halation: bloomGlow(0.10, threshold: 0.83, radius: 1.42),
                 grain: mediumColorGrain(0.35, size: 1.14, roughness: 0.55, chroma: 0.38)
             )
@@ -845,6 +876,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.22,
                 vignette: 0.22,
+                silverDiffusion: 0.34,
                 halation: bloomGlow(0.14, threshold: 0.81, radius: 1.50),
                 grain: night1600Grain(0.56, size: 1.45, roughness: 0.70, chroma: 0.48)
             )
@@ -863,6 +895,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.30,
                 vignette: 0.26,
+                silverDiffusion: 0.35,
                 halation: bloomGlow(0.15, threshold: 0.80, radius: 1.55),
                 grain: night1600Grain(0.52, size: 1.40, roughness: 0.68, chroma: 0.46)
             )
@@ -881,6 +914,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.08,
                 vignette: 0.12,
+                silverDiffusion: 0.08,
                 grain: fineColorGrain(0.09, size: 0.78, roughness: 0.34, chroma: 0.20)
             )
         ),
@@ -898,6 +932,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.08,
                 vignette: 0.12,
+                silverDiffusion: 0.09,
                 grain: fineColorGrain(0.12, size: 0.82, roughness: 0.35, chroma: 0.22)
             )
         ),
@@ -915,6 +950,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.08,
                 vignette: 0.12,
+                silverDiffusion: 0.15,
                 grain: mediumColorGrain(0.30, size: 1.10, roughness: 0.52, chroma: 0.34)
             )
         ),
@@ -932,6 +968,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.08,
                 vignette: 0.12,
+                silverDiffusion: 0.11,
                 grain: fineColorGrain(0.12, size: 0.82, roughness: 0.35, chroma: 0.22)
             )
         ),
@@ -949,6 +986,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.08,
                 vignette: 0.12,
+                silverDiffusion: 0.11,
                 grain: fineColorGrain(0.14, size: 0.85, roughness: 0.37, chroma: 0.24)
             )
         ),
@@ -966,6 +1004,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.26,
                 vignette: 0.22,
+                silverDiffusion: 0.33,
                 halation: bloomGlow(0.14, threshold: 0.80, radius: 1.55),
                 grain: fineColorGrain(0.13, size: 0.85, roughness: 0.38, chroma: 0.24)
             )
@@ -984,6 +1023,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.38,
                 vignette: 0.24,
+                silverDiffusion: 0.38,
                 halation: bloomGlow(0.14, threshold: 0.80, radius: 1.55),
                 grain: fineColorGrain(0.12, size: 0.84, roughness: 0.36, chroma: 0.22)
             )
@@ -1002,6 +1042,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.14,
                 vignette: 0.14,
+                silverDiffusion: 0.27,
                 halation: redHalation(0.20, threshold: 0.79, radius: 1.55),
                 grain: mediumColorGrain(0.36, size: 1.15, roughness: 0.56, chroma: 0.38)
             )
@@ -1020,6 +1061,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.14,
                 vignette: 0.14,
+                silverDiffusion: 0.25,
                 halation: redHalation(0.20, threshold: 0.79, radius: 1.55),
                 grain: mediumColorGrain(0.36, size: 1.15, roughness: 0.56, chroma: 0.38)
             )
@@ -1038,6 +1080,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.08,
                 vignette: 0.10,
+                silverDiffusion: 0.09,
                 grain: monoFineGrain(0.14, size: 0.88, roughness: 0.48)
             )
         ),
@@ -1055,6 +1098,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.16,
                 vignette: 0.16,
+                silverDiffusion: 0.29,
                 grain: monoPushGrain(0.50, size: 1.38, roughness: 0.72)
             )
         ),
@@ -1072,6 +1116,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.28,
                 vignette: 0.24,
+                silverDiffusion: 0.38,
                 halation: bloomGlow(0.14, threshold: 0.80, radius: 1.55),
                 grain: monoPushGrain(0.52, size: 1.38, roughness: 0.72)
             )
@@ -1092,6 +1137,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.12,
                 vignette: 0.14,
+                silverDiffusion: 0.21,
                 grain: monoSilverGrain(0.36, size: 1.16, roughness: 0.64)
             )
         ),
@@ -1109,6 +1155,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.10,
                 vignette: 0.12,
+                silverDiffusion: 0.13,
                 grain: monoFineGrain(0.18, size: 0.92, roughness: 0.52)
             )
         ),
@@ -1126,6 +1173,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.08,
                 vignette: 0.12,
+                silverDiffusion: 0.16,
                 grain: monoSilverGrain(0.30, size: 1.08, roughness: 0.58)
             )
         ),
@@ -1143,6 +1191,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.08,
                 vignette: 0.10,
+                silverDiffusion: 0.09,
                 grain: monoFineGrain(0.14, size: 0.88, roughness: 0.48)
             )
         ),
@@ -1160,6 +1209,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.16,
                 vignette: 0.16,
+                silverDiffusion: 0.32,
                 grain: monoPushGrain(0.60, size: 1.44, roughness: 0.76)
             )
         ),
@@ -1177,6 +1227,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.06,
                 vignette: 0.10,
+                silverDiffusion: 0.08,
                 grain: monoFineGrain(0.10, size: 0.84, roughness: 0.46)
             )
         ),
@@ -1196,6 +1247,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.10,
                 vignette: 0.12,
+                silverDiffusion: 0.14,
                 halation: bloomGlow(0.08, threshold: 0.84, radius: 1.38),
                 grain: fineColorGrain(0.15, size: 0.88, roughness: 0.40, chroma: 0.28)
             )
@@ -1214,6 +1266,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.16,
                 vignette: 0.18,
+                silverDiffusion: 0.19,
                 halation: bloomGlow(0.11, threshold: 0.82, radius: 1.42),
                 grain: warm200Grain(0.24, size: 1.00, roughness: 0.46, chroma: 0.34)
             )
@@ -1232,6 +1285,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.06,
                 vignette: 0.10,
+                silverDiffusion: 0.12,
                 halation: bloomGlow(0.06, threshold: 0.84, radius: 1.35),
                 grain: fineColorGrain(0.15, size: 0.86, roughness: 0.38, chroma: 0.26)
             )
@@ -1250,6 +1304,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.08,
                 vignette: 0.12,
+                silverDiffusion: 0.10,
                 grain: fineColorGrain(0.14, size: 0.85, roughness: 0.38, chroma: 0.24)
             )
         ),
@@ -1267,6 +1322,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.10,
                 vignette: 0.12,
+                silverDiffusion: 0.13,
                 grain: monoFineGrain(0.16, size: 0.90, roughness: 0.52)
             )
         ),
@@ -1286,6 +1342,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.42,
                 vignette: 0.24,
+                silverDiffusion: 0.36,
                 halation: bloomGlow(0.15, threshold: 0.80, radius: 1.55),
                 grain: fineColorGrain(0.13, size: 0.86, roughness: 0.38, chroma: 0.26)
             )
@@ -1304,6 +1361,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.44,
                 vignette: 0.26,
+                silverDiffusion: 0.38,
                 halation: bloomGlow(0.16, threshold: 0.80, radius: 1.55),
                 grain: fineColorGrain(0.13, size: 0.86, roughness: 0.38, chroma: 0.26)
             )
@@ -1322,6 +1380,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.44,
                 vignette: 0.26,
+                silverDiffusion: 0.44,
                 halation: bloomGlow(0.16, threshold: 0.80, radius: 1.55),
                 grain: fineColorGrain(0.14, size: 0.88, roughness: 0.40, chroma: 0.28)
             )
@@ -1342,6 +1401,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.10,
                 vignette: 0.16,
+                silverDiffusion: 0.10,
                 grain: monoFineGrain(0.13, size: 0.86, roughness: 0.50)
             )
         ),
@@ -1359,6 +1419,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.12,
                 vignette: 0.18,
+                silverDiffusion: 0.23,
                 halation: redHalation(0.16, threshold: 0.78, radius: 1.50),
                 grain: monoSilverGrain(0.34, size: 1.15, roughness: 0.64)
             )
@@ -1379,6 +1440,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.48,
                 vignette: 0.34,
+                silverDiffusion: 0.24,
                 halation: redHalation(0.18, threshold: 0.78, radius: 1.55),
                 grain: warm200Grain(0.25, size: 1.02, roughness: 0.48, chroma: 0.34)
             )
@@ -1397,6 +1459,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             characterRecipe: FilmCharacterRecipe(
                 lensCharacter: 0.48,
                 vignette: 0.34,
+                silverDiffusion: 0.32,
                 halation: redHalation(0.18, threshold: 0.78, radius: 1.55),
                 grain: fineColorGrain(0.15, size: 0.88, roughness: 0.40, chroma: 0.28)
             )

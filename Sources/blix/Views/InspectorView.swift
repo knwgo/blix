@@ -87,6 +87,13 @@ private enum GrainDialStop: Int, Hashable, CaseIterable {
 }
 
 struct InspectorView: View {
+    private static let rawShelfID = "__RAW__"
+
+    private struct ShelfSelectionSignature: Equatable {
+        let itemURL: URL?
+        let presetID: String?
+    }
+
     @ObservedObject var viewModel: EditorViewModel
     @ObservedObject var settings: AppSettings
 
@@ -95,6 +102,9 @@ struct InspectorView: View {
     @State private var showAspectRatioPopover = false
     @State private var isGrainFineTuneExpanded = false
     @State private var isHoveringGrainFineTune = false
+    @State private var isDirectShelfSelection = false
+    @State private var revealLoadedStockToken = 0
+    @State private var deferredShelfScrollTask: Task<Void, Never>?
 
     private var selectedStock: CuratedFilmStock? {
         CuratedFilmCatalog.stock(for: viewModel.params.filmLUT.selectedPresetID)
@@ -109,9 +119,20 @@ struct InspectorView: View {
                     settings: settings,
                     reduceMotion: reduceMotion,
                     onTap: {
+                        var didResetFilter = false
+                        if let activeID = viewModel.params.filmLUT.selectedPresetID,
+                           !isStockVisibleInCurrentFilter(activeID) {
+                            viewModel.filmShelfFilter = .all
+                            didResetFilter = true
+                        }
                         if activeStage != .emulsion {
                             withAnimation(BlixMotion.resolve(BlixMotion.detent, reduceMotion: reduceMotion)) {
                                 activeStage = .emulsion
+                            }
+                            BlixFeedback.shared.dialDetent()
+                        } else {
+                            if !didResetFilter {
+                                revealLoadedStockToken &+= 1
                             }
                             BlixFeedback.shared.dialDetent()
                         }
@@ -186,6 +207,53 @@ struct InspectorView: View {
         viewModel.groupedVisibleFilmStocks
     }
 
+    private func isStockVisibleInCurrentFilter(_ stockID: String) -> Bool {
+        groupedStocks.contains { group in
+            group.stocks.contains { $0.id == stockID }
+        }
+    }
+
+    private func selectStockFromShelf(_ stock: CuratedFilmStock?) {
+        if stock?.id != viewModel.params.filmLUT.selectedPresetID {
+            isDirectShelfSelection = true
+        }
+        viewModel.selectStock(stock)
+    }
+
+    private func scrollShelfToActiveStock(
+        using scrollProxy: ScrollViewProxy,
+        anchor: UnitPoint?,
+        animated: Bool,
+        fallbackToTop: Bool
+    ) {
+        let activeID = viewModel.params.filmLUT.selectedPresetID
+        let targetID: String
+        let resolvedAnchor: UnitPoint?
+
+        if let activeID {
+            if isStockVisibleInCurrentFilter(activeID) {
+                targetID = activeID
+                resolvedAnchor = anchor
+            } else if fallbackToTop {
+                targetID = Self.rawShelfID
+                resolvedAnchor = .top
+            } else {
+                return
+            }
+        } else {
+            targetID = Self.rawShelfID
+            resolvedAnchor = .top
+        }
+
+        if animated {
+            withAnimation(BlixMotion.resolve(BlixMotion.panel, reduceMotion: reduceMotion)) {
+                scrollProxy.scrollTo(targetID, anchor: resolvedAnchor)
+            }
+        } else {
+            scrollProxy.scrollTo(targetID, anchor: resolvedAnchor)
+        }
+    }
+
     private var emulsionStage: some View {
         VStack(alignment: .leading, spacing: 0) {
             // Secondary Shelf Filter (quiet ivory underline — zero vermilion)
@@ -208,9 +276,12 @@ struct InspectorView: View {
             }
 
             // Single Full-Height Film Canister Index List (zero per-stock prose below list per HANDBOOK §4)
+            // Use eager VStack (70 lightweight text rows) instead of LazyVStack over uneven brand VStacks
+            // (39pt..972pt) so NSScrollView has exact constant content height, linear 1:1 scrollbar tracking,
+            // and deterministic ScrollViewReader.scrollTo across all brands.
             ScrollViewReader { scrollProxy in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 10) {
                         VStack(alignment: .leading, spacing: 6) {
                             FilmBoxCard(
                                 code: "RAW",
@@ -219,11 +290,13 @@ struct InspectorView: View {
                                 isMonochrome: false,
                                 isSelected: viewModel.params.filmLUT.selectedPresetID == nil,
                                 isFavorite: nil,
-                                onSelect: { viewModel.selectStock(nil) },
+                                onSelect: { selectStockFromShelf(nil) },
                                 onToggleFavorite: nil
                             )
                             BlixHairline()
                         }
+                        .padding(.top, 10)
+                        .id(Self.rawShelfID)
 
                         ForEach(groupedStocks, id: \.brand) { group in
                             VStack(alignment: .leading, spacing: 2) {
@@ -253,7 +326,7 @@ struct InspectorView: View {
                                         bwTag: settings.t(.stockTagBW),
                                         isSelected: viewModel.params.filmLUT.selectedPresetID == stock.id,
                                         isFavorite: settings.favoriteStockIDs.contains(stock.id),
-                                        onSelect: { viewModel.selectStock(stock) },
+                                        onSelect: { selectStockFromShelf(stock) },
                                         onToggleFavorite: { settings.toggleFavorite(stock.id) }
                                     )
                                     .id(stock.id)
@@ -263,14 +336,83 @@ struct InspectorView: View {
                         }
                     }
                     .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
+                    .padding(.bottom, 10)
                 }
                 .frame(maxHeight: .infinity)
-                .onChange(of: viewModel.params.filmLUT.selectedPresetID) { _, newID in
-                    if let id = newID {
-                        withAnimation(BlixMotion.resolve(BlixMotion.panel, reduceMotion: reduceMotion)) {
-                            scrollProxy.scrollTo(id, anchor: .center)
+                .onAppear {
+                    scrollShelfToActiveStock(
+                        using: scrollProxy,
+                        anchor: .center,
+                        animated: false,
+                        fallbackToTop: true
+                    )
+                }
+                .onDisappear {
+                    deferredShelfScrollTask?.cancel()
+                    deferredShelfScrollTask = nil
+                    isDirectShelfSelection = false
+                }
+                .onChange(of: viewModel.filmShelfFilter) { _, _ in
+                    deferredShelfScrollTask?.cancel()
+                    deferredShelfScrollTask = nil
+                    scrollShelfToActiveStock(
+                        using: scrollProxy,
+                        anchor: .center,
+                        animated: false,
+                        fallbackToTop: true
+                    )
+                }
+                .onChange(of: revealLoadedStockToken) { _, _ in
+                    deferredShelfScrollTask?.cancel()
+                    deferredShelfScrollTask = nil
+                    scrollShelfToActiveStock(
+                        using: scrollProxy,
+                        anchor: .center,
+                        animated: true,
+                        fallbackToTop: true
+                    )
+                }
+                .onChange(
+                    of: ShelfSelectionSignature(
+                        itemURL: viewModel.selectedItemURL,
+                        presetID: viewModel.params.filmLUT.selectedPresetID
+                    )
+                ) { oldSig, newSig in
+                    guard oldSig.presetID != newSig.presetID else { return }
+                    deferredShelfScrollTask?.cancel()
+                    deferredShelfScrollTask = nil
+
+                    if oldSig.itemURL != newSig.itemURL {
+                        isDirectShelfSelection = false
+                        scrollShelfToActiveStock(
+                            using: scrollProxy,
+                            anchor: .center,
+                            animated: true,
+                            fallbackToTop: false
+                        )
+                    } else if isDirectShelfSelection {
+                        isDirectShelfSelection = false
+                        // Do not yank the list on mouse click; only reveal minimally after layout
+                        // if the pinned bottom strength bay just appeared over the clicked row.
+                        deferredShelfScrollTask = Task { @MainActor in
+                            await Task.yield()
+                            guard !Task.isCancelled else { return }
+                            scrollShelfToActiveStock(
+                                using: scrollProxy,
+                                anchor: nil,
+                                animated: true,
+                                fallbackToTop: false
+                            )
+                            deferredShelfScrollTask = nil
                         }
+                    } else {
+                        // Keyboard ↑/↓, undo/redo, or reset: smoothly keep selection visible without center-jump.
+                        scrollShelfToActiveStock(
+                            using: scrollProxy,
+                            anchor: nil,
+                            animated: true,
+                            fallbackToTop: false
+                        )
                     }
                 }
             }
@@ -599,14 +741,13 @@ struct InspectorView: View {
         }
     }
 
-    // MARK: - Stage 4: Optics (Lens Aberration, Halation, Clarity & ASA Film Grain Dial)
+    // MARK: - Stage 4: Optics (Lens Aberration, Halation, Silver Diffusion & ASA Film Grain Dial)
 
     private var isOpticsModified: Bool {
         let recipe = viewModel.activeStockRecipe
         if abs(viewModel.params.lensCharacter - recipe.lensCharacter) > 0.001 { return true }
         if abs(viewModel.params.vignette - recipe.vignette) > 0.001 { return true }
-        if abs(viewModel.params.sharpness - recipe.sharpness) > 0.001 { return true }
-        if abs(viewModel.params.clarity - recipe.clarity) > 0.001 { return true }
+        if abs(viewModel.params.silverDiffusion - recipe.silverDiffusion) > 0.001 { return true }
         if abs(viewModel.params.mist - recipe.mist) > 0.001 { return true }
         let halationBothOff = viewModel.params.halation.intensity < 1e-3 && recipe.halation.intensity < 1e-3
         if !halationBothOff && viewModel.params.halation != recipe.halation { return true }
@@ -763,24 +904,13 @@ struct InspectorView: View {
                     .padding(.vertical, 2)
 
                 BlixSlider(
-                    title: settings.t(.clarity),
-                    value: $viewModel.params.clarity,
-                    range: -1...1,
-                    defaultValue: recipe.clarity,
-                    format: "%+.0f",
+                    title: settings.t(.silverDiffusion),
+                    value: $viewModel.params.silverDiffusion,
+                    range: 0...1,
+                    defaultValue: recipe.silverDiffusion,
+                    format: "%.0f%%",
                     multiplier: 100,
-                    icon: "diamond",
-                    visual: .microContrast,
-                    onEditingChanged: { viewModel.recordContinuousEditChanged($0) }
-                )
-                BlixSlider(
-                    title: settings.t(.sharpness),
-                    value: $viewModel.params.sharpness,
-                    range: -1...1,
-                    defaultValue: recipe.sharpness,
-                    format: "%+.0f",
-                    multiplier: 100,
-                    icon: "triangle",
+                    icon: "aqi.medium",
                     visual: .microContrast,
                     onEditingChanged: { viewModel.recordContinuousEditChanged($0) }
                 )

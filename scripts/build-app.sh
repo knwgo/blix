@@ -7,7 +7,7 @@ if [[ "${1:-}" == "--debug" ]]; then
     CONFIG="debug"
 fi
 
-APP_VERSION="${APP_VERSION:-0.1.1}"
+APP_VERSION="${APP_VERSION:-0.1.2}"
 
 # Ensure Universal (arm64 + x86_64) LibRaw fallback dynamic libraries are built
 "$ROOT_DIR/scripts/build-libraw.sh"

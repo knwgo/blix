@@ -528,13 +528,12 @@ public struct EditParameters: Codable, Equatable, Sendable {
     public var tint: Float           // -1...1 (green/magenta)
 
     // Optics & Film Texture
-    public var scannerTone: Float    // 0...1 (Frontier/Noritsu low-frequency shadow latitude support)
-    public var lensCharacter: Float  // 0...1 (vintage glass / disposable meniscus edge softness & dispersion)
-    public var fade: Float           // 0...1
-    public var vignette: Float       // 0...1
-    public var mist: Float           // 0...1
-    public var clarity: Float        // -1...1
-    public var sharpness: Float      // -1...1
+    public var scannerTone: Float      // 0...1 (Frontier/Noritsu low-frequency shadow latitude support)
+    public var lensCharacter: Float    // 0...1 (vintage glass / disposable meniscus edge softness & dispersion)
+    public var fade: Float             // 0...1
+    public var vignette: Float         // 0...1
+    public var mist: Float             // 0...1
+    public var silverDiffusion: Float  // 0...1 (3-stage darkroom emulsion MTF, grain-edge coalescence & Yule-Nielsen paper diffusion)
 
     // Curves & Color
     public var curves: ToneCurves
@@ -565,8 +564,7 @@ public struct EditParameters: Codable, Equatable, Sendable {
         fade: Float = 0,
         vignette: Float = 0,
         mist: Float = 0,
-        clarity: Float = 0,
-        sharpness: Float = 0,
+        silverDiffusion: Float = 0,
         curves: ToneCurves = .default,
         splitToning: SplitToning = SplitToning(),
         filmLUT: FilmLUTSettings = FilmLUTSettings(),
@@ -590,14 +588,18 @@ public struct EditParameters: Codable, Equatable, Sendable {
         self.fade = fade
         self.vignette = vignette
         self.mist = mist
-        self.clarity = clarity
-        self.sharpness = sharpness
+        self.silverDiffusion = max(0, min(1, silverDiffusion))
         self.curves = curves
         self.splitToning = splitToning
         self.filmLUT = filmLUT
         self.halation = halation
         self.grain = grain
         self.geometry = geometry
+    }
+
+    private enum LegacyOpticsKeys: String, CodingKey {
+        case clarity
+        case sharpness
     }
 
     public init(from decoder: Decoder) throws {
@@ -618,8 +620,16 @@ public struct EditParameters: Codable, Equatable, Sendable {
         self.fade = try c.decodeIfPresent(Float.self, forKey: .fade) ?? 0
         self.vignette = try c.decodeIfPresent(Float.self, forKey: .vignette) ?? 0
         self.mist = try c.decodeIfPresent(Float.self, forKey: .mist) ?? 0
-        self.clarity = try c.decodeIfPresent(Float.self, forKey: .clarity) ?? 0
-        self.sharpness = try c.decodeIfPresent(Float.self, forKey: .sharpness) ?? 0
+        if let explicitDiffusion = try c.decodeIfPresent(Float.self, forKey: .silverDiffusion) {
+            self.silverDiffusion = max(0, min(1, explicitDiffusion))
+        } else if let legacy = try? decoder.container(keyedBy: LegacyOpticsKeys.self) {
+            let oldClarity = (try? legacy.decodeIfPresent(Float.self, forKey: .clarity)) ?? 0
+            let oldSharpness = (try? legacy.decodeIfPresent(Float.self, forKey: .sharpness)) ?? 0
+            let migrated = max(0, -oldSharpness) * 0.65 + max(0, -oldClarity) * 0.45
+            self.silverDiffusion = max(0, min(1, migrated))
+        } else {
+            self.silverDiffusion = 0
+        }
         self.curves = try c.decodeIfPresent(ToneCurves.self, forKey: .curves) ?? .default
         self.splitToning = try c.decodeIfPresent(SplitToning.self, forKey: .splitToning) ?? SplitToning()
         self.filmLUT = try c.decodeIfPresent(FilmLUTSettings.self, forKey: .filmLUT) ?? FilmLUTSettings()

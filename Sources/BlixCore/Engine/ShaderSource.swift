@@ -18,7 +18,7 @@ public enum ShaderSource {
         float4 wbGain;      // linear RGB white balance / CMY filter gain
         float4 grainPhysics; // multiLayerNPS, crowdedEmulsions, emulsionMTF, exposureCoupling
         float4 optics0;     // fade, vignette, inlineGrain (0/1), leakKnee
-        float4 optics1;     // sharpness, hasLeak (0/1), leakMargin, leakSeed
+        float4 optics1;     // silverDiffusion (0..1), hasLeak (0/1), leakMargin, leakSeed
         float4 film0;       // processCode (0=none, 1=colorNeg, 2=bwNeg, 3=slide, 4=instant, 5=cinemaNeg/ECN-2), grainSeed, storeHDRAlpha (0/1), stockExposureEV
         float4 film1;       // filmK, filmScale, lutFlags (bit 0 = Display P3 HDR .dlut), hdrLutWhite (8.0)
         float4 optics2;     // lensCharacter (0..1), scannerTone (0..1), grainRowStart, grainRowEnd (0 = full height)
@@ -324,7 +324,7 @@ public enum ShaderSource {
         return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
     }
 
-    inline float silverCrystalNoise(float2 p, float roughness) {
+    inline float silverCrystalNoise(float2 p, float roughness, float silverDiff) {
         // 2x2 jittered cell lookup for discrete silver halide crystal clusters
         float2 cell = floor(p);
         float2 frac = fract(p);
@@ -353,43 +353,45 @@ public enum ShaderSource {
 
         float dist = sqrt(minDist);
         float r = clamp(roughness, 0.0f, 1.0f);
+        float s = clamp(silverDiff, 0.0f, 1.0f);
         float polarity = gaussianHash(bestCell + float2(5.3f, 17.9f));
-        // Higher roughness yields peakier, irregular cubic-crystal contrast (zero-mean odd shaping)
-        polarity *= (1.0f + r * (0.42f * abs(polarity) - 0.08f));
+        // Higher roughness yields peakier cubic-crystal contrast; darkroom optical diffusion softens sharp crystal corners
+        polarity *= (1.0f + r * (1.0f - 0.35f * s) * (0.42f * abs(polarity) - 0.08f));
         float radLo = mix(0.46f, 0.28f, r);
         float radHi = mix(0.54f, 0.68f, r);
         float rad = mix(radLo, radHi, hash21(bestCell + float2(83.7f, 11.3f)));
-        // Larger inner edge = sharper, grittier crystal boundary (0% smooth soft T-grain -> 100% crisp cubic grain)
-        float innerEdge = mix(0.15f, 0.82f, r);
+        // Larger inner edge = sharper crystal boundary; enlarger + paper diffusion melts Voronoi walls into soft spheres
+        float innerEdge = mix(0.15f, 0.82f, r) * (1.0f - 0.65f * s);
         float profile = 1.0f - smoothstep(rad * innerEdge, rad, dist);
         return polarity * profile;
     }
 
-    inline float filmNoise(float2 p, float roughness) {
+    inline float filmNoise(float2 p, float roughness, float silverDiff) {
         // Rotated octaves eliminate axis-aligned grid/linen artifacts
         const float2x2 rot1 = float2x2(0.80f, -0.60f, 0.60f, 0.80f);
         const float2x2 rot2 = float2x2(0.36f, -0.933f, 0.933f, 0.36f);
         const float2x2 rot3 = float2x2(0.928f, -0.371f, 0.371f, 0.928f);
 
         float r = clamp(roughness, 0.0f, 1.0f);
+        float s = clamp(silverDiff, 0.0f, 1.0f);
         float n1 = valueNoise(p);
         float n2 = valueNoise((rot1 * p) * 2.07f + float2(17.3f, 31.7f));
         float n3 = valueNoise((rot2 * p) * 4.19f + float2(43.1f, 11.9f));
 
-        // L2-normalized octaves preserve constant variance while shifting energy toward finer grit as roughness increases
-        float w2 = mix(0.25f, 0.65f, r);
-        float w3 = mix(0.05f, 0.50f, r);
+        // L2-normalized octaves preserve constant variance while darkroom diffusion rolls off 1px high-octave grit
+        float w2 = mix(0.25f, 0.65f, r) * (1.0f - 0.28f * s);
+        float w3 = mix(0.05f, 0.50f, r) * (1.0f - 0.64f * s);
         float organic = (n1 * 0.70f + n2 * w2 + n3 * w3) * rsqrt(0.49f + w2 * w2 + w3 * w3);
 
-        // Discrete silver halide crystal clusters with acutance edge controlled monotonically by roughness
-        float c1 = silverCrystalNoise((rot2 * p) * 1.35f + float2(9.2f, 27.4f), r);
-        float c2 = silverCrystalNoise((rot3 * p) * 2.65f + float2(51.8f, 14.6f), r);
-        float wc2 = mix(0.20f, 0.70f, r);
+        // Discrete silver halide crystal clusters with acutance edge softened under enlarger/paper diffusion
+        float c1 = silverCrystalNoise((rot2 * p) * 1.35f + float2(9.2f, 27.4f), r, s);
+        float c2 = silverCrystalNoise((rot3 * p) * 2.65f + float2(51.8f, 14.6f), r, s);
+        float wc2 = mix(0.20f, 0.70f, r) * (1.0f - 0.58f * s);
         float crystal = (c1 * 0.85f + c2 * wc2) * rsqrt(0.7225f + wc2 * wc2) * 1.38f;
 
-        // Equal-power blend (sqrt weights) prevents uncorrelated mid-range variance dip;
-        // 0% = silky fine organic grain, 100% = crisp, gritty, irregular silver-halide clumps
-        float crystalMix = mix(0.12f, 0.84f, r);
+        // Equal-power blend (sqrt weights) keeps RMS energy strictly invariant while shifting morphology toward
+        // overlapping velvety dye clouds as Silver Diffusion increases
+        float crystalMix = mix(0.12f, 0.84f, r) * (1.0f - 0.42f * s);
         float blended = sqrt(1.0f - crystalMix) * organic + sqrt(crystalMix) * crystal;
         float roughGain = mix(0.80f, 1.10f, r);
         return blended * (1.05f * roughGain);
@@ -448,6 +450,7 @@ public enum ShaderSource {
         float bandsPerOctave,
         float grainRoughness,
         float grainChroma,
+        float silverDiff,
         bool hasChroma,
         bool multiLayer,
         constant ProcessUniforms& u
@@ -466,7 +469,7 @@ public enum ShaderSource {
         for (int sy = 0; sy < taps; sy++) {
             for (int sx = 0; sx < taps; sx++) {
                 float2 c = filmCoord + ((float2(float(sx), float(sy)) + 0.5f) / float(taps) - 0.5f) * tapSpread;
-                acc.x += filmNoise(c, grainRoughness);
+                acc.x += filmNoise(c, grainRoughness, silverDiff);
             }
         }
         acc.x /= float(taps * taps);
@@ -532,6 +535,53 @@ public enum ShaderSource {
         return layerNoise;
     }
 
+    // Newson, Delon & Galerne (2017) Stochastic Boolean Grain-Edge Coalescence (continuum GPU dual):
+    // Evaluates a zero-mean 2D crystal-center displacement vector (in output pixel units) phase-locked to the
+    // stationary multi-band grain lattice (`grainBandCoord` + equal-power `cos/sin` band weights), eroding
+    // sub-grain digital razor contours (e.g. 1.5-2.5px 45MP fur hairs) directly into multi-pixel dye clouds
+    // while yielding exact 0.000000 shift on uniform fields and smoothly damping on low-res thumbnails.
+    inline float2 evalGrainEdgeDisplacementPx(
+        uint2 gid,
+        uint outW,
+        uint outH,
+        float grainSize,
+        float grainIntensity,
+        float silverDiff,
+        constant ProcessUniforms& u
+    ) {
+        if (silverDiff <= 1e-4f || grainIntensity <= 1e-4f) return float2(0.0f);
+        float gGate = smoothstep(0.0f, 0.26f, grainIntensity);
+        float strength = gGate * (0.40f * sqrt(silverDiff) + 0.38f * silverDiff);
+
+        const float bandsPerOctave = 2.0f;
+        float clampedSize = clamp(grainSize, 0.25f, 4.0f);
+        float uBand = log2(clampedSize) * bandsPerOctave;
+        int k0 = int(floor(uBand));
+        int k1 = k0 + 1;
+        float t = clamp(uBand - float(k0), 0.0f, 1.0f);
+        float angle = t * 1.57079633f;
+        float w0 = cos(angle);
+        float w1 = sin(angle);
+
+        float2 dispPx = float2(0.0f);
+        for (int bi = 0; bi < 2; bi++) {
+            float wBand = (bi == 0) ? w0 : w1;
+            if (wBand < 1e-4f) continue;
+            int bandIdx = (bi == 0) ? k0 : k1;
+            float footprint;
+            float2 fc = grainBandCoord(gid, outW, outH, bandIdx, bandsPerOctave, u, footprint);
+            float cellPx = min(1.0f / max(footprint, 0.06f), 14.0f);
+            float apertureDamp = 1.0f / sqrt(1.0f + 1.8f * footprint * footprint);
+            // Compensate Hermite valueNoise RMS (~0.25) with 2-octave dye-cloud + crystal-filament displacement
+            float dx = (valueNoise(fc * 0.92f + float2(11.3f, 29.7f)) * 0.82f
+                      + valueNoise(fc * 1.95f + float2(37.1f, 61.3f)) * 0.45f) * 2.35f;
+            float dy = (valueNoise(fc * 0.92f + float2(53.9f, 7.1f)) * 0.82f
+                      + valueNoise(fc * 1.95f + float2(19.3f, 83.7f)) * 0.45f) * 2.35f;
+            dispPx += (wBand * cellPx * apertureDamp) * float2(dx, dy);
+        }
+        return dispPx * strength;
+    }
+
     // Silver-halide / dye-cloud grain modelled as print-density granularity (Kodak E-58, Kane & Cookingham 1998):
     //  1. Stationary Equal-Power Multi-Band Spectral Morphing (half-octave bands, ratio sqrt(2) ~ 1.414x):
     //     crossfades two fixed stationary scale bands in zero-mean optical-density space with cos/sin
@@ -544,10 +594,14 @@ public enum ShaderSource {
         uint2 gid,
         uint outW,
         uint outH,
+        float edgeCoalesceBoost,
         constant ProcessUniforms& u
     ) {
-        float grainIntensity = u.grain0.x;
-        if (grainIntensity <= 1e-4f) return srgb;
+        float rawGrainIntensity = u.grain0.x;
+        if (rawGrainIntensity <= 1e-4f) return srgb;
+        float silverDiff = clamp(u.optics1.x, 0.0f, 1.0f);
+        // Compensate macroscopic print-grain RMS against downstream Yule-Nielsen paper micro-scatter
+        float grainIntensity = rawGrainIntensity * (1.0f + 0.22f * silverDiff) * edgeCoalesceBoost;
 
         float grainRoughness = u.grain0.z;
         float grainChroma = clamp(u.grain0.w, 0.0f, 1.0f);
@@ -571,7 +625,7 @@ public enum ShaderSource {
             int bandIdx = (bi == 0) ? k0 : k1;
             layerNoise += wBand * evalGrainBandLayerNoise(
                 gid, outW, outH, bandIdx, bandsPerOctave,
-                grainRoughness, grainChroma, hasChroma, multiLayer, u
+                grainRoughness, grainChroma, silverDiff, hasChroma, multiLayer, u
             );
         }
 
@@ -772,49 +826,39 @@ public enum ShaderSource {
             rgb = mix(rgb, edgeSoft, clamp(0.65f * lensChar * rEdge, 0.0f, 0.75f));
         }
 
-        // Always-on Three-Layer Mie-Scattering Emulsion Depth MTF (Blue sharp -> Green mid -> Red warm/soft)
-        // Automatically active whenever any film stock is selected (decoupled from grain toggle!)
-        if (lutMode > 0.5f && lutIntensity > 1e-4f) {
-            float grainSpread = (u.grain0.x > 1e-4f && u.grainPhysics.z > 0.5f) ? (1.0f + 0.30f * u.grain0.x) : 1.0f;
-            float2 mtfRadius = pxUnit * (0.85f * grainSpread);
-            float3 n1 = srcTex.sample(linearSampler, clamp(uvBase + float2( mtfRadius.x,  mtfRadius.y), 0.0f, 1.0f)).rgb;
-            float3 n2 = srcTex.sample(linearSampler, clamp(uvBase + float2(-mtfRadius.x,  mtfRadius.y), 0.0f, 1.0f)).rgb;
-            float3 n3 = srcTex.sample(linearSampler, clamp(uvBase + float2( mtfRadius.x, -mtfRadius.y), 0.0f, 1.0f)).rgb;
-            float3 n4 = srcTex.sample(linearSampler, clamp(uvBase + float2(-mtfRadius.x, -mtfRadius.y), 0.0f, 1.0f)).rgb;
-            float3 diagMean = (n1 + n2 + n3 + n4) * 0.25f;
-            float effInt = clamp(lutIntensity, 0.0f, 1.0f);
-            float3 layerMix = float3(0.40f, 0.25f, 0.13f) * effInt;
-            rgb = mix(rgb, diagMean, layerMix);
-        } else if (u.grain0.x > 1e-4f && u.grainPhysics.z > 0.5f) {
-            float2 mtfRadius = pxUnit * (0.70f * (0.5f + max(u.grain0.y, 0.25f) * 0.5f) * u.grain0.x);
-            float3 n1 = srcTex.sample(linearSampler, clamp(uvBase + float2( mtfRadius.x,  mtfRadius.y), 0.0f, 1.0f)).rgb;
-            float3 n2 = srcTex.sample(linearSampler, clamp(uvBase + float2(-mtfRadius.x,  mtfRadius.y), 0.0f, 1.0f)).rgb;
-            float3 n3 = srcTex.sample(linearSampler, clamp(uvBase + float2( mtfRadius.x, -mtfRadius.y), 0.0f, 1.0f)).rgb;
-            float3 n4 = srcTex.sample(linearSampler, clamp(uvBase + float2(-mtfRadius.x, -mtfRadius.y), 0.0f, 1.0f)).rgb;
-            float3 blurred = (rgb * 2.0f + n1 + n2 + n3 + n4) / 6.0f;
-            rgb = mix(rgb, blurred, u.grain0.x * 0.42f);
-        }
+        // Always-on Scene-Linear Three-Layer Mie-Scattering Emulsion Depth MTF (Blue sharp -> Green mid -> Red soft):
+        // Frame-anchored to 35mm virtual film pitch (`outLong / 2200`) and capped at a Nyquist-dense <=1.385-texel
+        // 9-tap isotropic bilinear ring (covering a 5x5 sensor neighborhood with zero skipped texels) to strip
+        // OLPF-less high-MP CMOS Bayer micro-aliasing in scene-linear photons prior to H&D curves & 3D LUTs.
+        float silverDiff = clamp(u.optics1.x, 0.0f, 1.0f);
+        bool hasFilmStock = (lutMode > 0.5f) && (lutIntensity > 1e-4f);
+        bool hasGrainMTF = (u.grain0.x > 1e-4f) && (u.grainPhysics.z > 0.5f);
+        if (hasFilmStock || silverDiff > 1e-4f || hasGrainMTF) {
+            float filmOutPx = float(max(outW, outH)) / 2200.0f;
+            float filmSrcTexels = filmOutPx * max(downsampleRatio, 1.0f);
+            float grainSpread = hasGrainMTF ? (1.0f + 0.25f * u.grain0.x) : 1.0f;
+            float diffSpread = 0.42f + 0.72f * silverDiff;
+            float mtfTexels = clamp(filmSrcTexels * diffSpread * grainSpread, 0.28f, 1.385f);
+            float2 mtfAx = float2(mtfTexels / srcW, mtfTexels / srcH);
+            float2 mtfDg = mtfAx * 0.75f;
 
-        // Positive Sharpness (isotropic 3x3 Gaussian USM with noise-floor threshold;
-        // negative sharpness / vintage de-sharpening runs as a cascaded separable Gaussian pass in RenderEngine)
-        float sharpness = u.optics1.x;
-        if (sharpness > 1e-4f) {
-            float2 o1 = pxUnit * 1.0f;
-            const float3 lumaW = float3(0.2126f, 0.7152f, 0.0722f);
-            float sLuma = dot(rgb, lumaW);
-            float c1 = dot(srcTex.sample(linearSampler, uvSrc + float2( o1.x,  0.0f)).rgb, lumaW);
-            float c2 = dot(srcTex.sample(linearSampler, uvSrc + float2(-o1.x,  0.0f)).rgb, lumaW);
-            float c3 = dot(srcTex.sample(linearSampler, uvSrc + float2( 0.0f,  o1.y)).rgb, lumaW);
-            float c4 = dot(srcTex.sample(linearSampler, uvSrc + float2( 0.0f, -o1.y)).rgb, lumaW);
-            float d1 = dot(srcTex.sample(linearSampler, uvSrc + float2( o1.x,  o1.y)).rgb, lumaW);
-            float d2 = dot(srcTex.sample(linearSampler, uvSrc + float2(-o1.x,  o1.y)).rgb, lumaW);
-            float d3 = dot(srcTex.sample(linearSampler, uvSrc + float2( o1.x, -o1.y)).rgb, lumaW);
-            float d4 = dot(srcTex.sample(linearSampler, uvSrc + float2(-o1.x, -o1.y)).rgb, lumaW);
-            float blurLuma = (4.0f * sLuma + 2.0f * (c1 + c2 + c3 + c4) + (d1 + d2 + d3 + d4)) / 16.0f;
-            float relDetail = (sLuma - blurLuma) / max(sLuma, 0.06f);
-            float gate = smoothstep(0.008f, 0.028f, abs(relDetail));
-            float detail = clamp(relDetail, -0.32f, 0.32f) * gate;
-            rgb *= max(0.0f, 1.0f + detail * sharpness * 1.05f);
+            float3 a1 = srcTex.sample(linearSampler, clamp(uvBase + float2( mtfAx.x,  0.0f), 0.0f, 1.0f)).rgb;
+            float3 a2 = srcTex.sample(linearSampler, clamp(uvBase + float2(-mtfAx.x,  0.0f), 0.0f, 1.0f)).rgb;
+            float3 a3 = srcTex.sample(linearSampler, clamp(uvBase + float2( 0.0f,  mtfAx.y), 0.0f, 1.0f)).rgb;
+            float3 a4 = srcTex.sample(linearSampler, clamp(uvBase + float2( 0.0f, -mtfAx.y), 0.0f, 1.0f)).rgb;
+            float3 d1 = srcTex.sample(linearSampler, clamp(uvBase + float2( mtfDg.x,  mtfDg.y), 0.0f, 1.0f)).rgb;
+            float3 d2 = srcTex.sample(linearSampler, clamp(uvBase + float2(-mtfDg.x,  mtfDg.y), 0.0f, 1.0f)).rgb;
+            float3 d3 = srcTex.sample(linearSampler, clamp(uvBase + float2( mtfDg.x, -mtfDg.y), 0.0f, 1.0f)).rgb;
+            float3 d4 = srcTex.sample(linearSampler, clamp(uvBase + float2(-mtfDg.x, -mtfDg.y), 0.0f, 1.0f)).rgb;
+            float3 isoBlur = (4.0f * rgb + 2.0f * (a1 + a2 + a3 + a4) + (d1 + d2 + d3 + d4)) * (1.0f / 16.0f);
+
+            float stockDrive = hasFilmStock ? clamp(lutIntensity, 0.0f, 1.0f) : 0.0f;
+            float grainDrive = hasGrainMTF ? (u.grain0.x * 0.45f) : 0.0f;
+            float effDrive = clamp(max(max(stockDrive, silverDiff), grainDrive), 0.0f, 1.0f);
+            float3 baseLayerMix = isBWLUT ? float3(0.28f) : float3(0.44f, 0.28f, 0.15f);
+            float3 diffLayerMix = isBWLUT ? float3(0.68f) : float3(0.82f, 0.64f, 0.46f);
+            float3 layerMix = mix(baseLayerMix, diffLayerMix, silverDiff) * effDrive;
+            rgb = mix(rgb, isoBlur, layerMix);
         }
 
         // 2. Linear-Light Basic Adjustments
@@ -1181,9 +1225,9 @@ public enum ShaderSource {
         }
 
         // 5. Inline Silver Halide Grain when no optical post-passes follow
-        // (when De-sharpen / Clarity / Black Mist / Halation are active, grain runs post-optics via film_grain_apply)
+        // (when ScannerTone / Black Mist / Halation / Silver Diffusion are active, grain runs post-optics via film_grain_apply)
         if (u.optics0.z > 0.5f) {
-            srgb = applySilverHalideGrain(srgb, gid, outW, outH, u);
+            srgb = applySilverHalideGrain(srgb, gid, outW, outH, 1.0f, u);
         }
 
         float outAlpha = (u.film0.z > 0.5f) ? hdrPeak : 1.0f;
@@ -1191,7 +1235,7 @@ public enum ShaderSource {
     }
 
     kernel void film_grain_apply(
-        texture2d<float, access::read> baseTex [[texture(0)]],
+        texture2d<float, access::sample> baseTex [[texture(0)]],
         texture2d<float, access::write> dstTex [[texture(1)]],
         constant ProcessUniforms& u [[buffer(0)]],
         uint2 gid [[thread_position_in_grid]]
@@ -1203,9 +1247,189 @@ public enum ShaderSource {
         uint2 px = uint2(gid.x, gid.y + yStart);
         if (px.x >= outW || px.y >= yEnd) return;
 
-        float3 srgb = baseTex.read(px).rgb;
-        srgb = applySilverHalideGrain(srgb, px, outW, outH, u);
+        constexpr sampler linearSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+        float2 invOut = float2(1.0f / float(outW), 1.0f / float(outH));
+        float2 uvCenter = (float2(px) + 0.5f) * invOut;
+        float3 centerRGB = baseTex.read(px).rgb;
+        float3 srgb = centerRGB;
+        float edgeBoost = 1.0f;
+
+        // Stage 2 (Newson, Delon & Galerne 2017): Stochastic Boolean Grain-Edge Coalescence
+        float silverDiff = clamp(u.optics1.x, 0.0f, 1.0f);
+        if (silverDiff > 1e-4f && u.grain0.x > 1e-4f) {
+            float2 dispPx = evalGrainEdgeDisplacementPx(px, outW, outH, u.grain0.y, u.grain0.x, silverDiff, u);
+            float2 uvSample = clamp(uvCenter + dispPx * invOut, 0.0f, 1.0f);
+            srgb = baseTex.sample(linearSampler, uvSample).rgb;
+            float edgeDelta = length(clamp(srgb, 0.0f, 1.0f) - clamp(centerRGB, 0.0f, 1.0f));
+            edgeBoost = 1.0f + (0.42f * silverDiff) * smoothstep(0.008f, 0.14f, edgeDelta);
+        }
+
+        srgb = applySilverHalideGrain(srgb, px, outW, outH, edgeBoost, u);
         dstTex.write(float4(srgb, 1.0f), px);
+    }
+
+    // MARK: - Three-Stage Silver Diffusion (Frieser Emulsion PSF & Yule-Nielsen Paper Scatter)
+
+    kernel void silver_skirt_prepare(
+        texture2d<float, access::sample> srcTex [[texture(0)]],
+        texture2d<float, access::write> dstTex [[texture(1)]],
+        constant float4& params [[buffer(0)]], // x: w, y: h, z: 0, w: 0
+        uint2 gid [[thread_position_in_grid]]
+    ) {
+        uint w = uint(params.x);
+        uint h = uint(params.y);
+        if (gid.x >= w || gid.y >= h) return;
+
+        constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+        float ratio = max(float(srcTex.get_width()) / float(w), float(srcTex.get_height()) / float(h));
+        int gridN = clamp(int(ceil(ratio * 0.5f)), 1, 8);
+        float2 cellSize = float2(1.0f / float(w), 1.0f / float(h));
+        float2 uvBase = float2(gid) * cellSize;
+
+        float3 sumLin = float3(0.0f);
+        for (int sy = 0; sy < gridN; sy++) {
+            float v = uvBase.y + ((float(sy) + 0.5f) / float(gridN)) * cellSize.y;
+            for (int sx = 0; sx < gridN; sx++) {
+                float uCoord = uvBase.x + ((float(sx) + 0.5f) / float(gridN)) * cellSize.x;
+                float3 posSRGB = clamp(srcTex.sample(s, float2(uCoord, v)).rgb, 0.0f, 1.25f);
+                sumLin += srgbToLinear(posSRGB);
+            }
+        }
+        dstTex.write(float4(sumLin / float(gridN * gridN), 1.0f), gid);
+    }
+
+    kernel void silver_core_blur(
+        texture2d<float, access::sample> srcTex [[texture(0)]],
+        texture2d<float, access::write> dstTex [[texture(1)]],
+        constant float4& params [[buffer(0)]], // x: dirX, y: dirY, z: decodeSRGBToLinear (1 on first pass, 0 thereafter), w: 0
+        uint2 gid [[thread_position_in_grid]]
+    ) {
+        uint w = dstTex.get_width();
+        uint h = dstTex.get_height();
+        if (gid.x >= w || gid.y >= h) return;
+
+        constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+        float2 texel = float2(1.0f / float(w), 1.0f / float(h));
+        float2 dir = params.xy * texel;
+        float2 uv = (float2(gid) + 0.5f) * texel;
+        bool decodeSRGB = params.z > 0.5f;
+
+        const float weights[5] = { 0.22702703f, 0.19459459f, 0.12162162f, 0.05405405f, 0.01621622f };
+        float3 c0 = srcTex.sample(s, uv).rgb;
+        if (decodeSRGB) c0 = srgbToLinear(clamp(c0, 0.0f, 1.25f));
+        float3 sum = c0 * weights[0];
+        for (int i = 1; i < 5; i++) {
+            float2 off = dir * float(i);
+            float3 cp = srcTex.sample(s, uv + off).rgb;
+            float3 cm = srcTex.sample(s, uv - off).rgb;
+            if (decodeSRGB) {
+                cp = srgbToLinear(clamp(cp, 0.0f, 1.25f));
+                cm = srgbToLinear(clamp(cm, 0.0f, 1.25f));
+            }
+            sum += (cp + cm) * weights[i];
+        }
+        dstTex.write(float4(sum, 1.0f), gid);
+    }
+
+    kernel void silver_frieser_composite(
+        texture2d<float, access::read> baseTex [[texture(0)]],
+        texture2d<float, access::read> coreLinTex [[texture(1)]],
+        texture2d<float, access::sample> skirtMidLinTex [[texture(2)]],
+        texture2d<float, access::sample> skirtWideLinTex [[texture(3)]],
+        texture2d<float, access::write> dstTex [[texture(4)]],
+        constant float4& params [[buffer(0)]], // x: silverDiffusion (0..1), y: isBW (0/1), z: preserveAlpha (0/1), w: 0
+        uint2 gid [[thread_position_in_grid]]
+    ) {
+        uint w = dstTex.get_width();
+        uint h = dstTex.get_height();
+        if (gid.x >= w || gid.y >= h) return;
+
+        constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+        float2 uv = (float2(gid) + 0.5f) / float2(float(w), float(h));
+
+        float4 rawBase4 = baseTex.read(gid);
+        float3 gamutNegSRGB = min(rawBase4.rgb, float3(0.0f));
+        float3 coreLin = max(coreLinTex.read(gid).rgb, float3(0.0f));
+        float3 skirt1Lin = max(skirtMidLinTex.sample(s, uv).rgb, float3(0.0f));
+        float3 skirt2Lin = max(skirtWideLinTex.sample(s, uv).rgb, float3(0.0f));
+
+        float diff = clamp(params.x, 0.0f, 1.0f);
+        bool isBW = params.y > 0.5f;
+        // Frieser (1955/1960) Dual-Component Emulsion & Enlarger Turbidity PSF:
+        // Convex linear-irradiance mixture (w0 + w1 + w2 == 1, all >= 0) guarantees exact 0.000000 error on
+        // uniform patches and strict step-edge / ramp monotonicity with zero ringing or solarization.
+        float3 layerScale = isBW ? float3(1.0f) : float3(1.12f, 1.00f, 0.86f);
+        float3 w1 = clamp((0.15f * diff + 0.07f * diff * diff) * layerScale, 0.0f, 0.32f);
+        float3 w2 = clamp((0.05f * diff + 0.09f * diff * diff) * layerScale, 0.0f, 0.22f);
+        float3 w0 = float3(1.0f) - w1 - w2;
+
+        float3 frieserLin = w0 * coreLin + w1 * skirt1Lin + w2 * skirt2Lin;
+        if (isBW) {
+            float bwY = dot(frieserLin, float3(0.2126f, 0.7152f, 0.0722f));
+            frieserLin = float3(clamp(bwY, 0.0f, 1.0f));
+        }
+
+        float3 outSRGB = linearToSRGB(frieserLin) + (isBW ? float3(0.0f) : gamutNegSRGB * (1.0f - 0.35f * diff));
+        outSRGB = isBW ? clamp(outSRGB, 0.0f, 1.0f) : clamp(outSRGB, -0.5f, 1.25f);
+        float outA = (params.z > 0.5f) ? rawBase4.a : 1.0f;
+        dstTex.write(float4(outSRGB, outA), gid);
+    }
+
+    kernel void paper_diffusion_apply(
+        texture2d<float, access::sample> srcTex [[texture(0)]],
+        texture2d<float, access::write> dstTex [[texture(1)]],
+        constant float4& params [[buffer(0)]], // x: silverDiffusion, y: isBW (0/1), z: yStart, w: yEnd (0 = full)
+        uint2 gid [[thread_position_in_grid]]
+    ) {
+        uint outW = dstTex.get_width();
+        uint outH = dstTex.get_height();
+        uint yStart = uint(max(0.0f, round(params.z)));
+        uint yEnd = (params.w > 0.5f) ? min(outH, uint(round(params.w))) : outH;
+        uint2 px = uint2(gid.x, gid.y + yStart);
+        if (px.x >= outW || px.y >= yEnd) return;
+
+        constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+        float2 texel = float2(1.0f / float(outW), 1.0f / float(outH));
+        float2 uv = (float2(px) + 0.5f) * texel;
+
+        float diff = clamp(params.x, 0.0f, 1.0f);
+        bool isBW = params.y > 0.5f;
+        float filmPx = float(max(outW, outH)) / 2200.0f;
+        float rPx = clamp(filmPx * (0.20f + 0.48f * diff), 0.25f, 1.385f);
+        float2 ax = texel * rPx;
+        float2 dg = ax * 0.75f;
+
+        float3 c0 = srcTex.sample(s, uv).rgb;
+        float3 lin0 = srgbToLinear(c0);
+        float3 neg0 = min(lin0, float3(0.0f));
+        float3 pos0 = max(lin0, float3(0.0f));
+
+        // Stage 3 (Yule & Nielsen 1951; Rogers 1997): Photographic paper bulk scattering & optical dot gain
+        const float invN = 0.6666667f;
+        const float nExp = 1.50f;
+        float3 y0 = pow(pos0, float3(invN));
+
+        float3 yAx = pow(max(srgbToLinear(srcTex.sample(s, uv + float2( ax.x,  0.0f)).rgb), float3(0.0f)), float3(invN))
+                   + pow(max(srgbToLinear(srcTex.sample(s, uv + float2(-ax.x,  0.0f)).rgb), float3(0.0f)), float3(invN))
+                   + pow(max(srgbToLinear(srcTex.sample(s, uv + float2( 0.0f,  ax.y)).rgb), float3(0.0f)), float3(invN))
+                   + pow(max(srgbToLinear(srcTex.sample(s, uv + float2( 0.0f, -ax.y)).rgb), float3(0.0f)), float3(invN));
+        float3 yDg = pow(max(srgbToLinear(srcTex.sample(s, uv + float2( dg.x,  dg.y)).rgb), float3(0.0f)), float3(invN))
+                   + pow(max(srgbToLinear(srcTex.sample(s, uv + float2(-dg.x,  dg.y)).rgb), float3(0.0f)), float3(invN))
+                   + pow(max(srgbToLinear(srcTex.sample(s, uv + float2( dg.x, -dg.y)).rgb), float3(0.0f)), float3(invN))
+                   + pow(max(srgbToLinear(srcTex.sample(s, uv + float2(-dg.x, -dg.y)).rgb), float3(0.0f)), float3(invN));
+
+        float3 yBlur = (4.0f * y0 + 2.0f * yAx + yDg) * (1.0f / 16.0f);
+        float beta = 0.48f * pow(diff, 0.85f);
+        float3 yMix = mix(y0, yBlur, beta);
+        float3 outLin = pow(max(yMix, float3(0.0f)), float3(nExp)) + (isBW ? float3(0.0f) : neg0);
+
+        if (isBW) {
+            float bwY = dot(outLin, float3(0.2126f, 0.7152f, 0.0722f));
+            outLin = float3(clamp(bwY, 0.0f, 1.0f));
+        }
+        float3 outSRGB = linearToSRGB(outLin);
+        outSRGB = isBW ? clamp(outSRGB, 0.0f, 1.0f) : clamp(outSRGB, -0.5f, 1.25f);
+        dstTex.write(float4(outSRGB, 1.0f), px);
     }
 
     // MARK: - Film Halation Compute Kernels
@@ -1288,7 +1512,7 @@ public enum ShaderSource {
         float2 dir = params.xy * texel;
         float2 uv = (float2(gid) + 0.5f) * texel;
 
-        const float weights[5] = { 0.227027f, 0.1945946f, 0.1216216f, 0.054054f, 0.016216f };
+        const float weights[5] = { 0.22702703f, 0.19459459f, 0.12162162f, 0.05405405f, 0.01621622f };
         float4 sum = srcTex.sample(s, uv) * weights[0];
         for (int i = 1; i < 5; i++) {
             float2 off = dir * float(i);
@@ -1434,73 +1658,11 @@ public enum ShaderSource {
         abTex.write(float4(a, b, aP, bP), gid);
     }
 
-    kernel void clarity_soft_prepare(
-        texture2d<float, access::sample> srcTex [[texture(0)]],
-        texture2d<float, access::write> dstTex [[texture(1)]],
-        constant float4& params [[buffer(0)]], // x: w, y: h
-        uint2 gid [[thread_position_in_grid]]
-    ) {
-        uint w = uint(params.x);
-        uint h = uint(params.y);
-        if (gid.x >= w || gid.y >= h) return;
-
-        constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
-        float ratio = max(float(srcTex.get_width()) / float(w), float(srcTex.get_height()) / float(h));
-        int gridN = clamp(int(ceil(ratio * 0.5f)), 1, 8);
-        float2 cellSize = float2(1.0f / float(w), 1.0f / float(h));
-        float2 uvBase = float2(gid) * cellSize;
-
-        float3 sumRGB = float3(0.0f);
-        float sumSqMean = 0.0f;
-        for (int sy = 0; sy < gridN; sy++) {
-            float v = uvBase.y + ((float(sy) + 0.5f) / float(gridN)) * cellSize.y;
-            for (int sx = 0; sx < gridN; sx++) {
-                float uCoord = uvBase.x + ((float(sx) + 0.5f) / float(gridN)) * cellSize.x;
-                float3 rgb = clamp(srcTex.sample(s, float2(uCoord, v)).rgb, 0.0f, 1.0f);
-                sumRGB += rgb;
-                sumSqMean += dot(rgb, rgb) * (1.0f / 3.0f);
-            }
-        }
-        float invCount = 1.0f / float(gridN * gridN);
-        dstTex.write(float4(sumRGB * invCount, sumSqMean * invCount), gid);
-    }
-
-    kernel void clarity_soft_ab(
-        texture2d<float, access::read> statsTex [[texture(0)]],
-        texture2d<float, access::write> abTex [[texture(1)]],
-        constant float4& params [[buffer(0)]], // x: eps, y: w, z: h, w: order (<=1.25 -> 1st-order, else 1.5-order)
-        uint2 gid [[thread_position_in_grid]]
-    ) {
-        uint w = uint(params.y);
-        uint h = uint(params.z);
-        if (gid.x >= w || gid.y >= h) return;
-
-        float4 st = statsTex.read(gid);
-        float3 muRGB = clamp(st.rgb, 0.0f, 1.0f);
-        // Isotropic RGB color variance: equals exact var(I) on neutral gray and also detects iso-luminant chromatic edges
-        float varC = max(0.0f, st.w - dot(muRGB, muRGB) * (1.0f / 3.0f));
-        float eps = max(params.x, 1e-5f);
-        float a;
-        if (params.w <= 1.25f) {
-            // Smooth 1st-order edge-preserving guided-filter weight (fine-medium optical scale)
-            a = varC / (varC + eps);
-        } else {
-            // Smooth 1.5-order edge-preserving guided-filter weight (mid atmospheric scale; zero pow(), strictly >= 0)
-            float v15 = varC * sqrt(varC);
-            float e15 = eps * sqrt(eps);
-            a = v15 / (v15 + e15);
-        }
-        float3 bRGB = (1.0f - a) * muRGB;
-        abTex.write(float4(bRGB, a), gid);
-    }
-
     kernel void clarity_composite(
         texture2d<float, access::sample> baseTex [[texture(0)]],
         texture2d<float, access::sample> abTex [[texture(1)]],
         texture2d<float, access::write> dstTex [[texture(2)]],
-        texture2d<float, access::sample> softABTex [[texture(3)]],
-        texture2d<float, access::sample> softFineABTex [[texture(4)]],
-        constant float4& params [[buffer(0)]], // x: clarity (-1..1), y: outW, z: outH, w: scannerTone (0..1)
+        constant float4& params [[buffer(0)]], // x: 0 (reserved), y: outW, z: outH, w: scannerTone (0..1)
         uint2 gid [[thread_position_in_grid]]
     ) {
         uint w = uint(params.y);
@@ -1514,57 +1676,8 @@ public enum ShaderSource {
         float4 rawBase4 = baseTex.sample(s, uv);
         float3 rawBaseRGB = rawBase4.rgb;
         float3 baseRGB = clamp(rawBaseRGB, 0.0f, 1.0f);
-        float3 gamutDelta = rawBaseRGB - baseRGB;
-        const float3 lumaW = float3(0.2126f, 0.7152f, 0.0722f);
-        float I = dot(baseRGB, lumaW);
-
-        float clarity = params.x;
         float scannerTone = clamp(params.w, 0.0f, 1.0f);
-
-        float3 outRGB = baseRGB;
-        if (clarity > 1e-4f) {
-            // Positive clarity: band-pass out sensor micro-noise (resolution-normalized) while punching mid-frequency texture
-            float4 ab = abTex.sample(s, uv);
-            float midMask = smoothstep(0.02f, 0.14f, I) * (1.0f - smoothstep(0.86f, 0.99f, I));
-            float resNorm = clamp(max(float(w), float(h)) / 2048.0f, 1.0f, 2.5f);
-            float2 off = texel * (0.75f * resNorm);
-            float n1 = dot(clamp(baseTex.sample(s, uv + float2( off.x,  off.y)).rgb, 0.0f, 1.0f), lumaW);
-            float n2 = dot(clamp(baseTex.sample(s, uv + float2(-off.x,  off.y)).rgb, 0.0f, 1.0f), lumaW);
-            float n3 = dot(clamp(baseTex.sample(s, uv + float2( off.x, -off.y)).rgb, 0.0f, 1.0f), lumaW);
-            float n4 = dot(clamp(baseTex.sample(s, uv + float2(-off.x, -off.y)).rgb, 0.0f, 1.0f), lumaW);
-            float ISmooth = (I * 2.0f + n1 + n2 + n3 + n4) / 6.0f;
-
-            float baseLuma = clamp(ab.x * ISmooth + ab.y, 0.0f, 1.0f);
-            float midDetail = ISmooth - baseLuma;
-            float detailGate = smoothstep(0.0015f, 0.008f, abs(midDetail));
-            float lumaDelta = clamp(midDetail * clarity * midMask * detailGate * 1.65f, -0.40f, 0.40f);
-
-            float newLuma = clamp(I + lumaDelta, 0.0f, 1.0f);
-            if (I > 0.02f) {
-                float ratio = clamp(newLuma / I, 0.30f, 2.20f);
-                outRGB = mix(baseRGB + float3(newLuma - I), baseRGB * ratio, 0.65f);
-            } else {
-                outRGB = baseRGB + float3(newLuma - I);
-            }
-        } else if (clarity < -1e-4f) {
-            // Negative clarity: 2-scale full-RGB edge-preserving guided optical softening (fine-medium 1st-order +
-            // mid atmospheric 1.5-order) with spatially uniform convex RGB blend. Eliminates rainbow chroma
-            // amplification, white-ring solarization halos, 72px sky blotches, and sharp-snow/mush-cloud split.
-            float4 softMid = softABTex.sample(s, uv);
-            float4 softFine = softFineABTex.sample(s, uv);
-            float aMid = clamp(softMid.a, 0.0f, 1.0f);
-            float aFine = clamp(softFine.a, 0.0f, 1.0f);
-            float3 qMid = clamp(aMid * baseRGB + softMid.rgb, 0.0f, 1.0f);
-            float3 qFine = clamp(aFine * baseRGB + softFine.rgb, 0.0f, 1.0f);
-            float t = clamp(-clarity, 0.0f, 1.0f);
-            float wFine = t * 0.56f;
-            float wMid = t * 0.30f;
-            outRGB = baseRGB * (1.0f - wFine - wMid) + qFine * wFine + qMid * wMid;
-            float effKeep = (1.0f - wFine - wMid) + wFine * aFine + wMid * aMid;
-            gamutDelta *= effKeep;
-        }
-
-        float3 finalSRGB = outRGB + gamutDelta;
+        float3 finalSRGB = rawBaseRGB;
 
         // Frontier / Noritsu Lab Scanner Low-Frequency Shadow Latitude Support (zero halo, strictly monotonic):
         // Driven by the dedicated peak-channel 2nd-order guided-filter envelope `envPeak` (ab.zw) with a

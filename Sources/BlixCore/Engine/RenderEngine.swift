@@ -223,9 +223,11 @@ public final class RenderEngine: @unchecked Sendable {
     public let highlightPreparePipeline: MTLComputePipelineState
     public let clarityPreparePipeline: MTLComputePipelineState
     public let clarityABPipeline: MTLComputePipelineState
-    public let claritySoftPreparePipeline: MTLComputePipelineState
-    public let claritySoftABPipeline: MTLComputePipelineState
     public let clarityCompositePipeline: MTLComputePipelineState
+    public let silverSkirtPreparePipeline: MTLComputePipelineState
+    public let silverCoreBlurPipeline: MTLComputePipelineState
+    public let silverFrieserCompositePipeline: MTLComputePipelineState
+    public let paperDiffusionPipeline: MTLComputePipelineState
     public let filmGrainPipeline: MTLComputePipelineState
     public let blindDevelopPipeline: MTLComputePipelineState
     public let lightLeakRenderPipeline: MTLComputePipelineState
@@ -305,9 +307,11 @@ public final class RenderEngine: @unchecked Sendable {
               let hiPrepFn = library.makeFunction(name: "highlight_prepare"),
               let clarPrepFn = library.makeFunction(name: "clarity_prepare"),
               let clarABFn = library.makeFunction(name: "clarity_ab"),
-              let clarSoftPrepFn = library.makeFunction(name: "clarity_soft_prepare"),
-              let clarSoftABFn = library.makeFunction(name: "clarity_soft_ab"),
               let clarCompFn = library.makeFunction(name: "clarity_composite"),
+              let silverSkirtPrepFn = library.makeFunction(name: "silver_skirt_prepare"),
+              let silverCoreBlurFn = library.makeFunction(name: "silver_core_blur"),
+              let silverFrieserCompFn = library.makeFunction(name: "silver_frieser_composite"),
+              let paperDiffFn = library.makeFunction(name: "paper_diffusion_apply"),
               let grainFn = library.makeFunction(name: "film_grain_apply"),
               let blindFn = library.makeFunction(name: "blind_develop_apply"),
               let leakRenderFn = library.makeFunction(name: "light_leak_render"),
@@ -324,9 +328,11 @@ public final class RenderEngine: @unchecked Sendable {
             self.highlightPreparePipeline = try device.makeComputePipelineState(function: hiPrepFn)
             self.clarityPreparePipeline = try device.makeComputePipelineState(function: clarPrepFn)
             self.clarityABPipeline = try device.makeComputePipelineState(function: clarABFn)
-            self.claritySoftPreparePipeline = try device.makeComputePipelineState(function: clarSoftPrepFn)
-            self.claritySoftABPipeline = try device.makeComputePipelineState(function: clarSoftABFn)
             self.clarityCompositePipeline = try device.makeComputePipelineState(function: clarCompFn)
+            self.silverSkirtPreparePipeline = try device.makeComputePipelineState(function: silverSkirtPrepFn)
+            self.silverCoreBlurPipeline = try device.makeComputePipelineState(function: silverCoreBlurFn)
+            self.silverFrieserCompositePipeline = try device.makeComputePipelineState(function: silverFrieserCompFn)
+            self.paperDiffusionPipeline = try device.makeComputePipelineState(function: paperDiffFn)
             self.filmGrainPipeline = try device.makeComputePipelineState(function: grainFn)
             self.blindDevelopPipeline = try device.makeComputePipelineState(function: blindFn)
             self.lightLeakRenderPipeline = try device.makeComputePipelineState(function: leakRenderFn)
@@ -747,7 +753,7 @@ public final class RenderEngine: @unchecked Sendable {
             )
 
             let glowDims = Self.computeGlowDimensions(dims: dims)
-            let needsSoftFine = params.clarity < -0.001
+            let needsSoftFine = params.silverDiffusion > 0.001
             let softFineDims = needsSoftFine
                 ? Self.computeFineSoftDimensions(dims: dims)
                 : (w: 1, h: 1)
@@ -1285,11 +1291,13 @@ public final class RenderEngine: @unchecked Sendable {
         let lutModeFlag: Float = (lut == nil) ? 0.0 : (isBWStock ? 2.0 : 1.0)
         let stockExposureEV: Float = (lut == nil) ? 0.0 : ((selectedStock?.exposureBiasEV ?? 0.0) * effectiveLUTIntensity)
         let halationActive = params.halation.intensity > 0.001
-        let clarityOrScannerActive = (abs(params.clarity) > 0.001) || (params.scannerTone > 0.001)
-        let hasOpticalPostPasses = (params.sharpness < -0.001)
-            || clarityOrScannerActive
+        let scannerToneActive = params.scannerTone > 0.001
+        let silverDiffusionActive = params.silverDiffusion > 0.001
+        let paperDiffusionActive = params.silverDiffusion > 0.015
+        let hasOpticalPostPasses = scannerToneActive
             || (params.mist > 0.001)
             || halationActive
+            || silverDiffusionActive
         let grainActive = (params.grain.profile != .none) && (params.grain.intensity > 0.0001)
         let inlineGrainFlag: Float = (grainActive && !hasOpticalPostPasses && !splitStages) ? 1.0 : 0.0
         let grainSeedFloat: Float = grainSeed == 0 ? 0.0 : Float(grainSeed % 16_777_215) + 1.0
@@ -1381,7 +1389,7 @@ public final class RenderEngine: @unchecked Sendable {
                 LightLeakEngine.emulsionKnee
             ),
             optics1: SIMD4<Float>(
-                params.sharpness,
+                max(0.0, min(1.0, params.silverDiffusion)),
                 (blindRecipe?.lightLeak.isActive == true) ? 1.0 : 0.0,
                 LightLeakEngine.fieldMargin,
                 Float((blindRecipe?.seed ?? 0) % 65521) + 1.0
@@ -1541,15 +1549,16 @@ public final class RenderEngine: @unchecked Sendable {
         }
 
         enum PostPass {
-            case desharpen, clarity, mist, halation, grain, blind
+            case scannerTone, mist, halation, silverDiffusion, grain, paperDiffusion, blind
         }
 
         var activePasses: [PostPass] = []
-        if params.sharpness < -0.001 { activePasses.append(.desharpen) }
-        if clarityOrScannerActive { activePasses.append(.clarity) }
+        if scannerToneActive { activePasses.append(.scannerTone) }
         if params.mist > 0.001 { activePasses.append(.mist) }
-        if params.halation.intensity > 0.001 { activePasses.append(.halation) }
+        if halationActive { activePasses.append(.halation) }
+        if silverDiffusionActive { activePasses.append(.silverDiffusion) }
         if grainActive && (hasOpticalPostPasses || splitStages) { activePasses.append(.grain) }
+        if paperDiffusionActive { activePasses.append(.paperDiffusion) }
         if let r = blindRecipe,
            (r.unevenStrength > 0.001 || r.dustCount > 0 || r.fiberCount > 0 || r.scratchCount > 0 || r.remjetStrength > 0.001) {
             activePasses.append(.blind)
@@ -1586,20 +1595,95 @@ public final class RenderEngine: @unchecked Sendable {
             let isLast = (idx == activePasses.count - 1)
             let target: MTLTexture = isLast ? dstTexture : try workTexProvider((idx + 1) % 2)
 
-            if splitStages, idx > 0, (pass == .grain || pass == .blind), let makeNext = nextStageEncoder {
+            if splitStages, idx > 0, (pass == .silverDiffusion || pass == .grain || pass == .paperDiffusion || pass == .blind), let makeNext = nextStageEncoder {
                 encoder = try makeNext()
             }
 
             switch pass {
-            case .desharpen:
-                let t = max(0.0, min(1.0, -params.sharpness))
-                let resScale = Float(max(dims.width, dims.height)) / 2048.0
-                let targetSigma = max(0.35, resScale * t * 1.65)
+            case .scannerTone:
+                let clarW = glowDims.w
+                let clarH = glowDims.h
+                let clarA = try glowTexProvider(0, clarW, clarH)
+                let clarB = try glowTexProvider(1, clarW, clarH)
+
+                let prepDispatch = Self.dispatchSizes(for: clarityPreparePipeline, width: clarW, height: clarH)
+                var prepParams = SIMD4<Float>(Float(clarW), Float(clarH), 0, 0)
+                encoder.setComputePipelineState(clarityPreparePipeline)
+                encoder.setTexture(currentInput, index: 0)
+                encoder.setTexture(clarA, index: 1)
+                encoder.setBytes(&prepParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+                encoder.dispatchThreadgroups(prepDispatch.groups, threadsPerThreadgroup: prepDispatch.threadsPerGroup)
+
+                runBlurPasses(texA: clarA, texB: clarB, width: clarW, height: clarH, radii: [1.4, 2.8])
+
+                let abDispatch = Self.dispatchSizes(for: clarityABPipeline, width: clarW, height: clarH)
+                var abParams = SIMD4<Float>(0.0055, Float(clarW), Float(clarH), 0)
+                encoder.setComputePipelineState(clarityABPipeline)
+                encoder.setTexture(clarA, index: 0)
+                encoder.setTexture(clarB, index: 1)
+                encoder.setBytes(&abParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+                encoder.dispatchThreadgroups(abDispatch.groups, threadsPerThreadgroup: abDispatch.threadsPerGroup)
+
+                runBlurPasses(texA: clarB, texB: clarA, width: clarW, height: clarH, radii: [1.4, 2.8])
+
+                let compDispatch = Self.dispatchSizes(for: clarityCompositePipeline, width: dims.width, height: dims.height)
+                let effectiveScannerTone = max(0.0, min(1.0, params.scannerTone))
+                var compParams = SIMD4<Float>(0, Float(dims.width), Float(dims.height), effectiveScannerTone)
+                encoder.setComputePipelineState(clarityCompositePipeline)
+                encoder.setTexture(currentInput, index: 0)
+                encoder.setTexture(clarB, index: 1)
+                encoder.setTexture(target, index: 2)
+                encoder.setBytes(&compParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+                encoder.dispatchThreadgroups(compDispatch.groups, threadsPerThreadgroup: compDispatch.threadsPerGroup)
+
+            case .silverDiffusion:
+                let s = max(0.0, min(1.0, params.silverDiffusion))
+                let outLong = Float(max(dims.width, dims.height))
+                let filmPx = outLong / 2200.0
+
+                // 1) Dual-scale linear-light Frieser exponential turbidity skirts (anchored to 35mm virtual film units)
+                let fineDims = Self.computeFineSoftDimensions(dims: dims)
+                let fineW = fineDims.w, fineH = fineDims.h
+                let fineA = try softFineTexProvider(0, fineW, fineH)
+                let fineB = try softFineTexProvider(1, fineW, fineH)
+
+                let finePrepDispatch = Self.dispatchSizes(for: silverSkirtPreparePipeline, width: fineW, height: fineH)
+                var finePrepParams = SIMD4<Float>(Float(fineW), Float(fineH), 0, 0)
+                encoder.setComputePipelineState(silverSkirtPreparePipeline)
+                encoder.setTexture(currentInput, index: 0)
+                encoder.setTexture(fineA, index: 1)
+                encoder.setBytes(&finePrepParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+                encoder.dispatchThreadgroups(finePrepDispatch.groups, threadsPerThreadgroup: finePrepDispatch.threadsPerGroup)
+
+                let fineFilmPx = Float(max(fineW, fineH)) / 2200.0
+                let rMid1 = min(2.40, max(0.08, fineFilmPx * (1.20 + 2.40 * s)))
+                let rMid2 = min(4.80, max(0.14, fineFilmPx * (2.40 + 4.80 * s)))
+                runBlurPasses(texA: fineA, texB: fineB, width: fineW, height: fineH, radii: [rMid1, rMid2])
+
+                let wideW = glowDims.w, wideH = glowDims.h
+                let wideA = try glowTexProvider(0, wideW, wideH)
+                let wideB = try glowTexProvider(1, wideW, wideH)
+
+                let widePrepDispatch = Self.dispatchSizes(for: silverSkirtPreparePipeline, width: wideW, height: wideH)
+                var widePrepParams = SIMD4<Float>(Float(wideW), Float(wideH), 0, 0)
+                encoder.setComputePipelineState(silverSkirtPreparePipeline)
+                encoder.setTexture(currentInput, index: 0)
+                encoder.setTexture(wideA, index: 1)
+                encoder.setBytes(&widePrepParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+                encoder.dispatchThreadgroups(widePrepDispatch.groups, threadsPerThreadgroup: widePrepDispatch.threadsPerGroup)
+
+                let wideFilmPx = Float(max(wideW, wideH)) / 2200.0
+                let rWide1 = min(2.80, max(0.12, wideFilmPx * (3.20 + 6.40 * s)))
+                let rWide2 = min(5.60, max(0.20, wideFilmPx * (6.40 + 12.80 * s)))
+                runBlurPasses(texA: wideA, texB: wideB, width: wideW, height: wideH, radii: [rWide1, rWide2])
+
+                // 2) Full-res Nyquist-safe cascaded separable linear-light optical core
+                let targetSigma = filmPx * (1.55 * s + 2.65 * s * s)
                 let passUnitSigma: Float = 1.45
                 var remainingVar = targetSigma * targetSigma
                 var radii: [Float] = []
                 var maxStep: Float = 1.05
-                while remainingVar > 0.04 && radii.count < 4 {
+                while remainingVar > 0.002 && radii.count < 5 {
                     let idealR = sqrt(remainingVar) / passUnitSigma
                     let r = min(idealR, maxStep)
                     radii.append(r)
@@ -1607,136 +1691,42 @@ public final class RenderEngine: @unchecked Sendable {
                     remainingVar -= passSigma * passSigma
                     maxStep *= 2.0
                 }
-                let midTex: MTLTexture = (target === dstTexture) ? try workTexProvider(1) : dstTexture
-                let blurDispatch = Self.dispatchSizes(for: halationBlurPipeline, width: dims.width, height: dims.height)
-                encoder.setComputePipelineState(halationBlurPipeline)
+                if radii.isEmpty {
+                    radii.append(max(0.02, targetSigma / passUnitSigma))
+                }
+
+                let work0Ref = try workTexProvider(0)
+                let midTex: MTLTexture = (target === dstTexture)
+                    ? ((currentInput === work0Ref) ? try workTexProvider(1) : work0Ref)
+                    : dstTexture
+                let coreBlurDispatch = Self.dispatchSizes(for: silverCoreBlurPipeline, width: dims.width, height: dims.height)
+                encoder.setComputePipelineState(silverCoreBlurPipeline)
                 for (pIdx, radius) in radii.enumerated() {
-                    let passSrc = (pIdx == 0) ? currentInput : target
-                    var blurH = SIMD4<Float>(radius, 0, Float(dims.width), Float(dims.height))
+                    let passSrc = (pIdx == 0) ? currentInput : midTex
+                    var blurH = SIMD4<Float>(radius, 0, pIdx == 0 ? 1.0 : 0.0, 0)
                     encoder.setTexture(passSrc, index: 0)
-                    encoder.setTexture(midTex, index: 1)
-                    encoder.setBytes(&blurH, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
-                    encoder.dispatchThreadgroups(blurDispatch.groups, threadsPerThreadgroup: blurDispatch.threadsPerGroup)
-
-                    var blurV = SIMD4<Float>(0, radius, Float(dims.width), Float(dims.height))
-                    encoder.setTexture(midTex, index: 0)
                     encoder.setTexture(target, index: 1)
+                    encoder.setBytes(&blurH, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+                    encoder.dispatchThreadgroups(coreBlurDispatch.groups, threadsPerThreadgroup: coreBlurDispatch.threadsPerGroup)
+
+                    var blurV = SIMD4<Float>(0, radius, 0.0, 0)
+                    encoder.setTexture(target, index: 0)
+                    encoder.setTexture(midTex, index: 1)
                     encoder.setBytes(&blurV, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
-                    encoder.dispatchThreadgroups(blurDispatch.groups, threadsPerThreadgroup: blurDispatch.threadsPerGroup)
+                    encoder.dispatchThreadgroups(coreBlurDispatch.groups, threadsPerThreadgroup: coreBlurDispatch.threadsPerGroup)
                 }
 
-            case .clarity:
-                let clarW = glowDims.w
-                let clarH = glowDims.h
-                let needsLumaAB = (params.clarity > 0.001) || (params.scannerTone > 0.001)
-                let needsSoftRGB = (params.clarity < -0.001)
-
-                var abTexForComp: MTLTexture?
-                var softMidABTexForComp: MTLTexture?
-                var softFineABTexForComp: MTLTexture?
-
-                if needsLumaAB {
-                    let clarA = try glowTexProvider(0, clarW, clarH)
-                    let clarB = try glowTexProvider(1, clarW, clarH)
-
-                    let prepDispatch = Self.dispatchSizes(for: clarityPreparePipeline, width: clarW, height: clarH)
-                    var prepParams = SIMD4<Float>(Float(clarW), Float(clarH), 0, 0)
-                    encoder.setComputePipelineState(clarityPreparePipeline)
-                    encoder.setTexture(currentInput, index: 0)
-                    encoder.setTexture(clarA, index: 1)
-                    encoder.setBytes(&prepParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
-                    encoder.dispatchThreadgroups(prepDispatch.groups, threadsPerThreadgroup: prepDispatch.threadsPerGroup)
-
-                    runBlurPasses(texA: clarA, texB: clarB, width: clarW, height: clarH, radii: [1.4, 2.8])
-
-                    let abDispatch = Self.dispatchSizes(for: clarityABPipeline, width: clarW, height: clarH)
-                    var abParams = SIMD4<Float>(0.0055, Float(clarW), Float(clarH), 0)
-                    encoder.setComputePipelineState(clarityABPipeline)
-                    encoder.setTexture(clarA, index: 0)
-                    encoder.setTexture(clarB, index: 1)
-                    encoder.setBytes(&abParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
-                    encoder.dispatchThreadgroups(abDispatch.groups, threadsPerThreadgroup: abDispatch.threadsPerGroup)
-
-                    runBlurPasses(texA: clarB, texB: clarA, width: clarW, height: clarH, radii: [1.4, 2.8])
-                    abTexForComp = clarB
-                }
-
-                if needsSoftRGB {
-                    // 1) Fine-Medium Optical Scale (up to 1024px, exact 2:1 above mid scale):
-                    // 1st-order smooth guided filter (eps = 0.045, radii = [0.50, 0.95]) softens snow peaks & scree
-                    // cohesively at ~13px optical scale on 45MP without smearing clouds or ringing strong step edges.
-                    let fineDims = Self.computeFineSoftDimensions(dims: dims)
-                    let fineW = fineDims.w
-                    let fineH = fineDims.h
-                    let fineA = try softFineTexProvider(0, fineW, fineH)
-                    let fineB = try softFineTexProvider(1, fineW, fineH)
-
-                    let finePrepDispatch = Self.dispatchSizes(for: claritySoftPreparePipeline, width: fineW, height: fineH)
-                    var finePrepParams = SIMD4<Float>(Float(fineW), Float(fineH), 0, 0)
-                    encoder.setComputePipelineState(claritySoftPreparePipeline)
-                    encoder.setTexture(currentInput, index: 0)
-                    encoder.setTexture(fineA, index: 1)
-                    encoder.setBytes(&finePrepParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
-                    encoder.dispatchThreadgroups(finePrepDispatch.groups, threadsPerThreadgroup: finePrepDispatch.threadsPerGroup)
-
-                    runBlurPasses(texA: fineA, texB: fineB, width: fineW, height: fineH, radii: [0.50, 0.95])
-
-                    let fineABDispatch = Self.dispatchSizes(for: claritySoftABPipeline, width: fineW, height: fineH)
-                    var fineABParams = SIMD4<Float>(0.045, Float(fineW), Float(fineH), 1.0)
-                    encoder.setComputePipelineState(claritySoftABPipeline)
-                    encoder.setTexture(fineA, index: 0)
-                    encoder.setTexture(fineB, index: 1)
-                    encoder.setBytes(&fineABParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
-                    encoder.dispatchThreadgroups(fineABDispatch.groups, threadsPerThreadgroup: fineABDispatch.threadsPerGroup)
-
-                    runBlurPasses(texA: fineB, texB: fineA, width: fineW, height: fineH, radii: [0.50, 0.95])
-                    softFineABTexForComp = fineB
-
-                    // 2) Mid-Scale Atmospheric Contrast (up to 512px, tighter [1.0, 2.0] radii):
-                    // 1.5-order guided filter (eps = 0.012) adds gentle atmospheric softness without 72px sky blotches.
-                    let softA = try glowTexProvider(needsLumaAB ? 2 : 0, clarW, clarH)
-                    let softB = try glowTexProvider(needsLumaAB ? 3 : 1, clarW, clarH)
-
-                    let softPrepDispatch = Self.dispatchSizes(for: claritySoftPreparePipeline, width: clarW, height: clarH)
-                    var softPrepParams = SIMD4<Float>(Float(clarW), Float(clarH), 0, 0)
-                    encoder.setComputePipelineState(claritySoftPreparePipeline)
-                    encoder.setTexture(currentInput, index: 0)
-                    encoder.setTexture(softA, index: 1)
-                    encoder.setBytes(&softPrepParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
-                    encoder.dispatchThreadgroups(softPrepDispatch.groups, threadsPerThreadgroup: softPrepDispatch.threadsPerGroup)
-
-                    runBlurPasses(texA: softA, texB: softB, width: clarW, height: clarH, radii: [1.0, 2.0])
-
-                    let softABDispatch = Self.dispatchSizes(for: claritySoftABPipeline, width: clarW, height: clarH)
-                    var softABParams = SIMD4<Float>(0.012, Float(clarW), Float(clarH), 1.5)
-                    encoder.setComputePipelineState(claritySoftABPipeline)
-                    encoder.setTexture(softA, index: 0)
-                    encoder.setTexture(softB, index: 1)
-                    encoder.setBytes(&softABParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
-                    encoder.dispatchThreadgroups(softABDispatch.groups, threadsPerThreadgroup: softABDispatch.threadsPerGroup)
-
-                    runBlurPasses(texA: softB, texB: softA, width: clarW, height: clarH, radii: [1.0, 2.0])
-                    softMidABTexForComp = softB
-                }
-
-                let compDispatch = Self.dispatchSizes(for: clarityCompositePipeline, width: dims.width, height: dims.height)
-                let effectiveClarity: Float = abs(params.clarity) > 0.001 ? params.clarity : 0.0
-                let effectiveScannerTone: Float = params.scannerTone > 0.001 ? max(0.0, min(1.0, params.scannerTone)) : 0.0
-                var compParams = SIMD4<Float>(
-                    effectiveClarity,
-                    Float(dims.width),
-                    Float(dims.height),
-                    effectiveScannerTone
-                )
-                let fallbackAB = abTexForComp ?? softMidABTexForComp!
-                encoder.setComputePipelineState(clarityCompositePipeline)
+                // 3) Convex linear-light Frieser core + dual-skirt composite (strictly monotonic, zero halo)
+                let frieserDispatch = Self.dispatchSizes(for: silverFrieserCompositePipeline, width: dims.width, height: dims.height)
+                var frieserParams = SIMD4<Float>(s, isBWStock ? 1.0 : 0.0, 0.0, 0.0)
+                encoder.setComputePipelineState(silverFrieserCompositePipeline)
                 encoder.setTexture(currentInput, index: 0)
-                encoder.setTexture(abTexForComp ?? fallbackAB, index: 1)
-                encoder.setTexture(target, index: 2)
-                encoder.setTexture(softMidABTexForComp ?? fallbackAB, index: 3)
-                encoder.setTexture(softFineABTexForComp ?? fallbackAB, index: 4)
-                encoder.setBytes(&compParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
-                encoder.dispatchThreadgroups(compDispatch.groups, threadsPerThreadgroup: compDispatch.threadsPerGroup)
+                encoder.setTexture(midTex, index: 1)
+                encoder.setTexture(fineA, index: 2)
+                encoder.setTexture(wideA, index: 3)
+                encoder.setTexture(target, index: 4)
+                encoder.setBytes(&frieserParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+                encoder.dispatchThreadgroups(frieserDispatch.groups, threadsPerThreadgroup: frieserDispatch.threadsPerGroup)
 
             case .mist:
                 let mistW = glowDims.w
@@ -1823,6 +1813,42 @@ public final class RenderEngine: @unchecked Sendable {
                     encoder.setTexture(target, index: 1)
                     encoder.setBytes(&uniforms, length: MemoryLayout<ProcessUniforms>.stride, index: 0)
                     encoder.dispatchThreadgroups(grainDispatch.groups, threadsPerThreadgroup: grainDispatch.threadsPerGroup)
+                }
+
+            case .paperDiffusion:
+                let s = max(0.0, min(1.0, params.silverDiffusion))
+                let isBWFlag: Float = isBWStock ? 1.0 : 0.0
+                let pixelCount = dims.width * dims.height
+                if splitStages, pixelCount > 16_000_000, let makeNext = nextStageEncoder {
+                    let stripCount = 4
+                    let rawRows = (dims.height + stripCount - 1) / stripCount
+                    let rowsPerStrip = max(32, ((rawRows + 31) / 32) * 32)
+                    var yStart = 0
+                    var stripIndex = 0
+                    while yStart < dims.height {
+                        let yEnd = min(dims.height, yStart + rowsPerStrip)
+                        let stripH = yEnd - yStart
+                        if stripIndex > 0 {
+                            encoder = try makeNext()
+                        }
+                        var paperParams = SIMD4<Float>(s, isBWFlag, Float(yStart), Float(yEnd))
+                        let stripDispatch = Self.dispatchSizes(for: paperDiffusionPipeline, width: dims.width, height: stripH)
+                        encoder.setComputePipelineState(paperDiffusionPipeline)
+                        encoder.setTexture(currentInput, index: 0)
+                        encoder.setTexture(target, index: 1)
+                        encoder.setBytes(&paperParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+                        encoder.dispatchThreadgroups(stripDispatch.groups, threadsPerThreadgroup: stripDispatch.threadsPerGroup)
+                        yStart = yEnd
+                        stripIndex += 1
+                    }
+                } else {
+                    var paperParams = SIMD4<Float>(s, isBWFlag, 0, 0)
+                    let paperDispatch = Self.dispatchSizes(for: paperDiffusionPipeline, width: dims.width, height: dims.height)
+                    encoder.setComputePipelineState(paperDiffusionPipeline)
+                    encoder.setTexture(currentInput, index: 0)
+                    encoder.setTexture(target, index: 1)
+                    encoder.setBytes(&paperParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+                    encoder.dispatchThreadgroups(paperDispatch.groups, threadsPerThreadgroup: paperDispatch.threadsPerGroup)
                 }
 
             case .blind:

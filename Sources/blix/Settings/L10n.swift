@@ -21,7 +21,7 @@ enum L10n {
         case halation, halationAmount, halationThreshold, halationRadius, halationModeClassic, halationModeBloom, filmAtmosphere, histogram
         case silverGrain, grainAmount, grainSize, grainRoughness, grainChroma
         case exposure, contrast, highlights, shadows, temperature, tint, saturation, doubleClickResetHint
-        case opticsSection, clarity, sharpness, blackMist, vignette, filmFade, colorBalanceSection
+        case opticsSection, silverDiffusion, blackMist, vignette, filmFade, colorBalanceSection
         case colorBalanceModeCMY, colorBalanceModeTempTint, filterC, filterM, filterY
         case toneCurves, curveHint, splitToning, shadowTint, highlightTint, hue, balance
         case rotateCCW, rotateCW, straighten, filmFormat, cropFrame, doneCrop, doneCropHint
@@ -299,8 +299,7 @@ enum L10n {
         .tint: ("色调", "Tint"),
         .saturation: ("饱和度", "Saturation"),
         .opticsSection: ("镜头与质感", "Optics & Texture"),
-        .clarity: ("清晰度", "Clarity"),
-        .sharpness: ("锐度 / 去锐化", "Sharpness"),
+        .silverDiffusion: ("银盐浸润", "Silver Diffusion"),
         .blackMist: ("黑柔氛围", "Black Mist"),
         .vignette: ("光学暗角", "Lens Vignette"),
         .filmFade: ("胶片灰雾", "Film Fade"),
