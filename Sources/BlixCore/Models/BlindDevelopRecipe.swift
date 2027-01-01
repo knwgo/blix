@@ -109,7 +109,7 @@ public struct BlindDevelopRecipe: Sendable {
 
     public func summary(isChinese: Bool) -> String {
         if isCleanBath {
-            return isChinese ? "完美冲印 · 无额外瑕疵" : "Clean Bath · Flawless Print"
+            return isChinese ? "纯净冲印" : "Clean Print"
         }
 
         var parts: [String] = []

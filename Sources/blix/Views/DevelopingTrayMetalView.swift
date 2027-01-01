@@ -2,8 +2,17 @@ import SwiftUI
 import MetalKit
 import AppKit
 import CoreImage
+import ImageIO
 import QuartzCore
 import BlixCore
+
+/// Pre-decoded and optionally GPU-uploaded tray image prepared off the main thread
+/// so transitioning into the developing tray incurs zero main-thread decode or upload stutter.
+struct PreparedTrayMedia: @unchecked Sendable {
+    let cgImage: CGImage
+    let texture: MTLTexture?
+    let pixelSize: CGSize
+}
 
 /// Real-time 60fps Metal view simulating physical darkroom chemical development in optical-density space.
 /// Supports 5 distinct physical film processes:
@@ -13,12 +22,190 @@ import BlixCore
 /// - E-6 Slide Reversal (true inverted B&W negative first developer -> Reversal Flash -> positive dye emergence -> 5000K light table)
 /// - Instant Diffusion (roller-spread teal-grey opacifier paste -> staggered cyan-first dye diffusion -> haze clearing)
 struct DevelopingTrayMetalView: NSViewRepresentable {
-    let image: NSImage
+    let image: NSImage?
+    let preparedMedia: PreparedTrayMedia?
     let process: FilmProcess
     let elapsed: Double
     let duration: Double
     let seed: UInt32
+    let isPreparing: Bool
     let isCompleted: Bool
+
+    init(
+        image: NSImage? = nil,
+        preparedMedia: PreparedTrayMedia? = nil,
+        process: FilmProcess,
+        elapsed: Double,
+        duration: Double,
+        seed: UInt32,
+        isPreparing: Bool = false,
+        isCompleted: Bool
+    ) {
+        self.image = image
+        self.preparedMedia = preparedMedia
+        self.process = process
+        self.elapsed = elapsed
+        self.duration = duration
+        self.seed = seed
+        self.isPreparing = isPreparing
+        self.isCompleted = isCompleted
+    }
+
+    // MARK: - Thread-Safe Pipeline Cache & Background Prewarm
+
+    private struct CachedResources: @unchecked Sendable {
+        let pipeline: MTLRenderPipelineState
+        let placeholderTexture: MTLTexture
+    }
+
+    private final class ResourceCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var byDevice: [ObjectIdentifier: CachedResources] = [:]
+
+        func resources(for device: MTLDevice) -> CachedResources? {
+            let key = ObjectIdentifier(device)
+            lock.lock()
+            if let existing = byDevice[key] {
+                lock.unlock()
+                return existing
+            }
+            lock.unlock()
+
+            guard let library = try? device.makeLibrary(source: Coordinator.metalSource, options: nil),
+                  let vfn = library.makeFunction(name: "tray_vertex"),
+                  let ffn = library.makeFunction(name: "tray_fragment") else {
+                return nil
+            }
+            let desc = MTLRenderPipelineDescriptor()
+            desc.vertexFunction = vfn
+            desc.fragmentFunction = ffn
+            desc.colorAttachments[0].pixelFormat = .bgra8Unorm
+            guard let pipeline = try? device.makeRenderPipelineState(descriptor: desc),
+                  let placeholder = Self.makePlaceholderTexture(device: device) else {
+                return nil
+            }
+
+            let built = CachedResources(pipeline: pipeline, placeholderTexture: placeholder)
+            lock.lock()
+            if let existing = byDevice[key] {
+                lock.unlock()
+                return existing
+            }
+            byDevice[key] = built
+            lock.unlock()
+            return built
+        }
+
+        /// Creates a 1×1 black `.private` texture via MTKTextureLoader (safe on both Apple Silicon and discrete AMD GPUs).
+        private static func makePlaceholderTexture(device: MTLDevice) -> MTLTexture? {
+            let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+            var pixel: [UInt8] = [0, 0, 0, 255]
+            guard let ctx = CGContext(
+                data: &pixel,
+                width: 1,
+                height: 1,
+                bitsPerComponent: 8,
+                bytesPerRow: 4,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ), let cgImg = ctx.makeImage() else {
+                return nil
+            }
+            let loader = MTKTextureLoader(device: device)
+            let options: [MTKTextureLoader.Option: Any] = [
+                .SRGB: false,
+                .generateMipmaps: false,
+                .textureUsage: NSNumber(value: MTLTextureUsage.shaderRead.rawValue),
+                .textureStorageMode: NSNumber(value: MTLStorageMode.private.rawValue)
+            ]
+            return try? loader.newTexture(cgImage: cgImg, options: options)
+        }
+    }
+
+    nonisolated private static let resourceCache = ResourceCache()
+
+    /// Compiles and caches the Metal shader pipeline asynchronously off the main thread when Print Bench opens.
+    nonisolated static func prewarmPipeline() {
+        Task.detached(priority: .utility) {
+            guard let device = MTLCreateSystemDefaultDevice() else { return }
+            _ = resourceCache.resources(for: device)
+        }
+    }
+
+    /// Subsamples, color-normalizes to RGBA8 sRGB (<=2400px), and uploads a mipmapped `.private` Metal texture
+    /// completely off the main thread so tray immersion begins with zero UI frame hitch.
+    nonisolated static func prepareTrayMedia(from url: URL) -> PreparedTrayMedia? {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let device = MTLCreateSystemDefaultDevice()
+        let maxTrayEdge = min(2400, device.map { RenderEngine.maxTextureDimension(for: $0) } ?? 2400)
+
+        let thumbOpts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxTrayEdge
+        ]
+        guard let decoded = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOpts as CFDictionary)
+                ?? CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+            return nil
+        }
+
+        let srcW = decoded.width
+        let srcH = decoded.height
+        guard srcW >= 1, srcH >= 1 else { return nil }
+
+        let srgbColorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let ciContext = CIContext(options: [
+            .useSoftwareRenderer: false,
+            .cacheIntermediates: false
+        ])
+
+        var ciImage = CIImage(cgImage: decoded)
+        let longEdge = max(srcW, srcH)
+        let targetBounds: CGRect
+        if longEdge > maxTrayEdge {
+            let scale = CGFloat(maxTrayEdge) / CGFloat(longEdge)
+            let outW = max(1, Int((CGFloat(srcW) * scale).rounded()))
+            let outH = max(1, Int((CGFloat(srcH) * scale).rounded()))
+            targetBounds = CGRect(x: 0, y: 0, width: outW, height: outH)
+            ciImage = ciImage
+                .clampedToExtent()
+                .transformed(by: CGAffineTransform(
+                    scaleX: CGFloat(outW) / CGFloat(srcW),
+                    y: CGFloat(outH) / CGFloat(srcH)
+                ))
+                .cropped(to: targetBounds)
+        } else {
+            targetBounds = CGRect(x: 0, y: 0, width: srcW, height: srcH)
+        }
+
+        guard let normalizedCG = ciContext.createCGImage(
+            ciImage,
+            from: targetBounds,
+            format: .RGBA8,
+            colorSpace: srgbColorSpace
+        ) else {
+            return nil
+        }
+
+        var preloadedTex: MTLTexture? = nil
+        if let device {
+            let loader = MTKTextureLoader(device: device)
+            let options: [MTKTextureLoader.Option: Any] = [
+                .SRGB: false,
+                .generateMipmaps: true,
+                .textureUsage: NSNumber(value: MTLTextureUsage.shaderRead.rawValue),
+                .textureStorageMode: NSNumber(value: MTLStorageMode.private.rawValue)
+            ]
+            preloadedTex = try? loader.newTexture(cgImage: normalizedCG, options: options)
+        }
+
+        return PreparedTrayMedia(
+            cgImage: normalizedCG,
+            texture: preloadedTex,
+            pixelSize: CGSize(width: normalizedCG.width, height: normalizedCG.height)
+        )
+    }
 
     func makeCoordinator() -> Coordinator {
         Coordinator()
@@ -37,24 +224,26 @@ struct DevelopingTrayMetalView: NSViewRepresentable {
         }
         view.delegate = context.coordinator
         context.coordinator.setup(device: view.device)
-        context.coordinator.updateImage(image)
+        context.coordinator.updateMedia(preparedMedia: preparedMedia, fallbackImage: image)
         context.coordinator.updateState(
             process: process,
             elapsed: elapsed,
             duration: duration,
             seed: seed,
+            isPreparing: isPreparing,
             isCompleted: isCompleted
         )
         return view
     }
 
     func updateNSView(_ nsView: MTKView, context: Context) {
-        context.coordinator.updateImage(image)
+        context.coordinator.updateMedia(preparedMedia: preparedMedia, fallbackImage: image)
         context.coordinator.updateState(
             process: process,
             elapsed: elapsed,
             duration: duration,
             seed: seed,
+            isPreparing: isPreparing,
             isCompleted: isCompleted
         )
         nsView.setNeedsDisplay(nsView.bounds)
@@ -70,7 +259,7 @@ struct DevelopingTrayMetalView: NSViewRepresentable {
         var viewSize: SIMD2<Float>
         var imageSize: SIMD2<Float>
         var seed: Float
-        var pad0: Float = 0
+        var isPreparing: Int32 = 0
         var pad1: Float = 0
         var pad2: Float = 0
     }
@@ -81,8 +270,10 @@ struct DevelopingTrayMetalView: NSViewRepresentable {
         private var device: MTLDevice?
         private var commandQueue: MTLCommandQueue?
         private var pipelineState: MTLRenderPipelineState?
+        private var placeholderTexture: MTLTexture?
         private var sourceTexture: MTLTexture?
         private weak var uploadedImage: NSImage?
+        private var uploadedCGImageID: ObjectIdentifier?
         private var imagePixelSize: SIMD2<Float> = SIMD2<Float>(1, 1)
         private let ciContext = CIContext(options: [
             .useSoftwareRenderer: false,
@@ -94,31 +285,49 @@ struct DevelopingTrayMetalView: NSViewRepresentable {
         private var elapsed: Double = 0
         private var duration: Double = 40.0
         private var seed: UInt32 = 1
+        private var isPreparing: Bool = false
         private var isCompleted: Bool = false
 
         func setup(device: MTLDevice?) {
             guard let device = device else { return }
             self.device = device
             self.commandQueue = device.makeCommandQueue()
-
-            do {
-                let library = try device.makeLibrary(source: Self.metalSource, options: nil)
-                guard let vfn = library.makeFunction(name: "tray_vertex"),
-                      let ffn = library.makeFunction(name: "tray_fragment") else {
-                    return
-                }
-                let desc = MTLRenderPipelineDescriptor()
-                desc.vertexFunction = vfn
-                desc.fragmentFunction = ffn
-                desc.colorAttachments[0].pixelFormat = .bgra8Unorm
-                self.pipelineState = try device.makeRenderPipelineState(descriptor: desc)
-            } catch {
-                // Silent fallback; view stays dark tray background if shader fails
+            if let cached = DevelopingTrayMetalView.resourceCache.resources(for: device) {
+                self.pipelineState = cached.pipeline
+                self.placeholderTexture = cached.placeholderTexture
             }
         }
 
-        func updateImage(_ nsImage: NSImage) {
-            guard uploadedImage !== nsImage, let device = device else { return }
+        func updateMedia(preparedMedia: PreparedTrayMedia?, fallbackImage: NSImage?) {
+            guard let device = device else { return }
+
+            if let media = preparedMedia {
+                let cgID = ObjectIdentifier(media.cgImage)
+                guard uploadedCGImageID != cgID else { return }
+                if let preloaded = media.texture, preloaded.device === device {
+                    self.sourceTexture = preloaded
+                    self.imagePixelSize = SIMD2<Float>(Float(preloaded.width), Float(preloaded.height))
+                    self.uploadedCGImageID = cgID
+                    self.uploadedImage = nil
+                    return
+                }
+                let loader = MTKTextureLoader(device: device)
+                let options: [MTKTextureLoader.Option: Any] = [
+                    .SRGB: false,
+                    .generateMipmaps: true,
+                    .textureUsage: NSNumber(value: MTLTextureUsage.shaderRead.rawValue),
+                    .textureStorageMode: NSNumber(value: MTLStorageMode.private.rawValue)
+                ]
+                if let tex = try? loader.newTexture(cgImage: media.cgImage, options: options) {
+                    self.sourceTexture = tex
+                    self.imagePixelSize = SIMD2<Float>(Float(tex.width), Float(tex.height))
+                    self.uploadedCGImageID = cgID
+                    self.uploadedImage = nil
+                }
+                return
+            }
+
+            guard let nsImage = fallbackImage, uploadedImage !== nsImage else { return }
             var rect = CGRect(origin: .zero, size: nsImage.size)
             guard let rawCGImage = nsImage.cgImage(forProposedRect: &rect, context: nil, hints: nil) else { return }
 
@@ -168,14 +377,23 @@ struct DevelopingTrayMetalView: NSViewRepresentable {
                 self.sourceTexture = tex
                 self.imagePixelSize = SIMD2<Float>(Float(tex.width), Float(tex.height))
                 self.uploadedImage = nsImage
+                self.uploadedCGImageID = nil
             }
         }
 
-        func updateState(process: FilmProcess, elapsed: Double, duration: Double, seed: UInt32, isCompleted: Bool) {
+        func updateState(
+            process: FilmProcess,
+            elapsed: Double,
+            duration: Double,
+            seed: UInt32,
+            isPreparing: Bool,
+            isCompleted: Bool
+        ) {
             self.process = process
             self.elapsed = elapsed
             self.duration = max(1.0, duration)
             self.seed = seed
+            self.isPreparing = isPreparing
             self.isCompleted = isCompleted
         }
 
@@ -184,7 +402,7 @@ struct DevelopingTrayMetalView: NSViewRepresentable {
         func draw(in view: MTKView) {
             guard let pipeline = pipelineState,
                   let queue = commandQueue,
-                  let texture = sourceTexture,
+                  let texture = sourceTexture ?? placeholderTexture,
                   let passDesc = view.currentRenderPassDescriptor,
                   let drawable = view.currentDrawable,
                   let cmdBuf = queue.makeCommandBuffer(),
@@ -201,6 +419,8 @@ struct DevelopingTrayMetalView: NSViewRepresentable {
             case .cinemaNegative: processCode = 5
             }
 
+            let effectivePreparing: Int32 = (isPreparing || sourceTexture == nil) ? 1 : 0
+
             var uniforms = TrayUniforms(
                 elapsed: Float(elapsed),
                 duration: Float(duration),
@@ -208,7 +428,8 @@ struct DevelopingTrayMetalView: NSViewRepresentable {
                 isCompleted: isCompleted ? 1 : 0,
                 viewSize: SIMD2<Float>(Float(max(1, view.drawableSize.width)), Float(max(1, view.drawableSize.height))),
                 imageSize: imagePixelSize,
-                seed: Float(seed % 10000) * 0.137
+                seed: Float(seed % 10000) * 0.137,
+                isPreparing: effectivePreparing
             )
 
             encoder.setRenderPipelineState(pipeline)
@@ -223,7 +444,7 @@ struct DevelopingTrayMetalView: NSViewRepresentable {
 
         // MARK: - Runtime-Compiled Metal Shader (Physical Darkroom Chemistry)
 
-        private static let metalSource: String = """
+        fileprivate static let metalSource: String = """
         #include <metal_stdlib>
         using namespace metal;
 
@@ -235,7 +456,7 @@ struct DevelopingTrayMetalView: NSViewRepresentable {
             float2 viewSize;
             float2 imageSize;
             float seed;
-            float pad0;
+            int isPreparing;
             float pad1;
             float pad2;
         };
@@ -367,73 +588,33 @@ struct DevelopingTrayMetalView: NSViewRepresentable {
         ) {
             constexpr sampler linSamp(address::clamp_to_edge, filter::linear, mip_filter::linear);
 
-            float t = u.isCompleted != 0 ? u.duration : clamp(u.elapsed, 0.0, u.duration);
+            float t = u.isPreparing != 0
+                ? 0.0
+                : (u.isCompleted != 0 ? u.duration : clamp(u.elapsed, 0.0, u.duration));
             float2 viewPx = in.uv * u.viewSize;
             float minDim = min(u.viewSize.x, u.viewSize.y);
             float imgAspect = u.imageSize.x / max(1.0, u.imageSize.y);
 
             // Physical darkroom lighting progress per process
             float lampOn = 0.0;
-            if (u.processCode == 2) {
-                lampOn = (u.isCompleted != 0) ? 1.0 : safeSmooth(30.0, 32.8, t);
-            } else if (u.processCode == 1) {
-                lampOn = (u.isCompleted != 0) ? 1.0 : safeSmooth(34.0, 36.8, t);
-            } else if (u.processCode == 5) {
-                lampOn = (u.isCompleted != 0) ? 1.0 : safeSmooth(37.0, 39.8, t);
-            } else if (u.processCode == 3) {
-                lampOn = (u.isCompleted != 0) ? 1.0 : safeSmooth(34.0, 36.8, t);
-            } else {
-                lampOn = (u.isCompleted != 0) ? 1.0 : safeSmooth(30.0, 35.0, t);
+            if (u.isPreparing == 0) {
+                if (u.processCode == 2) {
+                    lampOn = (u.isCompleted != 0) ? 1.0 : safeSmooth(30.0, 32.8, t);
+                } else if (u.processCode == 1) {
+                    lampOn = (u.isCompleted != 0) ? 1.0 : safeSmooth(34.0, 36.8, t);
+                } else if (u.processCode == 5) {
+                    lampOn = (u.isCompleted != 0) ? 1.0 : safeSmooth(37.0, 39.8, t);
+                } else if (u.processCode == 3) {
+                    lampOn = (u.isCompleted != 0) ? 1.0 : safeSmooth(34.0, 36.8, t);
+                } else {
+                    lampOn = (u.isCompleted != 0) ? 1.0 : safeSmooth(30.0, 35.0, t);
+                }
             }
-
-            // Carrier & frame geometry per process (purely darkroom presentation — exported JPEG is untouched)
-            // Frameless full-bleed prints for B&W, C-41 and E-6; classic instant card frame only for Instant film
-            float outerPad = minDim * (u.processCode == 4 ? 0.052 : 0.062);
-            float borderSide = (u.processCode == 4) ? (minDim * 0.026) : 0.0;
-            float borderTop = borderSide;
-            float borderBottom = (u.processCode == 4) ? (minDim * 0.092) : 0.0;
-
-            float2 availPhoto = max(
-                u.viewSize - float2((outerPad + borderSide) * 2.0, outerPad * 2.0 + borderTop + borderBottom),
-                float2(1.0)
-            );
-            float availAspect = availPhoto.x / max(1.0, availPhoto.y);
-            float2 photoBox = (imgAspect > availAspect)
-                ? float2(availPhoto.x, availPhoto.x / imgAspect)
-                : float2(availPhoto.y * imgAspect, availPhoto.y);
-
-            // Shift photo slightly up for Instant film's iconic wider bottom reagent pod chin
-            float chinShiftY = (borderBottom - borderTop) * 0.5;
-            float2 photoCenter = u.viewSize * 0.5 - float2(0.0, chinShiftY);
-            float2 relPhoto = viewPx - photoCenter;
-            float2 halfPhoto = photoBox * 0.5;
-            float2 photoUV = clamp((relPhoto + halfPhoto) / photoBox, 0.0, 1.0);
-
-            // Signed distance to exposed image window (1.5px smooth AA)
-            float2 pDelta = abs(relPhoto) - halfPhoto;
-            float pOut = length(max(pDelta, 0.0));
-            float pSigned = pOut + min(max(pDelta.x, pDelta.y), 0.0);
-            float photoMask = 1.0 - safeSmooth(-0.75, 0.75, pSigned);
-
-            // Outer physical carrier rectangle (fiber paper sheet / frameless slide / instant card)
-            float2 carrierSize = float2(photoBox.x + borderSide * 2.0, photoBox.y + borderTop + borderBottom);
-            float2 carrierCenter = u.viewSize * 0.5;
-            float2 relCarrier = viewPx - carrierCenter;
-            float2 halfCarrier = carrierSize * 0.5;
-            float carrierRadius = (u.processCode == 4) ? 3.5 : 1.0;
-            float2 cDelta = abs(relCarrier) - (halfCarrier - carrierRadius);
-            float cSigned = length(max(cDelta, 0.0)) + min(max(cDelta.x, cDelta.y), 0.0) - carrierRadius;
-            float carrierMask = 1.0 - safeSmooth(-0.85, 0.85, cSigned);
-            float carrierOut = max(0.0, cSigned);
-
-            // Refined soft contact + ambient shadow
-            float contactShadow = exp(-carrierOut * carrierOut / (2.0 * 4.0 * 4.0)) * 0.44;
-            float ambientShadow = exp(-carrierOut * carrierOut / (2.0 * 22.0 * 22.0)) * 0.36;
-            float shadow = clamp(contactShadow + ambientShadow * 0.72, 0.0, 0.72);
 
             // =================================================================
             // REFINED ANODIZED OBSIDIAN DARKROOM TRAY / 5000K LIGHT TABLE
-            // True rounded-box inner distance eliminates 45-degree corner creases
+            // Computed first so preparing state renders the exact living basin
+            // with bit-exact continuity into paper immersion at t = 0.0.
             // =================================================================
             float2 normCenter = (in.uv - 0.5) * float2(u.viewSize.x / max(1.0, u.viewSize.y), 1.0);
             float radial = exp(-dot(normCenter, normCenter) * 2.1);
@@ -488,7 +669,7 @@ struct DevelopingTrayMetalView: NSViewRepresentable {
                 trayBg = mix(darkBasin, litBasin, lampOn) + fineTrayGrain;
             } else if (u.processCode == 5) {
                 // ECN-2 Cinema Lab: Cool graphite-teal alkaline pre-bath -> warm amber CD-3 cinema tank -> 5000K inspection surface
-                float cd3Shift = (u.isCompleted != 0) ? 1.0 : safeSmooth(9.5, 13.5, t);
+                float cd3Shift = (u.isPreparing != 0) ? 0.0 : ((u.isCompleted != 0) ? 1.0 : safeSmooth(9.5, 13.5, t));
                 float3 preBathGlow = float3(0.018, 0.032, 0.040) * radial;
                 float3 devGlow = float3(0.056, 0.022, 0.008) * radial;
                 float3 darkBasin = obsidianBase + mix(preBathGlow, devGlow, cd3Shift);
@@ -517,6 +698,97 @@ struct DevelopingTrayMetalView: NSViewRepresentable {
                        + fineTrayGrain;
             }
 
+            // Preparing state: live obsidian darkroom basin softly breathing under process safelight
+            // while GPU renders the analog print in the background (zero premature paper flash).
+            if (u.isPreparing != 0) {
+                float prepBreath = 0.94 + 0.06 * sin(u.elapsed * 1.8);
+                float3 prepBg = obsidianBase + (trayBg - obsidianBase) * prepBreath;
+                if (u.processCode != 4) {
+                    float slowPhase = fract(u.elapsed * 0.22);
+                    float env = sin(slowPhase * 3.14159265);
+                    float diag = (in.uv.x * 0.72 + in.uv.y * 0.42) - (slowPhase * 1.55 - 0.25);
+                    float sheen = exp(-diag * diag * 16.0) * env * ribMask * 0.010;
+                    float3 sheenTint = (u.processCode == 2)
+                        ? float3(0.90, 0.16, 0.08)
+                        : ((u.processCode == 5)
+                            ? float3(0.28, 0.50, 0.58)
+                            : float3(0.88, 0.46, 0.16));
+                    prepBg += sheenTint * sheen;
+                }
+                return float4(linearToSrgb(prepBg), 1.0);
+            }
+
+            // Carrier & frame geometry per process (purely darkroom presentation — exported JPEG is untouched)
+            // Frameless full-bleed prints for B&W, C-41 and E-6; classic instant card frame only for Instant film
+            float outerPad = minDim * (u.processCode == 4 ? 0.052 : 0.062);
+            float borderSide = (u.processCode == 4) ? (minDim * 0.026) : 0.0;
+            float borderTop = borderSide;
+            float borderBottom = (u.processCode == 4) ? (minDim * 0.092) : 0.0;
+
+            float2 availPhoto = max(
+                u.viewSize - float2((outerPad + borderSide) * 2.0, outerPad * 2.0 + borderTop + borderBottom),
+                float2(1.0)
+            );
+            float availAspect = availPhoto.x / max(1.0, availPhoto.y);
+            float2 photoBox = (imgAspect > availAspect)
+                ? float2(availPhoto.x, availPhoto.x / imgAspect)
+                : float2(availPhoto.y * imgAspect, availPhoto.y);
+
+            // Physical paper immersion (t = 0..1.35s) / Instant roller ejection (t = 0..0.85s)
+            // Guarantees exact continuity with the preparing darkroom basin at t = 0.0 with zero sudden flash.
+            float settleScale = 1.0;
+            float instantSlideY = 0.0;
+            float sheetEnter = 1.0;
+            float shadowEnter = 1.0;
+            float wetWarm = 1.0;
+
+            if (u.isCompleted == 0) {
+                if (u.processCode == 4) {
+                    float ejectT = safeSmooth(0.0, 0.85, t);
+                    float ejectEase = 1.0 - pow(max(0.0, 1.0 - ejectT), 2.5);
+                    instantSlideY = (1.0 - ejectEase) * u.viewSize.y * 0.14;
+                    sheetEnter = safeSmooth(0.0, 0.42, t);
+                    shadowEnter = safeSmooth(0.0, 0.55, t);
+                } else {
+                    float enterT = safeSmooth(0.0, 1.15, t);
+                    float enterEase = 1.0 - pow(max(0.0, 1.0 - enterT), 2.2);
+                    settleScale = mix(1.024, 1.0, enterEase);
+                    float diagCoord = clamp(in.uv.x * 0.52 + (1.0 - in.uv.y) * 0.48, 0.0, 1.0);
+                    sheetEnter = safeSmooth(0.0, 0.95, t - diagCoord * 0.30);
+                    shadowEnter = safeSmooth(0.0, 0.90, t);
+                    wetWarm = mix(0.42, 1.0, safeSmooth(0.10, 1.38, t));
+                }
+            }
+
+            // Shift photo slightly up for Instant film's iconic wider bottom reagent pod chin
+            float chinShiftY = (borderBottom - borderTop) * 0.5;
+            float2 photoCenter = u.viewSize * 0.5 - float2(0.0, chinShiftY);
+            float2 relPhoto = ((viewPx - photoCenter) - float2(0.0, instantSlideY)) / max(settleScale, 0.5);
+            float2 halfPhoto = photoBox * 0.5;
+            float2 photoUV = clamp((relPhoto + halfPhoto) / photoBox, 0.0, 1.0);
+
+            // Signed distance to exposed image window (1.5px smooth AA)
+            float2 pDelta = abs(relPhoto) - halfPhoto;
+            float pOut = length(max(pDelta, 0.0));
+            float pSigned = pOut + min(max(pDelta.x, pDelta.y), 0.0);
+            float photoMask = 1.0 - safeSmooth(-0.75, 0.75, pSigned);
+
+            // Outer physical carrier rectangle (fiber paper sheet / frameless slide / instant card)
+            float2 carrierSize = float2(photoBox.x + borderSide * 2.0, photoBox.y + borderTop + borderBottom);
+            float2 carrierCenter = u.viewSize * 0.5;
+            float2 relCarrier = ((viewPx - carrierCenter) - float2(0.0, instantSlideY)) / max(settleScale, 0.5);
+            float2 halfCarrier = carrierSize * 0.5;
+            float carrierRadius = (u.processCode == 4) ? 3.5 : 1.0;
+            float2 cDelta = abs(relCarrier) - (halfCarrier - carrierRadius);
+            float cSigned = length(max(cDelta, 0.0)) + min(max(cDelta.x, cDelta.y), 0.0) - carrierRadius;
+            float carrierMask = (1.0 - safeSmooth(-0.85, 0.85, cSigned)) * sheetEnter;
+            float carrierOut = max(0.0, cSigned);
+
+            // Refined soft contact + ambient shadow
+            float contactShadow = exp(-carrierOut * carrierOut / (2.0 * 4.0 * 4.0)) * 0.44;
+            float ambientShadow = exp(-carrierOut * carrierOut / (2.0 * 22.0 * 22.0)) * 0.36;
+            float shadow = clamp(contactShadow + ambientShadow * 0.72, 0.0, 0.72) * shadowEnter;
+
             float3 outBgLinear = trayBg * (1.0 - shadow);
             if (carrierMask <= 0.0005) {
                 return float4(linearToSrgb(outBgLinear), 1.0);
@@ -534,7 +806,7 @@ struct DevelopingTrayMetalView: NSViewRepresentable {
                 // B&W: Exact same paper & subdued ruby safelight math as unexposed image area -> ZERO premature inner box!
                 float3 purePaper = float3(0.92, 0.895, 0.855) + paperFiber;
                 float paperRefl = dot(purePaper, float3(0.25, 0.65, 0.10));
-                float3 safePaper = float3(paperRefl * 0.52, paperRefl * 0.052, paperRefl * 0.022);
+                float3 safePaper = float3(paperRefl * 0.52, paperRefl * 0.052, paperRefl * 0.022) * wetWarm;
                 carrierLinear = mix(safePaper, purePaper + bevelHighlight, lampOn);
             } else if (u.processCode == 1 || u.processCode == 5) {
                 // C-41 / ECN-2 frameless print sheet
@@ -543,7 +815,7 @@ struct DevelopingTrayMetalView: NSViewRepresentable {
                     purePaper.r * 0.72 + purePaper.g * 0.14,
                     purePaper.g * 0.36 + purePaper.r * 0.08,
                     purePaper.b * 0.12
-                );
+                ) * wetWarm;
                 float bleachPeek = (u.isCompleted != 0)
                     ? 0.0
                     : ((u.processCode == 5) ? safeSmooth(25.0, 36.5, t) * 0.28 : safeSmooth(22.0, 33.5, t) * 0.28);
@@ -626,9 +898,12 @@ struct DevelopingTrayMetalView: NSViewRepresentable {
                 // Monochromatic 640nm deep ruby Red Safelight -> synchronized 5000K Viewing Lamp at 30.0s
                 // Matches carrierLinear exactly while unexposed so blank fiber paper is 100% seamless
                 float paperReflect = dot(truePrint, float3(0.25, 0.65, 0.10));
-                float3 safelightView = float3(paperReflect * 0.52, paperReflect * 0.052, paperReflect * 0.022);
+                float3 safelightView = float3(paperReflect * 0.52, paperReflect * 0.052, paperReflect * 0.022) * wetWarm;
 
-                float wave = 0.0;
+                float entryP = safeSmooth(0.10, 2.25, t);
+                float entryEnv = sin(entryP * 3.14159265);
+                float entryDiag = (photoUV.x * 0.72 + (1.0 - photoUV.y) * 0.54) - (entryP * 1.60 - 0.25);
+                float wave = exp(-entryDiag * entryDiag * 18.0) * entryEnv * 0.044;
                 for (int w = 0; w < 3; w++) {
                     float wt0 = 3.0 + float(w) * 9.0;
                     float wp = safeSmooth(wt0, wt0 + 6.0, t);
@@ -693,10 +968,13 @@ struct DevelopingTrayMetalView: NSViewRepresentable {
                     truePrint.r * 0.72 + truePrint.g * 0.14,
                     truePrint.g * 0.36 + truePrint.r * 0.08,
                     truePrint.b * 0.12
-                );
+                ) * wetWarm;
                 float3 bathView = mix(amberLit, truePrint * float3(0.94, 0.86, 0.74), bleachPeek);
 
-                float wave = 0.0;
+                float entryP = safeSmooth(0.10, 2.25, t);
+                float entryEnv = sin(entryP * 3.14159265);
+                float entryDiag = (photoUV.x * 0.72 + (1.0 - photoUV.y) * 0.54) - (entryP * 1.60 - 0.25);
+                float wave = exp(-entryDiag * entryDiag * 18.0) * entryEnv * 0.044;
                 for (int w = 0; w < 3; w++) {
                     float wt0 = 3.0 + float(w) * 10.0;
                     float wp = safeSmooth(wt0, wt0 + 6.4, t);
@@ -788,7 +1066,10 @@ struct DevelopingTrayMetalView: NSViewRepresentable {
                 carbonMatte += float3(0.010, 0.017, 0.022) * (0.4 + 0.6 * swirl.x);
 
                 // Alkaline bath liquid wave reflections during pre-bath + CD-3 agitation waves later
-                float preWave = 0.0;
+                float entryP = safeSmooth(0.10, 2.15, t);
+                float entryEnv = sin(entryP * 3.14159265);
+                float entryDiag = (photoUV.x * 0.72 + (1.0 - photoUV.y) * 0.54) - (entryP * 1.60 - 0.25);
+                float preWave = exp(-entryDiag * entryDiag * 18.0) * entryEnv * 0.040;
                 for (int w = 0; w < 2; w++) {
                     float wt0 = 1.6 + float(w) * 4.4;
                     float wp = safeSmooth(wt0, wt0 + 4.8, t);

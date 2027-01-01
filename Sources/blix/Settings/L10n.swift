@@ -34,6 +34,7 @@ enum L10n {
         case preserveEXIF, stripGPS, cancel, exportAction, exportingProgress, done
         case oneOfOneToggle, oneOfOneSubtitle, bathDeveloping, bathStop, bathFixing, bathReady, showInFinder, editionStamp, abortPrint
         case enableDevelopingTrayAnimationLabel
+        case trayPreparingBath, trayPreparingInstant
         case processBadgeBW, processBadgeC41, processBadgeECN2, processBadgeE6, processBadgeInstant
         case bwPhase1, bwPhase2, bwPhase3, bwPhase4
         case c41Phase1, c41Phase2, c41Phase3, c41Phase4
@@ -75,7 +76,7 @@ enum L10n {
 
         // Print Bench (§3.6)
         case printBenchTitle, printAdvancedSection, printChangeBtn, printDevelopsInTrayHint
-        case printPreviewLabel, printPreviewMatNote, printAction
+        case printPreviewLabel, printAction
         case numberedPrintToggle, numberedPrintSubtitle
         case printAskEveryTimeShort, printResOriginalShort
 
@@ -85,7 +86,7 @@ enum L10n {
         // About Film Box Data Sheet (§3.9)
         case aboutTitle, aboutLotLabel, aboutExpBadge, aboutIsoLabel
         case aboutEngineSubtitle, aboutDesignPrinciple
-        case aboutProcessLabel, aboutEngineLabel, aboutFormatLabel, aboutFooterNote
+        case aboutProcessLabel, aboutEngineLabel, aboutFormatLabel
 
         // Rolls Sidebar Metadata (§3.8)
         case rollFrameCountFmt, rollPickedCountFmt, rollRejectedCountFmt, rollCanisterProgressLabel
@@ -100,7 +101,7 @@ enum L10n {
         case toolbarSearchToggle, toolbarRatingFilter, toolbarViewModeToggle, toolbarGridSizeLabel
         case loadedFilmWindowLabel, loadedFilmEmptyLabel
         case easelTopBladeLabel, easelBottomBladeLabel, easelLeftBladeLabel, easelRightBladeLabel, easelCropRegionLabel
-        case meterLedShadowLabel, meterLedHighlightLabel, meterLedShadowTooltip, meterLedHighlightTooltip
+        case meterLedShadowLabel, meterLedHighlightLabel
         case shutterPrintTooltip
         case modeDialWorkspaceLabel, modeDialInspectorLabel, slideMountLabel
 
@@ -168,7 +169,7 @@ enum L10n {
         .menuDarkroom: ("暗房", "Darkroom"),
         .toggleLoupeZoom: ("开关光学观片镜", "Toggle Optical Loupe"),
         .opticalLoupe: ("观片镜", "Optical Loupe"),
-        .opticalLoupeHint: ("按 Z 开关观片镜 · 滚轮切换倍率", "Press Z to toggle Loupe · Scroll to change magnification"),
+        .opticalLoupeHint: ("按 Z 开关观片镜，滚轮切换倍率", "Press Z to toggle Loupe, scroll to change magnification"),
         .toggleClippingWarnings: ("开关死黑 / 死白提示", "Toggle Clipping Warnings"),
         .shadowClippingTitle: ("阴影死黑", "Shadow Clipping"),
         .shadowClippingNone: ("无阴影死黑", "No Shadow Clipping"),
@@ -176,7 +177,7 @@ enum L10n {
         .highlightChannelOverflowTitle: ("高光通道溢出", "Highlight Channel Clipping"),
         .highlightClippingNone: ("无高光死白", "No Highlight Clipping"),
         .clippingToggleHint: ("点击或按 J 显示画布提示", "Click or press J to show canvas overlay"),
-        .clippingActiveHint: ("画布提示已开启 · 点击或按 J 关闭", "Canvas overlay active · Click or press J to hide"),
+        .clippingActiveHint: ("点击或按 J 关闭画布提示", "Click or press J to hide canvas overlay"),
         .lightTableBacklight: ("灯箱", "Light Table"),
         .lightTableBacklightHint: ("开关 5000K 灯箱背光", "Toggle 5000K Light Table Backlight"),
         .lightTableShowDeveloped: ("成片", "Developed"),
@@ -340,7 +341,7 @@ enum L10n {
         .filterY: ("蓝 ↔ 黄 (Y)", "Blue ↔ Yellow (Y)"),
 
         .toneCurves: ("影调曲线", "Tone Curve"),
-        .curveHint: ("点击/拖拽调整曲线 • 双击控制点删除", "Click/drag to shape • Double-click point to remove"),
+        .curveHint: ("点击/拖拽调整曲线，双击控制点删除", "Click/drag to shape, double-click point to remove"),
         .splitToning: ("高光暗部染色", "Split Toning"),
         .shadowTint: ("暗部染色", "Shadows"),
         .highlightTint: ("高光染色", "Highlights"),
@@ -353,7 +354,7 @@ enum L10n {
         .filmFormat: ("画幅比例", "Aspect Ratio"),
         .cropFrame: ("裁剪画面", "Crop"),
         .doneCrop: ("完成裁剪", "Done"),
-        .doneCropHint: ("按回车完成裁剪 · Esc 取消", "Press Return to apply crop · Esc to cancel"),
+        .doneCropHint: ("按回车完成裁剪，Esc 取消", "Press Return to apply crop, Esc to cancel"),
         .customAspectSection: ("自定义比例", "Custom"),
         .addCustomAspect: ("添加自定义比例", "Add Custom Ratio"),
         .addAction: ("添加", "Add"),
@@ -395,31 +396,33 @@ enum L10n {
         .editionStamp: ("编号", "EDITION"),
         .abortPrint: ("中止冲印", "Abort Print"),
         .enableDevelopingTrayAnimationLabel: ("暗房显影盘浮现动效", "Developing Tray Reveal Animation"),
+        .trayPreparingBath: ("暗房曝光，准备入盘...", "Exposing Print, Preparing Bath..."),
+        .trayPreparingInstant: ("快门曝光，准备出片...", "Exposing Film, Ejecting Print..."),
         .processBadgeBW: ("B&W · 银盐放相", "B&W · SILVER GELATIN"),
         .processBadgeC41: ("C-41 · 彩色暗房", "C-41 · RA-4 COLOR"),
         .processBadgeECN2: ("ECN-2 · 电影暗房", "ECN-2 · CINEMA LAB"),
         .processBadgeE6: ("E-6 · 反转冲印", "E-6 · REVERSAL"),
         .processBadgeInstant: ("INSTANT · 乳剂显影", "INSTANT · DIFFUSION"),
         .bwPhase1: ("浸入银盐显影液...", "Immersing in Silver Developer..."),
-        .bwPhase2: ("红安全灯 · 暗部潜影正在析出...", "Safelight · Latent Silver Emerging..."),
+        .bwPhase2: ("暗部潜影正在析出...", "Latent Silver Emerging..."),
         .bwPhase3: ("酸性停显与海波定影中...", "Stop Bath & Hypo Fixing..."),
-        .bwPhase4: ("水洗完成 · 5000K 审片灯亮起", "Washed · 5000K Viewing Light On"),
+        .bwPhase4: ("水洗完成，5000K 审片灯亮起", "Washed, 5000K Viewing Light On"),
         .c41Phase1: ("浸入 C-41 彩色显影液...", "Immersing in Color Developer..."),
-        .c41Phase2: ("三层乳剂发色 · 染料偶合中...", "Coupler Dye Development..."),
+        .c41Phase2: ("三层乳剂发色偶合中...", "Coupler Dye Development..."),
         .c41Phase3: ("漂白除银与定影（Bleach-Fix）...", "Bleach-Fix Clearing Silver..."),
-        .c41Phase4: ("水洗稳定 · 5000K 审片灯亮起", "Stabilized · 5000K Viewing Light"),
-        .ecn2Phase1: ("ECN-2 碱性预浴 · 溶解防光晕碳层（Remjet）...", "ECN-2 Pre-Bath · Dissolving Remjet Backing..."),
-        .ecn2Phase2: ("CD-3 电影显影 · 三层染料偶合中...", "CD-3 Cinema Developer · Coupler Dyes..."),
+        .c41Phase4: ("水洗稳定，5000K 审片灯亮起", "Stabilized, 5000K Viewing Light On"),
+        .ecn2Phase1: ("正在溶解防光晕碳层（Remjet）...", "Dissolving Remjet Carbon Backing..."),
+        .ecn2Phase2: ("CD-3 电影显影液发色偶合中...", "CD-3 Cinema Coupler Development..."),
         .ecn2Phase3: ("停显与漂白定影（Bleach-Fix）...", "Stop Bath & Bleach-Fix Clearing..."),
-        .ecn2Phase4: ("水洗稳定 · 5000K 电影审片灯亮起", "Stabilized · 5000K Cinema Light On"),
+        .ecn2Phase4: ("水洗稳定，5000K 电影审片灯亮起", "Stabilized, 5000K Cinema Light On"),
         .e6Phase1: ("E-6 首次显影（黑白负像）...", "E-6 First Developer (B&W)..."),
         .e6Phase2: ("化学反转曝光（Reversal）...", "Chemical Reversal Exposure..."),
         .e6Phase3: ("E-6 彩色显影与漂白定影...", "Color Developer & Bleach-Fix..."),
         .e6Phase4: ("5000K 观片灯箱背光点亮", "5000K Light Table Backlit"),
-        .instantPhase1: ("滚轴碾压药包 · 乳剂涂布...", "Spreading Developer Paste..."),
-        .instantPhase2: ("乳浊层自显影 · 潜影浮现...", "Emulsion Diffusion Developing..."),
-        .instantPhase3: ("乳浊雾消散 · 色彩稳定中...", "Opacifier Clearing · Colors Settling..."),
-        .instantPhase4: ("显影完成 · 编号落印", "Print Developed · Stamping Edition"),
+        .instantPhase1: ("滚轴正在涂布显影药膜...", "Spreading Developer Paste..."),
+        .instantPhase2: ("乳浊层自显影，潜影浮现中...", "Emulsion Diffusion Developing..."),
+        .instantPhase3: ("乳浊雾消散，色彩趋于稳定...", "Opacifier Clearing, Colors Settling..."),
+        .instantPhase4: ("显影完成，正在编号落印", "Print Developed, Stamping Edition"),
         .grainPhysicsSection: ("胶片颗粒物理仿真", "Film Grain Physics"),
         .physicsNPS: ("红绿蓝分层彩色颗粒", "Multi-Layer Color Grain"),
         .physicsCrowded: ("亮暗部真实颗粒分布", "Natural Tone Grain Curve"),
@@ -520,7 +523,6 @@ enum L10n {
         .printChangeBtn: ("更改…", "Change…"),
         .printDevelopsInTrayHint: ("在冲洗盘中显影", "Develops in chemical tray"),
         .printPreviewLabel: ("相纸预览", "Print Preview"),
-        .printPreviewMatNote: ("不写入导出文件", "Preview mat only"),
         .printAction: ("冲印", "Print"),
         .numberedPrintToggle: ("编号相纸", "Numbered Print"),
         .numberedPrintSubtitle: (
@@ -536,7 +538,7 @@ enum L10n {
             "打开包含 RAW 或照片的文件夹，开始在 5000K 灯箱上挑片与暗房冲洗",
             "Open a folder of RAW or photo files to cull on the 5000K light table and develop in the darkroom"
         ),
-        .emptyCameraBackBadge: ("空片仓 · 35MM", "EMPTY CHAMBER · 35MM"),
+        .emptyCameraBackBadge: ("空片仓", "EMPTY CHAMBER"),
 
         // About Film Box Data Sheet (§3.9)
         .aboutTitle: ("关于 Blix", "About Blix"),
@@ -548,10 +550,6 @@ enum L10n {
         .aboutProcessLabel: ("冲洗工艺", "PROCESS"),
         .aboutEngineLabel: ("核心引擎", "ENGINE"),
         .aboutFormatLabel: ("片幅规格", "FORMAT"),
-        .aboutFooterNote: (
-            "纯本地 GPU 冲洗 · 零云端上传 · 原片无损",
-            "Local GPU Darkroom · Zero Cloud · Non-Destructive"
-        ),
 
         // Rolls Sidebar Metadata (§3.8)
         .rollFrameCountFmt: ("%d 张", "%d frames"),
@@ -584,14 +582,6 @@ enum L10n {
         .easelCropRegionLabel: ("相纸夹取景区域", "Easel Crop Frame"),
         .meterLedShadowLabel: ("阴影死黑测光指示灯", "Shadow Clipping Meter LED"),
         .meterLedHighlightLabel: ("高光死白测光指示灯", "Highlight Clipping Meter LED"),
-        .meterLedShadowTooltip: (
-            "阴影死黑警告 · 悬停预览，点击或按 J 锁定画布提示",
-            "Shadow Clipping LED · Hover to peek, click or press J to lock overlay"
-        ),
-        .meterLedHighlightTooltip: (
-            "高光死白警告 · 悬停预览，点击或按 J 锁定画布提示",
-            "Highlight Clipping LED · Hover to peek, click or press J to lock overlay"
-        ),
         .shutterPrintTooltip: ("按下快门进入暗房冲印 (⇧⌘E)", "Release shutter to print (⇧⌘E)"),
         .modeDialWorkspaceLabel: ("工作区模式转盘", "Workspace Mode Dial"),
         .modeDialInspectorLabel: ("暗房参数页签转盘", "Darkroom Stage Mode Dial"),

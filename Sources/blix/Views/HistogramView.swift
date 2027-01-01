@@ -234,14 +234,16 @@ struct HistogramView: View {
 
     private func shadowTooltip(_ hist: HistogramData) -> String {
         let hint = isShadowOverlayOn ? settings.t(.clippingActiveHint) : settings.t(.clippingToggleHint)
+        let sep = settings.language == .zhHans ? "，" : ". "
         if hist.shadowClipped {
-            return "\(settings.t(.shadowClippingTitle)) · \(formatFraction(hist.shadowClippedFraction)) · \(hint)"
+            return "\(settings.t(.shadowClippingTitle)) \(formatFraction(hist.shadowClippedFraction))\(sep)\(hint)"
         }
-        return "\(settings.t(.shadowClippingNone)) · \(hint)"
+        return "\(settings.t(.shadowClippingNone))\(sep)\(hint)"
     }
 
     private func highlightTooltip(_ hist: HistogramData) -> String {
         let hint = isHighlightOverlayOn ? settings.t(.clippingActiveHint) : settings.t(.clippingToggleHint)
+        let sep = settings.language == .zhHans ? "，" : ". "
         if hist.highlightClipped {
             let title = hist.highlightAllChannelsClipped
                 ? settings.t(.highlightClippingTitle)
@@ -250,9 +252,9 @@ struct HistogramView: View {
                 hist.highlightClippedChannels,
                 allChannels: hist.highlightAllChannelsClipped
             ) ?? ""
-            return "\(title) · \(formatFraction(hist.highlightClippedFraction))\(channelSuffix) · \(hint)"
+            return "\(title) \(formatFraction(hist.highlightClippedFraction))\(channelSuffix)\(sep)\(hint)"
         }
-        return "\(settings.t(.highlightClippingNone)) · \(hint)"
+        return "\(settings.t(.highlightClippingNone))\(sep)\(hint)"
     }
 
     // MARK: - Curve Rendering

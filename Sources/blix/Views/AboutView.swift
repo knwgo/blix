@@ -123,19 +123,13 @@ struct AboutView: View {
                         .stroke(BlixTheme.subtleBorder, lineWidth: 0.75)
                 )
 
-                Text(settings.t(.aboutDesignPrinciple))
-                    .font(BlixType.bodySmall.weight(.medium))
-                    .foregroundStyle(BlixTheme.paperIvory.opacity(0.9))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
                 BlixHairline()
 
                 HStack(alignment: .center, spacing: 8) {
-                    Text(settings.t(.aboutFooterNote))
-                        .font(BlixType.caption)
-                        .foregroundStyle(BlixTheme.warmStone)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
+                    Text(settings.t(.aboutDesignPrinciple))
+                        .font(BlixType.bodySmall.weight(.medium))
+                        .foregroundStyle(BlixTheme.paperIvory.opacity(0.9))
+                        .lineLimit(1)
 
                     Spacer(minLength: 8)
 

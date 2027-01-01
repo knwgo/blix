@@ -701,7 +701,7 @@ public struct RAWMetadata: @unchecked Sendable {
         if let ss = formattedShutterSpeed { parts.append(ss) }
         if let iso = iso { parts.append("ISO \(iso)") }
         parts.append("\(width)×\(height)")
-        return parts.joined(separator: "  •  ")
+        return parts.joined(separator: " · ")
     }
 }
 

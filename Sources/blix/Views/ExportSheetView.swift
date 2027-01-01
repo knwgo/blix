@@ -29,18 +29,54 @@ struct ExportSheetView: View {
 
     // Print Bench UI state (§3.6)
     @State private var isAdvancedExpanded: Bool = false
+    @State private var isHoveringAdvanced: Bool = false
     @State private var previewImage: NSImage?
     @State private var isLoadingPreview: Bool = false
 
-    // Stage 4 Transition #3: Mechanical shutter blink overlay
-    @State private var isShutterBlinking: Bool = false
-    @State private var shutterBladeClosure: CGFloat = 0.0
-    @State private var reducedBlinkOpacity: Double = 0.0
+    // Unified Print Bench -> Darkroom Developing Tray transition state
+    private enum PrintBenchPhase: Equatable {
+        case bench
+        case morphingToTray
+        case tray
+    }
 
-    // Developing Bath Reveal state (preserved 100%)
-    @State private var bathStageIndex: Int = 0
-    @State private var isBathAnimating: Bool = false
+    private final class ExportCancellationBox {
+        var isAborted: Bool = false
+    }
+
+    private struct ReadyTrayPayload {
+        let writtenURL: URL
+        let recipe: BlindDevelopRecipe
+        let media: PreparedTrayMedia?
+        let fallbackImage: NSImage?
+        let stagingDir: URL?
+        let finalDestURL: URL
+        let conflictPolicy: ExportConflictPolicy
+        let rawURL: URL
+    }
+
+    @State private var phase: PrintBenchPhase = .bench
+    @State private var isSubmitting: Bool = false
+    @State private var lockedEditionStamp: String?
+    @State private var benchMeasuredSize: CGSize = CGSize(width: 580, height: 472)
+    @State private var benchContentOpacity: Double = 1.0
+    @State private var benchContentScale: CGFloat = 1.0
+    @State private var morphStartSize: CGSize = CGSize(width: 580, height: 472)
+    @State private var morphTargetSize: CGSize = CGSize(width: 760, height: 634)
+    @State private var morphStartDate: Date = Date()
+    @State private var morphDuration: Double = 0.26
+    @State private var trayContentOpacity: Double = 0.0
+    @State private var trayContentScale: CGFloat = 0.992
+    @State private var isTrayPreparing: Bool = false
+    @State private var trayPrepStartDate: Date?
+    @State private var trayReadyToImmerse: Bool = false
+    @State private var pendingReadyPayload: ReadyTrayPayload?
+    @State private var transitionTask: Task<Void, Never>?
+    @State private var activeExportBox: ExportCancellationBox?
+
+    // Developing Bath Reveal state
     @State private var revealedURL: URL?
+    @State private var revealedMedia: PreparedTrayMedia?
     @State private var revealedImage: NSImage?
     @State private var revealedRecipe: BlindDevelopRecipe?
     @State private var revealedProcess: FilmProcess = .colorNegative
@@ -110,39 +146,116 @@ struct ExportSheetView: View {
         return "\(folderPart) · \(resPart) · JPEG"
     }
 
+    private var displayedEditionStamp: String {
+        lockedEditionStamp ?? viewModel.nextPrintEditionPreviewStamp
+    }
+
+    private var targetTrayAspect: CGFloat {
+        if let media = revealedMedia, media.pixelSize.height > 0 {
+            return media.pixelSize.width / media.pixelSize.height
+        }
+        if let img = revealedImage, img.size.height > 0 {
+            return img.size.width / img.size.height
+        }
+        let dims = previewDimensions
+        if dims.height > 0 {
+            return CGFloat(dims.width) / CGFloat(dims.height)
+        }
+        return 1.5
+    }
+
     private var revealWindowWidth: CGFloat {
-        guard let img = revealedImage, img.size.height > 0 else { return 760 }
-        let aspect = img.size.width / img.size.height
+        let aspect = targetTrayAspect
         if aspect < 0.88 { return 560 }
         if aspect <= 1.12 { return 620 }
         return 760
     }
 
     private var revealTrayHeight: CGFloat {
-        guard let img = revealedImage, img.size.height > 0 else { return 490 }
-        let aspect = img.size.width / img.size.height
+        let aspect = targetTrayAspect
         if aspect < 0.88 { return 580 }
         if aspect <= 1.12 { return 540 }
         return 490
     }
 
-    var body: some View {
-        ZStack {
-            VStack(alignment: .leading, spacing: 0) {
-                if let recipe = revealedRecipe, let url = revealedURL {
-                    revealCardView(recipe: recipe, url: url)
-                        .padding(24)
-                } else {
-                    printBenchFormView
-                }
-            }
+    // Exact height of revealCardView while preparing/developing:
+    // 24 (top pad) + 44 (header) + 16 (gap) + revealTrayHeight + 12 (gap) + 24 (abort bar) + 24 (bottom pad)
+    private var revealDevelopingWindowHeight: CGFloat {
+        revealTrayHeight + 144
+    }
 
-            if isShutterBlinking {
-                shutterBlinkOverlay
-                    .allowsHitTesting(true)
+    private var revealCompletedWindowHeight: CGFloat {
+        revealTrayHeight + 230
+    }
+
+    private func morphProgress(at date: Date) -> Double {
+        let raw = max(0.0, min(1.0, date.timeIntervalSince(morphStartDate) / max(0.01, morphDuration)))
+        return raw < 0.5
+            ? 4.0 * raw * raw * raw
+            : 1.0 - pow(-2.0 * raw + 2.0, 3.0) / 2.0
+    }
+
+    private func interpolatedMorphSize(progress: Double) -> CGSize {
+        let w = (morphStartSize.width + (morphTargetSize.width - morphStartSize.width) * progress).rounded()
+        let h = (morphStartSize.height + (morphTargetSize.height - morphStartSize.height) * progress).rounded()
+        return CGSize(width: max(320, w), height: max(240, h))
+    }
+
+    private func processAmbientGlowColor(for process: FilmProcess) -> Color {
+        switch process {
+        case .bwNegative:
+            return BlixTheme.safelightCrimson
+        case .colorNegative:
+            return Color(red: 0.84, green: 0.44, blue: 0.14)
+        case .cinemaNegative:
+            return Color(red: 0.42, green: 0.68, blue: 0.74)
+        case .slide:
+            return BlixTheme.safelightAmber
+        case .instant:
+            return Color(white: 0.48)
+        }
+    }
+
+    var body: some View {
+        Group {
+            switch phase {
+            case .bench:
+                printBenchFormView
+                    .opacity(benchContentOpacity)
+                    .scaleEffect(benchContentScale)
+                    .frame(width: 580)
+                    .background(
+                        GeometryReader { geo in
+                            Color.clear
+                                .onAppear {
+                                    if geo.size.width > 100, geo.size.height > 100 {
+                                        benchMeasuredSize = geo.size
+                                    }
+                                }
+                                .onChange(of: geo.size) { _, newSize in
+                                    if phase == .bench, newSize.width > 100, newSize.height > 100 {
+                                        benchMeasuredSize = newSize
+                                    }
+                                }
+                        }
+                    )
+
+            case .morphingToTray:
+                TimelineView(.animation(paused: false)) { context in
+                    let p = morphProgress(at: context.date)
+                    let sz = interpolatedMorphSize(progress: p)
+                    morphingDarkroomBridgeView(progress: p)
+                        .frame(width: sz.width, height: sz.height)
+                }
+
+            case .tray:
+                revealCardView
+                    .padding(24)
+                    .opacity(trayContentOpacity)
+                    .scaleEffect(trayContentScale)
+                    .frame(width: revealWindowWidth)
             }
         }
-        .frame(width: revealedRecipe != nil ? revealWindowWidth : 580)
         .background(BlixTheme.panelBg)
         .preferredColorScheme(.dark)
         .onAppear {
@@ -162,20 +275,26 @@ struct ExportSheetView: View {
             companionResolution = settings.defaultCompanionResolution
             companionLimitFileSize = settings.defaultCompanionLimitFileSize
             companionMaxFileSizeMB = settings.defaultCompanionMaxFileSizeMB
+            DevelopingTrayMetalView.prewarmPipeline()
         }
         .task {
             await loadPrintBenchPreview()
         }
         .onDisappear {
+            transitionTask?.cancel()
+            transitionTask = nil
             trayTimelineTask?.cancel()
             trayTimelineTask = nil
-            cleanupPendingStaging(rollbackEdition: !trayRevealCompleted)
+            if !trayRevealCompleted {
+                activeExportBox?.isAborted = true
+                cleanupPendingStaging(rollbackEdition: true)
+            }
         }
-        .interactiveDismissDisabled(isTrayDeveloping || isShutterBlinking)
+        .interactiveDismissDisabled(phase == .morphingToTray || isTrayPreparing || isTrayDeveloping || isSubmitting)
     }
 
     private func loadPrintBenchPreview() async {
-        guard revealedRecipe == nil else { return }
+        guard phase == .bench else { return }
         if previewImage == nil, let url = viewModel.selectedItemURL {
             previewImage = viewModel.displayThumbnail(for: url)
         }
@@ -187,37 +306,22 @@ struct ExportSheetView: View {
         }
     }
 
-    // MARK: - Stage 4 Transition #3: Mechanical Shutter Blade Blink Overlay
+    // MARK: - Smooth Darkroom Bridge View (During Centered Sheet Size Morph)
 
-    private var shutterBlinkOverlay: some View {
-        GeometryReader { geo in
-            if reduceMotion {
-                BlixTheme.obsidianBg
-                    .opacity(reducedBlinkOpacity)
-            } else {
-                let bladeHeight = (geo.size.height * 0.5) * shutterBladeClosure
-                ZStack {
-                    VStack(spacing: 0) {
-                        BlixTheme.obsidianBg
-                            .frame(height: bladeHeight)
-                            .overlay(alignment: .bottom) {
-                                Rectangle()
-                                    .fill(Color.white.opacity(shutterBladeClosure > 0.05 ? 0.14 : 0.0))
-                                    .frame(height: 1)
-                            }
-                        Spacer(minLength: 0)
-                        BlixTheme.obsidianBg
-                            .frame(height: bladeHeight)
-                            .overlay(alignment: .top) {
-                                Rectangle()
-                                    .fill(Color.white.opacity(shutterBladeClosure > 0.05 ? 0.14 : 0.0))
-                                    .frame(height: 1)
-                            }
-                    }
-                }
-            }
+    private func morphingDarkroomBridgeView(progress: Double) -> some View {
+        let glowColor = processAmbientGlowColor(for: revealedProcess)
+        return ZStack {
+            BlixTheme.panelBg
+            RadialGradient(
+                colors: [
+                    glowColor.opacity(0.11 * progress),
+                    Color.clear
+                ],
+                center: .center,
+                startRadius: 20,
+                endRadius: 340
+            )
         }
-        .ignoresSafeArea()
     }
 
     // MARK: - Print Bench Form (§3.6 + P0-4 Above-the-Fold Ritual Toggles)
@@ -242,8 +346,8 @@ struct ExportSheetView: View {
 
                 Spacer(minLength: 10)
 
-                // Read-only next edition number preview (NEVER mutates printEditionCounter)
-                Text(viewModel.nextPrintEditionPreviewStamp)
+                // Read-only next edition number preview (locked once Print is pressed so it never jumps mid-export)
+                Text(displayedEditionStamp)
                     .blixEngraving(size: 12, tracking: 0.8)
                     .foregroundStyle(numberedPrint ? BlixTheme.paperIvory : BlixTheme.mutedStone)
                     .fixedSize()
@@ -281,40 +385,19 @@ struct ExportSheetView: View {
             advancedDisclosureSection
                 .padding(.horizontal, 20)
                 .padding(.vertical, 12)
+                .disabled(isSubmitting)
 
-            if isBathAnimating || viewModel.isExporting || exportStatus != nil {
-                VStack(alignment: .leading, spacing: 6) {
-                    if isBathAnimating {
-                        developingBathProgressView
-                    } else if viewModel.isExporting {
-                        VStack(alignment: .leading, spacing: 6) {
-                            ProgressView(value: viewModel.exportProgress)
-                                .tint(BlixTheme.paperIvory)
-                            let progressText = settings.t(.exportingProgress)
-                            Group {
-                                if progressText.containsCJK {
-                                    Text(progressText)
-                                        .font(BlixType.caption.weight(.medium))
-                                } else {
-                                    Text(progressText)
-                                        .blixEngraving(size: 10, tracking: 0.4)
-                                }
-                            }
-                            .foregroundStyle(BlixTheme.warmStone)
-                        }
-                    } else if let status = exportStatus {
-                        Text(status)
-                            .font(BlixType.bodySmall)
-                            .foregroundStyle(BlixTheme.silverInk)
-                    }
-                }
-                .padding(.horizontal, 20)
-                .padding(.bottom, 12)
+            if let status = exportStatus, !isSubmitting {
+                Text(status)
+                    .font(BlixType.bodySmall)
+                    .foregroundStyle(BlixTheme.silverInk)
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 12)
             }
 
             BlixHairline()
 
-            // Bottom Top-Plate Action Bar (Sole Vermilion ShutterButton)
+            // Bottom Top-Plate Action Bar (Sole Vermilion ShutterButton; switches smoothly in-place while exporting)
             HStack(alignment: .center, spacing: 8) {
                 if viewModel.metadata != nil {
                     Text("\(previewDimensions.width) × \(previewDimensions.height) px")
@@ -325,24 +408,46 @@ struct ExportSheetView: View {
 
                 Spacer()
 
-                BlixPillButton(
-                    settings.t(.cancel),
-                    style: .ghost,
-                    isDisabled: isBathAnimating || isShutterBlinking
-                ) {
-                    dismiss()
-                }
-                .keyboardShortcut(.cancelAction)
+                if isSubmitting {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(BlixTheme.paperIvory)
+                        let progressText = settings.t(.exportingProgress)
+                        Group {
+                            if progressText.containsCJK {
+                                Text(progressText)
+                                    .font(BlixType.bodySmall.weight(.medium))
+                            } else {
+                                Text(progressText)
+                                    .blixEngraving(size: 10, tracking: 0.4)
+                            }
+                        }
+                        .foregroundStyle(BlixTheme.silverInk)
+                    }
+                    .frame(height: 30)
+                    .transition(.opacity)
+                } else {
+                    BlixPillButton(
+                        settings.t(.cancel),
+                        style: .ghost,
+                        isDisabled: isSubmitting
+                    ) {
+                        dismiss()
+                    }
+                    .keyboardShortcut(.cancelAction)
 
-                ShutterButton(
-                    title: settings.t(.printAction),
-                    icon: .printFiber,
-                    sound: .none,
-                    isDisabled: viewModel.isExporting || isBathAnimating || isShutterBlinking || viewModel.metadata == nil
-                ) {
-                    triggerPrintWithShutterBlink()
+                    ShutterButton(
+                        title: settings.t(.printAction),
+                        icon: .printFiber,
+                        sound: .none,
+                        isDisabled: viewModel.isExporting || isSubmitting || viewModel.metadata == nil
+                    ) {
+                        triggerPrint()
+                    }
                 }
             }
+            .animation(BlixMotion.resolve(BlixMotion.panel, reduceMotion: reduceMotion), value: isSubmitting)
             .padding(.horizontal, 20)
             .padding(.vertical, 12)
             .blixTopPlate()
@@ -354,10 +459,9 @@ struct ExportSheetView: View {
     private var printPaperPreviewColumn: some View {
         let warmPaperMat = Color(red: 0.918, green: 0.906, blue: 0.878) // #EAE7E0 preview mat ONLY
 
-        return VStack(alignment: .leading, spacing: 8) {
-            VStack(spacing: 10) {
-                ZStack {
-                    Color(white: 0.10)
+        return VStack(spacing: 10) {
+            ZStack {
+                Color(white: 0.10)
 
                     if let img = previewImage {
                         Image(nsImage: img)
@@ -423,7 +527,7 @@ struct ExportSheetView: View {
 
                     Spacer(minLength: 4)
 
-                    Text(viewModel.nextPrintEditionPreviewStamp)
+                    Text(displayedEditionStamp)
                         .blixEngraving(size: 10, tracking: 0.6)
                         .foregroundStyle(Color(white: 0.28))
                         .fixedSize()
@@ -431,39 +535,17 @@ struct ExportSheetView: View {
                         .animation(BlixMotion.resolve(BlixMotion.panel, reduceMotion: reduceMotion), value: numberedPrint)
                 }
                 .frame(minHeight: 16)
-            }
-            .padding(.top, 12)
-            .padding(.horizontal, 12)
-            .padding(.bottom, 10)
-            .background(warmPaperMat, in: RoundedRectangle(cornerRadius: BlixTheme.radiusTight))
-            .overlay(
-                RoundedRectangle(cornerRadius: BlixTheme.radiusTight)
-                    .stroke(Color.black.opacity(0.28), lineWidth: 0.75)
-            )
-            .shadow(color: Color.black.opacity(0.36), radius: 8, y: 3)
-            .accessibilityLabel(settings.t(.printPreviewLabel))
-
-            HStack(alignment: .center, spacing: 6) {
-                let previewLabel = settings.t(.printPreviewLabel)
-                Group {
-                    if previewLabel.containsCJK {
-                        Text(previewLabel)
-                            .font(BlixType.caption.weight(.semibold))
-                    } else {
-                        Text(previewLabel)
-                            .blixEngraving(size: 10, tracking: 0.5, uppercase: true)
-                    }
-                }
-                .foregroundStyle(BlixTheme.warmStone)
-                Circle()
-                    .fill(BlixTheme.mutedStone.opacity(0.75))
-                    .frame(width: 2.5, height: 2.5)
-                Text(settings.t(.printPreviewMatNote))
-                    .font(BlixType.caption)
-                    .foregroundStyle(BlixTheme.mutedStone)
-                    .lineLimit(1)
-            }
         }
+        .padding(.top, 12)
+        .padding(.horizontal, 12)
+        .padding(.bottom, 10)
+        .background(warmPaperMat, in: RoundedRectangle(cornerRadius: BlixTheme.radiusTight))
+        .overlay(
+            RoundedRectangle(cornerRadius: BlixTheme.radiusTight)
+                .stroke(Color.black.opacity(0.28), lineWidth: 0.75)
+        )
+        .shadow(color: Color.black.opacity(0.36), radius: 8, y: 3)
+        .accessibilityLabel(settings.t(.printPreviewLabel))
     }
 
     // MARK: - Right Column (~48%): Ritual Toggles & Compact Summary
@@ -523,24 +605,51 @@ struct ExportSheetView: View {
                     .stroke(BlixTheme.subtleBorder, lineWidth: 0.75)
             )
         }
+        .disabled(isSubmitting)
     }
 
     // MARK: - Collapsible Advanced Technical Settings
 
     private var advancedDisclosureSection: some View {
-        DisclosureGroup(
-            isExpanded: Binding(
-                get: { isAdvancedExpanded },
-                set: { newValue in
-                    withAnimation(BlixMotion.resolve(BlixMotion.panel, reduceMotion: reduceMotion)) {
-                        isAdvancedExpanded = newValue
-                    }
-                    BlixFeedback.shared.dialDetent()
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                withAnimation(BlixMotion.resolve(BlixMotion.panel, reduceMotion: reduceMotion)) {
+                    isAdvancedExpanded.toggle()
                 }
-            )
-        ) {
-            ScrollView(.vertical, showsIndicators: true) {
-                VStack(alignment: .leading, spacing: 12) {
+                BlixFeedback.shared.dialDetent()
+            } label: {
+                HStack(spacing: 6) {
+                    BlixIconView(icon: .chevronRight, size: 10, weight: .semibold)
+                        .foregroundStyle(
+                            isAdvancedExpanded || isHoveringAdvanced
+                                ? BlixTheme.paperIvory
+                                : BlixTheme.silverInk
+                        )
+                        .rotationEffect(.degrees(isAdvancedExpanded ? 90 : 0))
+                        .animation(BlixMotion.resolve(BlixMotion.panel, reduceMotion: reduceMotion), value: isAdvancedExpanded)
+
+                    Text(settings.t(.printAdvancedSection))
+                        .font(BlixType.body.weight(.semibold))
+                        .foregroundStyle(
+                            isAdvancedExpanded || isHoveringAdvanced
+                                ? BlixTheme.paperIvory
+                                : BlixTheme.paperIvory.opacity(0.92)
+                        )
+
+                    Spacer()
+                }
+                .padding(.vertical, 2)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .blixCursor(.pointingHand)
+            .onHover { hovering in
+                isHoveringAdvanced = hovering
+            }
+
+            if isAdvancedExpanded {
+                ScrollView(.vertical, showsIndicators: true) {
+                    VStack(alignment: .leading, spacing: 12) {
                     // 1. Destination & Naming
                     ExportTicketPlate(title: settings.t(.settingsDestSection)) {
                         ExportTicketRow(title: settings.t(.exportFolderLabel)) {
@@ -796,65 +905,11 @@ struct ExportSheetView: View {
                 }
                 .padding(.top, 10)
                 .padding(.bottom, 4)
-            }
-            .frame(maxHeight: 268)
-        } label: {
-            HStack(spacing: 8) {
-                Text(settings.t(.printAdvancedSection))
-                    .font(BlixType.body.weight(.semibold))
-                    .foregroundStyle(BlixTheme.paperIvory)
-
-                Text("\(settings.t(.colorSpace)) · \(settings.t(.resolution)) · \(settings.t(.jpegQuality)) · EXIF")
-                    .font(BlixType.caption)
-                    .foregroundStyle(BlixTheme.warmStone)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-
-                Spacer()
-            }
-            .contentShape(Rectangle())
-            .blixCursor(.pointingHand)
-        }
-        .tint(BlixTheme.silverInk)
-    }
-
-    // MARK: - Developing Bath Progress
-
-    private var developingBathProgressView: some View {
-        let stages = [
-            settings.t(.bathDeveloping),
-            settings.t(.bathStop),
-            settings.t(.bathFixing)
-        ]
-        let stageText = stages[min(bathStageIndex, stages.count - 1)]
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .center, spacing: 8) {
-                Circle()
-                    .fill(BlixTheme.vermilion)
-                    .frame(width: 6.5, height: 6.5)
-                    .shadow(color: BlixTheme.vermilion.opacity(0.75), radius: 3)
-                Group {
-                    if stageText.containsCJK {
-                        Text(stageText)
-                            .font(BlixType.bodySmall.weight(.semibold))
-                    } else {
-                        Text(stageText)
-                            .blixEngraving(size: 11, tracking: 0.5)
-                    }
                 }
-                .foregroundStyle(BlixTheme.paperIvory)
-                Spacer()
+                .frame(maxHeight: 268)
+                .transition(.opacity)
             }
-            ProgressView()
-                .progressViewStyle(.linear)
-                .tint(BlixTheme.paperIvory)
         }
-        .padding(10)
-        .background(BlixTheme.recessBg, in: RoundedRectangle(cornerRadius: BlixTheme.radiusControl))
-        .overlay(
-            RoundedRectangle(cornerRadius: BlixTheme.radiusControl)
-                .stroke(BlixTheme.subtleBorder, lineWidth: 0.75)
-        )
     }
 
     // MARK: - One-of-One Print Reveal Card (5-Process Physical Metal Developing Tray)
@@ -892,7 +947,7 @@ struct ExportSheetView: View {
         }
     }
 
-    private func computeStageMeta(process: FilmProcess, elapsed: Double, completed: Bool) -> TrayStageMeta {
+    private func computeStageMeta(process: FilmProcess, elapsed: Double, preparing: Bool, completed: Bool) -> TrayStageMeta {
         let badge = processBadgeText(for: process)
         let dur = trayDuration(for: process)
         if completed {
@@ -902,6 +957,25 @@ struct ExportSheetView: View {
                 processBadge: badge,
                 indicatorColor: BlixTheme.safelightAmber,
                 slipOpacity: 1.0
+            )
+        }
+        if preparing {
+            let prepTitle = (process == .instant)
+                ? settings.t(.trayPreparingInstant)
+                : settings.t(.trayPreparingBath)
+            let indicator: Color
+            switch process {
+            case .bwNegative: indicator = BlixTheme.safelightCrimson
+            case .colorNegative: indicator = Color(red: 0.84, green: 0.44, blue: 0.14)
+            case .cinemaNegative: indicator = Color(red: 0.42, green: 0.68, blue: 0.74)
+            case .slide, .instant: indicator = BlixTheme.safelightAmber
+            }
+            return TrayStageMeta(
+                stageIndex: -1,
+                stageTitle: prepTitle,
+                processBadge: badge,
+                indicatorColor: indicator,
+                slipOpacity: 0.0
             )
         }
 
@@ -1185,9 +1259,15 @@ struct ExportSheetView: View {
     }
 
     private func abortTrayDevelop() {
+        activeExportBox?.isAborted = true
+        transitionTask?.cancel()
+        transitionTask = nil
         trayTimelineTask?.cancel()
         trayTimelineTask = nil
+        pendingReadyPayload = nil
+        isTrayPreparing = false
         isTrayDeveloping = false
+        isSubmitting = false
         cleanupPendingStaging(rollbackEdition: true)
         dismiss()
     }
@@ -1209,22 +1289,32 @@ struct ExportSheetView: View {
         }
     }
 
-    private func revealCardView(recipe: BlindDevelopRecipe, url: URL) -> some View {
+    private var revealCardView: some View {
         let process = revealedProcess
         let totalDur = trayDuration(for: process)
 
-        return TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !isTrayDeveloping)) { context in
+        return TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !(isTrayPreparing || isTrayDeveloping))) { context in
             let elapsed: Double = {
                 if trayRevealCompleted { return totalDur }
+                if isTrayPreparing {
+                    guard let prepStart = trayPrepStartDate else { return 0 }
+                    return max(0, context.date.timeIntervalSince(prepStart))
+                }
                 guard let start = trayStartDate else { return 0 }
                 return max(0, min(totalDur, context.date.timeIntervalSince(start)))
             }()
 
-            let meta = computeStageMeta(process: process, elapsed: elapsed, completed: trayRevealCompleted)
+            let displayTimerSeconds: Double = isTrayPreparing ? 0.0 : elapsed
+            let meta = computeStageMeta(
+                process: process,
+                elapsed: displayTimerSeconds,
+                preparing: isTrayPreparing,
+                completed: trayRevealCompleted
+            )
             let pulse = 0.62 + 0.38 * sin(elapsed * 2.4)
 
-            VStack(alignment: .leading, spacing: 16) {
-                // Darkroom Enlarger Timer Header
+            VStack(alignment: .leading, spacing: 0) {
+                // Darkroom Enlarger Timer Header (locked 44pt height for 0.0pt morph handover)
                 HStack(spacing: 12) {
                     ZStack {
                         Circle()
@@ -1242,7 +1332,10 @@ struct ExportSheetView: View {
                         Text(meta.stageTitle)
                             .font(BlixType.title)
                             .foregroundStyle(BlixTheme.paperIvory)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                             .contentTransition(.opacity)
+                            .animation(BlixMotion.resolve(.easeInOut(duration: 0.28), reduceMotion: reduceMotion), value: meta.stageTitle)
 
                         HStack(alignment: .center, spacing: 8) {
                             Group {
@@ -1259,15 +1352,19 @@ struct ExportSheetView: View {
 
                             HStack(alignment: .center, spacing: 4) {
                                 ForEach(0..<4, id: \.self) { idx in
+                                    let isActiveDot = (idx == meta.stageIndex && !trayRevealCompleted)
+                                    let isPrepFirstDot = (isTrayPreparing && idx == 0)
                                     RoundedRectangle(cornerRadius: 1)
                                         .fill(
                                             idx < meta.stageIndex || trayRevealCompleted
                                                 ? BlixTheme.paperIvory.opacity(0.85)
-                                                : (idx == meta.stageIndex
+                                                : (isActiveDot
                                                    ? meta.indicatorColor
-                                                   : BlixTheme.mutedStone.opacity(0.45))
+                                                   : (isPrepFirstDot
+                                                      ? meta.indicatorColor.opacity(0.45 + 0.35 * pulse)
+                                                      : BlixTheme.mutedStone.opacity(0.45)))
                                         )
-                                        .frame(width: idx == meta.stageIndex && !trayRevealCompleted ? 12 : 5, height: 3.5)
+                                        .frame(width: isActiveDot ? 12 : 5, height: 3.5)
                                         .animation(BlixMotion.resolve(.easeInOut(duration: 0.35), reduceMotion: reduceMotion), value: meta.stageIndex)
                                 }
                             }
@@ -1276,7 +1373,7 @@ struct ExportSheetView: View {
 
                     Spacer()
 
-                    if stampSettled {
+                    if stampSettled, let recipe = revealedRecipe {
                         if recipe.editionNumber > 0 {
                             let stampLabel = settings.t(.editionStamp)
                             HStack(alignment: .center, spacing: 5) {
@@ -1308,9 +1405,10 @@ struct ExportSheetView: View {
                             .transition(reduceMotion ? .opacity : .scale(scale: 1.12).combined(with: .opacity))
                         }
                     } else {
-                        Text(formatDarkroomTimer(elapsed))
+                        Text(formatDarkroomTimer(displayTimerSeconds))
                             .blixEngraving(size: 14, tracking: 0.8)
                             .foregroundStyle(meta.indicatorColor)
+                            .opacity(isTrayPreparing ? 0.72 : 1.0)
                             .shadow(color: meta.indicatorColor.opacity(0.55), radius: 5)
                             .padding(.horizontal, 12)
                             .frame(height: 26)
@@ -1324,21 +1422,22 @@ struct ExportSheetView: View {
                             )
                     }
                 }
+                .frame(height: 44)
+
+                Spacer().frame(height: 16)
 
                 // Real-time Metal Physical Optical-Density Developing Tray
                 ZStack {
-                    if let img = revealedImage {
-                        DevelopingTrayMetalView(
-                            image: img,
-                            process: process,
-                            elapsed: elapsed,
-                            duration: totalDur,
-                            seed: recipe.seed,
-                            isCompleted: trayRevealCompleted
-                        )
-                    } else {
-                        BlixTheme.obsidianBg
-                    }
+                    DevelopingTrayMetalView(
+                        image: revealedImage,
+                        preparedMedia: revealedMedia,
+                        process: process,
+                        elapsed: elapsed,
+                        duration: totalDur,
+                        seed: revealedRecipe?.seed ?? 1,
+                        isPreparing: isTrayPreparing || (revealedMedia == nil && revealedImage == nil),
+                        isCompleted: trayRevealCompleted
+                    )
                 }
                 .frame(height: revealTrayHeight)
                 .clipShape(RoundedRectangle(cornerRadius: 12))
@@ -1357,11 +1456,10 @@ struct ExportSheetView: View {
                         )
                 )
                 .shadow(color: Color.black.opacity(0.45), radius: 14, y: 6)
-                .onAppear {
-                    startTrayReveal()
-                }
 
-                if trayRevealCompleted {
+                if trayRevealCompleted, let recipe = revealedRecipe, let url = revealedURL {
+                    Spacer().frame(height: 16)
+
                     // Darkroom Provenance Slip (only revealed once print is fixed and committed)
                     VStack(alignment: .leading, spacing: 4) {
                         Text(
@@ -1393,6 +1491,8 @@ struct ExportSheetView: View {
                     )
                     .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .bottom)))
 
+                    Spacer().frame(height: 16)
+
                     HStack {
                         BlixPillButton(
                             settings.t(.showInFinder),
@@ -1414,6 +1514,8 @@ struct ExportSheetView: View {
                     }
                     .transition(.opacity)
                 } else {
+                    Spacer().frame(height: 12)
+
                     HStack {
                         Spacer()
                         Button {
@@ -1434,7 +1536,7 @@ struct ExportSheetView: View {
                         }
                         .keyboardShortcut(.cancelAction)
                     }
-                    .padding(.top, -4)
+                    .frame(height: 24)
                 }
             }
         }
@@ -1489,115 +1591,269 @@ struct ExportSheetView: View {
         return url
     }
 
-    private func triggerPrintWithShutterBlink() {
-        guard let meta = viewModel.metadata, !isShutterBlinking else { return }
+    private func triggerPrint() {
+        guard let meta = viewModel.metadata, phase == .bench, !isSubmitting else { return }
         guard let destURL = resolveExportDestinationURL(for: meta) else { return }
 
+        exportStatus = nil
+        isSubmitting = true
+        lockedEditionStamp = viewModel.nextPrintEditionPreviewStamp
         BlixFeedback.shared.shutterRelease()
 
-        Task { @MainActor in
-            isShutterBlinking = true
-            if reduceMotion {
-                withAnimation(BlixMotion.reduced) {
-                    reducedBlinkOpacity = 0.35
-                }
-                try? await Task.sleep(nanoseconds: 70_000_000)
-                withAnimation(BlixMotion.reduced) {
-                    reducedBlinkOpacity = 0.0
-                }
-                try? await Task.sleep(nanoseconds: 70_000_000)
-            } else {
-                shutterBladeClosure = 0.0
-                withAnimation(BlixMotion.shutterClose) {
-                    shutterBladeClosure = 1.0
-                }
-                try? await Task.sleep(nanoseconds: 65_000_000)
-                withAnimation(BlixMotion.shutterOpen) {
-                    shutterBladeClosure = 0.0
-                }
-                try? await Task.sleep(nanoseconds: 95_000_000)
-            }
-            isShutterBlinking = false
-            startSingleExport(meta: meta, destURL: destURL)
-        }
-    }
-
-    private func startSingleExport(meta: RAWMetadata, destURL: URL) {
         let spec = buildExportSpec()
+        let selectedProcess = CuratedFilmCatalog.stock(for: viewModel.params.filmLUT.selectedPresetID)?.process ?? .colorNegative
+        revealedProcess = selectedProcess
+
         if oneOfOnePrint {
             let useStagingForTray = settings.enableDevelopingTrayAnimation && !reduceMotion
+            let cancelBox = ExportCancellationBox()
+            activeExportBox = cancelBox
+
             let exportTargetURL: URL
             var createdStagingDir: URL? = nil
-
             if useStagingForTray {
                 let stageDir = FileManager.default.temporaryDirectory
                     .appendingPathComponent("blix-tray-\(UUID().uuidString)", isDirectory: true)
                 try? FileManager.default.createDirectory(at: stageDir, withIntermediateDirectories: true)
                 createdStagingDir = stageDir
                 exportTargetURL = stageDir.appendingPathComponent(destURL.lastPathComponent)
+
+                // Immediately begin smooth Print Bench -> Obsidian Developing Tray transition
+                // in parallel with background GPU rendering (zero fake progress box, zero teleport).
+                startSmoothTransitionIntoTray(cancelBox: cancelBox)
             } else {
                 exportTargetURL = destURL
             }
 
-            isBathAnimating = true
-            bathStageIndex = 0
-            let startTime = Date()
-
-            Task {
-                try? await Task.sleep(nanoseconds: 280_000_000)
-                bathStageIndex = 1
-                try? await Task.sleep(nanoseconds: 280_000_000)
-                bathStageIndex = 2
-            }
-
             viewModel.exportJPEG(spec: spec, to: exportTargetURL, deferMarkPrinted: useStagingForTray) { result in
                 Task { @MainActor in
-                    let elapsed = Date().timeIntervalSince(startTime)
-                    if elapsed < 0.35 {
-                        try? await Task.sleep(nanoseconds: UInt64((0.35 - elapsed) * 1_000_000_000))
-                    }
-                    isBathAnimating = false
                     switch result {
                     case .success(let (writtenURL, recipe)):
-                        if let recipe = recipe {
-                            self.revealedProcess = CuratedFilmCatalog.stock(for: viewModel.params.filmLUT.selectedPresetID)?.process ?? .colorNegative
-                            if useStagingForTray, let stageDir = createdStagingDir {
-                                self.pendingStagingDir = stageDir
-                                self.pendingStagedMasterURL = writtenURL
-                                self.pendingFinalDestURL = destURL
-                                self.pendingConflictPolicy = spec.conflictPolicy
-                                self.pendingRawURL = meta.fileURL
+                        if cancelBox.isAborted {
+                            if let dir = createdStagingDir {
+                                try? FileManager.default.removeItem(at: dir)
                             }
-                            self.revealedURL = writtenURL
-                            self.revealedImage = NSImage(contentsOf: writtenURL)
-                            self.trayRevealCompleted = false
-                            self.stampSettled = false
-                            self.revealedRecipe = recipe
-                        } else {
-                            if let stageDir = createdStagingDir {
-                                try? FileManager.default.removeItem(at: stageDir)
+                            if let ed = recipe?.editionNumber, ed > 0 {
+                                settings.rollbackPrintEditionNumber(ifCurrentEquals: ed)
+                            }
+                            return
+                        }
+
+                        guard let recipe else {
+                            if let dir = createdStagingDir {
+                                try? FileManager.default.removeItem(at: dir)
                             }
                             dismiss()
+                            return
                         }
+
+                        // Subsample, color-normalize & pre-upload Metal texture off the main thread
+                        let prepared = await Task.detached(priority: .userInitiated) {
+                            DevelopingTrayMetalView.prepareTrayMedia(from: writtenURL)
+                        }.value
+
+                        if cancelBox.isAborted {
+                            if let dir = createdStagingDir {
+                                try? FileManager.default.removeItem(at: dir)
+                            }
+                            if recipe.editionNumber > 0 {
+                                settings.rollbackPrintEditionNumber(ifCurrentEquals: recipe.editionNumber)
+                            }
+                            return
+                        }
+
+                        let fallbackImg: NSImage? = prepared == nil ? NSImage(contentsOf: writtenURL) : nil
+                        let payload = ReadyTrayPayload(
+                            writtenURL: writtenURL,
+                            recipe: recipe,
+                            media: prepared,
+                            fallbackImage: fallbackImg,
+                            stagingDir: createdStagingDir,
+                            finalDestURL: destURL,
+                            conflictPolicy: spec.conflictPolicy,
+                            rawURL: meta.fileURL
+                        )
+
+                        if useStagingForTray {
+                            handleReadyTrayPayload(payload)
+                        } else {
+                            transitionBenchToCompletedReveal(with: payload)
+                        }
+
                     case .failure(let err):
-                        if let stageDir = createdStagingDir {
-                            try? FileManager.default.removeItem(at: stageDir)
+                        if let dir = createdStagingDir {
+                            try? FileManager.default.removeItem(at: dir)
                         }
-                        exportStatus = err.localizedDescription
+                        guard !cancelBox.isAborted else { return }
+                        restoreBenchAfterExportError(err.localizedDescription)
                     }
                 }
             }
         } else {
-            exportStatus = settings.t(.exportingProgress)
             viewModel.exportJPEG(spec: spec, to: destURL) { result in
-                switch result {
-                case .success:
-                    dismiss()
-                case .failure(let err):
-                    exportStatus = err.localizedDescription
+                Task { @MainActor in
+                    switch result {
+                    case .success:
+                        dismiss()
+                    case .failure(let err):
+                        isSubmitting = false
+                        lockedEditionStamp = nil
+                        exportStatus = err.localizedDescription
+                    }
                 }
             }
         }
+    }
+
+    private func startSmoothTransitionIntoTray(cancelBox: ExportCancellationBox) {
+        transitionTask?.cancel()
+        transitionTask = Task { @MainActor in
+            // Beat 1 (0..135ms): Quietly dim & dissolve Print Bench content into darkroom obsidian
+            withAnimation(.easeIn(duration: 0.13)) {
+                benchContentOpacity = 0.0
+                benchContentScale = 0.985
+            }
+            try? await Task.sleep(nanoseconds: 135_000_000)
+            guard !Task.isCancelled, !cancelBox.isAborted else { return }
+
+            // Beat 2 (135..405ms): VSync-locked ease-in-out cubic sheet morph to exact Developing Tray dimensions
+            morphStartSize = CGSize(
+                width: benchMeasuredSize.width > 100 ? benchMeasuredSize.width : 580,
+                height: benchMeasuredSize.height > 100 ? benchMeasuredSize.height : 472
+            )
+            morphTargetSize = CGSize(width: revealWindowWidth, height: revealDevelopingWindowHeight)
+            morphDuration = 0.26
+            morphStartDate = Date()
+            phase = .morphingToTray
+
+            try? await Task.sleep(nanoseconds: 270_000_000)
+            guard !Task.isCancelled, !cancelBox.isAborted else { return }
+
+            // Beat 3 (405..600ms): Mount Developing Tray at exact final size (0.0pt jump) and fade in softly
+            isTrayPreparing = true
+            trayPrepStartDate = Date()
+            trayReadyToImmerse = false
+            trayContentOpacity = 0.0
+            trayContentScale = 0.992
+            phase = .tray
+
+            withAnimation(.easeOut(duration: 0.21)) {
+                trayContentOpacity = 1.0
+                trayContentScale = 1.0
+            }
+            try? await Task.sleep(nanoseconds: 195_000_000)
+            guard !Task.isCancelled, !cancelBox.isAborted else { return }
+
+            trayReadyToImmerse = true
+            if let ready = pendingReadyPayload {
+                pendingReadyPayload = nil
+                beginChemicalImmersion(with: ready)
+            }
+        }
+    }
+
+    private func handleReadyTrayPayload(_ payload: ReadyTrayPayload) {
+        if phase == .tray && trayReadyToImmerse {
+            beginChemicalImmersion(with: payload)
+        } else {
+            pendingReadyPayload = payload
+        }
+    }
+
+    private func beginChemicalImmersion(with payload: ReadyTrayPayload) {
+        if let stageDir = payload.stagingDir {
+            pendingStagingDir = stageDir
+            pendingStagedMasterURL = payload.writtenURL
+            pendingFinalDestURL = payload.finalDestURL
+            pendingConflictPolicy = payload.conflictPolicy
+            pendingRawURL = payload.rawURL
+        }
+        revealedURL = payload.writtenURL
+        revealedMedia = payload.media
+        revealedImage = payload.fallbackImage
+        revealedRecipe = payload.recipe
+        trayRevealCompleted = false
+        stampSettled = false
+        isTrayPreparing = false
+        isSubmitting = false
+        startTrayReveal()
+    }
+
+    private func transitionBenchToCompletedReveal(with payload: ReadyTrayPayload) {
+        revealedURL = payload.writtenURL
+        revealedMedia = payload.media
+        revealedImage = payload.fallbackImage
+        revealedRecipe = payload.recipe
+        isTrayPreparing = false
+        isTrayDeveloping = false
+        trayRevealCompleted = true
+        stampSettled = true
+        isSubmitting = false
+
+        if reduceMotion {
+            trayContentOpacity = 1.0
+            trayContentScale = 1.0
+            withAnimation(BlixMotion.reduced) {
+                phase = .tray
+            }
+            if payload.recipe.editionNumber > 0 {
+                BlixFeedback.shared.play(.editionStamp)
+            } else {
+                BlixFeedback.shared.play(.loupeClick)
+            }
+            return
+        }
+
+        transitionTask?.cancel()
+        transitionTask = Task { @MainActor in
+            withAnimation(.easeIn(duration: 0.12)) {
+                benchContentOpacity = 0.0
+                benchContentScale = 0.985
+            }
+            try? await Task.sleep(nanoseconds: 125_000_000)
+            guard !Task.isCancelled else { return }
+
+            morphStartSize = CGSize(
+                width: benchMeasuredSize.width > 100 ? benchMeasuredSize.width : 580,
+                height: benchMeasuredSize.height > 100 ? benchMeasuredSize.height : 472
+            )
+            morphTargetSize = CGSize(width: revealWindowWidth, height: revealCompletedWindowHeight)
+            morphDuration = 0.24
+            morphStartDate = Date()
+            phase = .morphingToTray
+
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled else { return }
+
+            trayContentOpacity = 0.0
+            trayContentScale = 0.992
+            phase = .tray
+
+            if payload.recipe.editionNumber > 0 {
+                BlixFeedback.shared.play(.editionStamp)
+            } else {
+                BlixFeedback.shared.play(.loupeClick)
+            }
+
+            withAnimation(.easeOut(duration: 0.20)) {
+                trayContentOpacity = 1.0
+                trayContentScale = 1.0
+            }
+        }
+    }
+
+    private func restoreBenchAfterExportError(_ message: String) {
+        transitionTask?.cancel()
+        transitionTask = nil
+        pendingReadyPayload = nil
+        isTrayPreparing = false
+        isTrayDeveloping = false
+        isSubmitting = false
+        lockedEditionStamp = nil
+        benchContentOpacity = 1.0
+        benchContentScale = 1.0
+        phase = .bench
+        exportStatus = message
     }
 }
 
