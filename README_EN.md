@@ -80,15 +80,12 @@ Discrete crystal-cluster grain across 5 ISO tiers (`100 / 200 / 400 / 800 / 1600
 
 ---
 
-### Silver Diffusion (Three-Stage Coupled Emulsion & Paper Optics)
-Built to replace digital Clarity and Gaussian blur on high-megapixel OLPF-less CMOS sensors — dissolving clinical 1-pixel digital edges that slice straight through film grain while preserving crisp macroscopic focus, anchored to 35mm frame scale identically from preview to 45MP export:
-- **Linear Emulsion Spread (Frieser PSF)**: Models direct-core and exponential Mie turbidity in linear irradiance so snow and specular highlights gently bloom into adjacent dark crevices with zero halo ringing or solarization;
-- **Stochastic Grain-Edge Coalescence**: Phase-locked to the stationary silver-halide lattice, stochastically breaking sharp hairs and contours into multi-pixel dye clouds so grain no longer floats above the image;
-- **Enlarger Facet Softening & Paper Dot Gain**: Softens polygonal crystal facets and applies Yule-Nielsen reflective paper scatter, aligning grain and image resolution; all 70 film stocks carry datasheet-calibrated defaults (`0%` on Blix Neutral, `6%–44%` across classic emulsions).
+### Silver Diffusion
+Modern digital sensors can look clinically sharp, leaving fine details and hair visually detached from film grain. Replacing digital Clarity and Gaussian blur, **Silver Diffusion** gently blooms bright edges and blends crisp lines directly into the emulsion — softening harsh digital sharpness while keeping focus solid, automatically tuned to each selected film stock.
 
 <p align="center">
-  <img src="docs/screenshots/silver-diffusion.jpg" width="820" alt="Silver Diffusion OFF vs ON comparison: Grain-Edge Coalescence, Frieser Emulsion Spread, and Classic Emulsion Acutance" /><br />
-  <sub>Nikon Z7 II 45MP RAW · OFF (0%) vs. Silver Diffusion (25%) — Fuji Superia 1600 · Fuji Eterna Vivid 500T · Kodak Vericolor III 160</sub>
+  <img src="docs/screenshots/silver-diffusion.jpg" width="820" alt="Silver Diffusion OFF vs ON comparison: Soft Edge Fusion, Gentle Highlight Glow, and Natural Film Acutance" /><br />
+  <sub>Nikon Z7 II RAW detail comparison · OFF (0%) vs. Silver Diffusion (25%) — Fuji Superia 1600 · Fuji Eterna Vivid 500T · Kodak Vericolor III 160</sub>
 </p>
 
 ---
