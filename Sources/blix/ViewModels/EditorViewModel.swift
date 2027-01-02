@@ -108,18 +108,42 @@ struct FocusCullingUndoFeedback: Equatable {
     let operation: CullUndoOperation
 }
 
-/// Aggregated sidebar metadata for a roll: total frames, picked/rejected counts, and capture date span (§3.8).
+/// Aggregated roll metadata for both Light Table sidebar canisters and Darkroom top-bar progress hub (§3.8).
 struct RollMetadataSummary: Equatable, Sendable {
     let totalCount: Int
     let pickedCount: Int
     let rejectedCount: Int
+    let editedPendingCount: Int
+    let printedCount: Int
     let earliestCaptureDate: Date?
     let latestCaptureDate: Date?
 
-    /// Ratio of picked frames to total frames (`0...1`) for the canister progress ring.
-    var pickedProgress: Double {
-        guard totalCount > 0 else { return 0 }
-        return min(1.0, max(0.0, Double(pickedCount) / Double(totalCount)))
+    /// Non-rejected frames eligible for Darkroom developing & printing.
+    var availableCount: Int {
+        max(0, totalCount - rejectedCount)
+    }
+
+    /// Non-rejected frames with neither edits nor prints.
+    var uneditedCount: Int {
+        max(0, availableCount - editedPendingCount - printedCount)
+    }
+
+    /// Ratio of printed frames among available frames (`0...1`, emerald segment).
+    var printedProgress: Double {
+        guard availableCount > 0 else { return 0 }
+        return min(1.0, max(0.0, Double(printedCount) / Double(availableCount)))
+    }
+
+    /// Ratio of edited-pending-print frames among available frames (`0...1`, warm amber segment).
+    var editedPendingProgress: Double {
+        guard availableCount > 0 else { return 0 }
+        let raw = max(0.0, Double(editedPendingCount) / Double(availableCount))
+        return min(max(0.0, 1.0 - printedProgress), raw)
+    }
+
+    /// Combined ratio of processed (printed + edited-pending-print) frames (`0...1`).
+    var processedProgress: Double {
+        min(1.0, printedProgress + editedPendingProgress)
     }
 
     /// Compact capture date span such as `"2026.09"`, `"2026.08–09"`, or `"2025.12–2026.01"`.
@@ -247,15 +271,17 @@ private final class AtomicCancelFlag: @unchecked Sendable {
 
 @MainActor
 final class EditorViewModel: ObservableObject {
+    private var pendingExitLightTableSubmodesOnUnmount = false
+
     @Published var workspaceMode: WorkspaceMode = .contactSheet {
         didSet {
             if workspaceMode != oldValue {
                 cancelRapidBrowseTracking()
-                resetLightTableZoom()
-                if workspaceMode != .darkroom {
+                if workspaceMode == .contactSheet {
+                    pendingExitLightTableSubmodesOnUnmount = false
                     peekShadowClipping = false
                     peekHighlightClipping = false
-                    cancelDarkroomDecodeAndScrubState()
+                    cancelDarkroomBackgroundDecodeTasks()
                 }
             }
             if workspaceMode == .contactSheet && isLoupeMode, let url = selectedItemURL {
@@ -434,7 +460,11 @@ final class EditorViewModel: ObservableObject {
             }
         }
     }
-    @Published var filter = LibraryFilter() {
+    @Published var filter = LibraryFilter()
+    @Published var darkroomFilter = DarkroomFilter()
+    /// Temporarily pins the active Darkroom frame when an edit/print/flag/rating change causes it to stop matching
+    /// `darkroomFilter`, preventing the photo under active adjustment from abruptly disappearing off screen.
+    @Published private(set) var darkroomStickyActiveURL: URL? {
         didSet {
             let items = filteredItems
             let needsReselect = selectedItemURL == nil
@@ -495,7 +525,7 @@ final class EditorViewModel: ObservableObject {
     // Active Rolls Workbench & Safe Reject Trash
     @Published var rolls: [FilmRoll] = []
     @Published var activeRollID: UUID?
-    @Published var rollStats: [UUID: (total: Int, picked: Int, rejected: Int)] = [:]
+    @Published var rollStats: [UUID: (total: Int, picked: Int, rejected: Int, editedPending: Int, printed: Int)] = [:]
     @Published private(set) var rollSummaries: [UUID: RollMetadataSummary] = [:]
     @Published var showRollsSidebar: Bool = true
     @Published var showRejectReviewSheet: Bool = false
@@ -699,15 +729,127 @@ final class EditorViewModel: ObservableObject {
         libraryItems.filter { filter.matches($0) }
     }
 
-    /// Frames visible in the Darkroom workspace: always excludes rejected photos.
-    /// If the Light Table filter happens to be `.rejected`, falls back to all non-rejected frames in the roll.
+    /// Strictly matched frames for the active Darkroom filter (always excludes rejected photos).
+    var darkroomMatchedItems: [FilmFrame] {
+        libraryItems.filter { darkroomFilter.matches($0) }
+    }
+
+    /// Frames visible in the Darkroom workspace & bottom filmstrip: always excludes rejected photos and
+    /// follows `darkroomFilter` (decoupled from the Light Table filter), while keeping a temporarily pinned
+    /// `darkroomStickyActiveURL` visible until the user navigates away or changes the filter.
     var darkroomItems: [FilmFrame] {
-        if filter.flagFilter == .rejected {
-            var base = filter
-            base.flagFilter = .all
-            return libraryItems.filter { base.matches($0) && $0.flag != .rejected }
+        let sticky = darkroomStickyActiveURL
+        return libraryItems.filter { item in
+            guard item.flag != .rejected else { return false }
+            if darkroomFilter.matches(item) { return true }
+            return sticky != nil && item.url == sticky
         }
-        return filteredItems.filter { $0.flag != .rejected }
+    }
+
+    /// Live processing summary for the active roll's non-rejected Darkroom frames.
+    var darkroomRollBreakdown: (available: Int, unedited: Int, editedPending: Int, printed: Int, picked: Int, unflagged: Int) {
+        var avail = 0
+        var unedited = 0
+        var editedPending = 0
+        var printed = 0
+        var picked = 0
+        var unflagged = 0
+        for item in libraryItems where item.flag != .rejected {
+            avail += 1
+            if item.isPrinted {
+                printed += 1
+            } else if item.hasEdits {
+                editedPending += 1
+            } else {
+                unedited += 1
+            }
+            if item.flag == .picked {
+                picked += 1
+            } else if item.flag == .unflagged {
+                unflagged += 1
+            }
+        }
+        return (avail, unedited, editedPending, printed, picked, unflagged)
+    }
+
+    /// Faceted counts for the Darkroom Status selector (respecting active Pick Flag & Min Rating).
+    func darkroomProcessOptionCount(_ option: DarkroomProcessFilter) -> Int {
+        var probe = darkroomFilter
+        probe.processFilter = option
+        return libraryItems.reduce(into: 0) { acc, item in
+            if probe.matches(item) { acc += 1 }
+        }
+    }
+
+    /// Faceted counts for the Darkroom Pick Flag selector (respecting active Status & Min Rating).
+    func darkroomFlagOptionCount(_ option: DarkroomFlagFilter) -> Int {
+        var probe = darkroomFilter
+        probe.flagFilter = option
+        return libraryItems.reduce(into: 0) { acc, item in
+            if probe.matches(item) { acc += 1 }
+        }
+    }
+
+    func setDarkroomProcessFilter(_ next: DarkroomProcessFilter) {
+        guard darkroomFilter.processFilter != next else { return }
+        darkroomFilter.processFilter = next
+        reconcileDarkroomSelectionAfterFilterChange()
+    }
+
+    func setDarkroomFlagFilter(_ next: DarkroomFlagFilter) {
+        guard darkroomFilter.flagFilter != next else { return }
+        darkroomFilter.flagFilter = next
+        reconcileDarkroomSelectionAfterFilterChange()
+    }
+
+    func setDarkroomMinRating(_ rating: Int) {
+        let clamped = max(0, min(5, rating))
+        guard darkroomFilter.minRating != clamped else { return }
+        darkroomFilter.minRating = clamped
+        reconcileDarkroomSelectionAfterFilterChange()
+    }
+
+    func resetDarkroomFilter() {
+        guard darkroomFilter.isActive || darkroomStickyActiveURL != nil else { return }
+        darkroomFilter = DarkroomFilter()
+        darkroomStickyActiveURL = nil
+        BlixFeedback.shared.dialDetent()
+    }
+
+    private func reconcileDarkroomSelectionAfterFilterChange() {
+        darkroomStickyActiveURL = nil
+        BlixFeedback.shared.dialDetent()
+        guard workspaceMode == .darkroom else { return }
+        let matched = darkroomMatchedItems
+        guard !matched.isEmpty else { return }
+        if let active = currentActiveURL, matched.contains(where: { $0.url == active }) {
+            return
+        }
+        openInDarkroomInternal(matched[0].url, emitSwitchEvent: false)
+    }
+
+    func rollProgressTooltip(for roll: FilmRoll, summary: RollMetadataSummary?) -> String {
+        guard roll.isAvailable else { return settings.t(.rollOffline) }
+        guard let summary else { return roll.title }
+        if summary.rejectedCount > 0 {
+            return String(
+                format: settings.t(.rollProgressTooltipWithRejectedFmt),
+                roll.title,
+                summary.availableCount,
+                summary.rejectedCount,
+                summary.printedCount,
+                summary.editedPendingCount,
+                summary.uneditedCount
+            )
+        }
+        return String(
+            format: settings.t(.rollProgressTooltipFmt),
+            roll.title,
+            summary.availableCount,
+            summary.printedCount,
+            summary.editedPendingCount,
+            summary.uneditedCount
+        )
     }
 
     func isRejected(_ url: URL) -> Bool {
@@ -940,6 +1082,8 @@ final class EditorViewModel: ObservableObject {
         cancelPendingFullResWork(clearTextures: false)
         proxyCache.clear()
         clearCullUndoHistory()
+        darkroomFilter = DarkroomFilter()
+        darkroomStickyActiveURL = nil
 
         self.libraryItems = newItems
         let targetURL = preferredURL ?? newItems.first?.url
@@ -984,6 +1128,8 @@ final class EditorViewModel: ObservableObject {
         cancelPendingFullResWork(clearTextures: false)
         proxyCache.clear()
         clearCullUndoHistory()
+        darkroomFilter = DarkroomFilter()
+        darkroomStickyActiveURL = nil
         activeRollID = id
         rollStore.setActiveRoll(id)
         workspaceMode = .contactSheet
@@ -1089,12 +1235,19 @@ final class EditorViewModel: ObservableObject {
 
     private func updateStats(for rollID: UUID?, items: [FilmFrame]) {
         guard let id = rollID else { return }
-        var p = 0, r = 0
+        var p = 0, r = 0, editedPending = 0, printed = 0
         var earliest: Date? = rollDateSpans[id]?.earliest
         var latest: Date? = rollDateSpans[id]?.latest
         for item in items {
             if item.flag == .picked { p += 1 }
             else if item.flag == .rejected { r += 1 }
+            if item.flag != .rejected {
+                if item.isPrinted {
+                    printed += 1
+                } else if item.hasEdits {
+                    editedPending += 1
+                }
+            }
             if let ts = captureTimestamps[item.url] {
                 if let e = earliest {
                     if ts < e { earliest = ts }
@@ -1111,11 +1264,13 @@ final class EditorViewModel: ObservableObject {
         if let e = earliest, let l = latest {
             rollDateSpans[id] = (e, l)
         }
-        rollStats[id] = (items.count, p, r)
+        rollStats[id] = (items.count, p, r, editedPending, printed)
         rollSummaries[id] = RollMetadataSummary(
             totalCount: items.count,
             pickedCount: p,
             rejectedCount: r,
+            editedPendingCount: editedPending,
+            printedCount: printed,
             earliestCaptureDate: earliest,
             latestCaptureDate: latest
         )
@@ -1139,17 +1294,20 @@ final class EditorViewModel: ObservableObject {
             nextLatest = timestamp
         }
         rollDateSpans[id] = (nextEarliest, nextLatest)
-        let stats = rollStats[id] ?? (libraryItems.count, flagCounts.picked, flagCounts.rejected)
+        let breakdown = darkroomRollBreakdown
+        let stats = rollStats[id] ?? (libraryItems.count, flagCounts.picked, flagCounts.rejected, breakdown.editedPending, breakdown.printed)
         rollSummaries[id] = RollMetadataSummary(
             totalCount: stats.total,
             pickedCount: stats.picked,
             rejectedCount: stats.rejected,
+            editedPendingCount: stats.editedPending,
+            printedCount: stats.printed,
             earliestCaptureDate: nextEarliest,
             latestCaptureDate: nextLatest
         )
     }
 
-    /// Returns cached sidebar metadata summary for `rollID` (frame count, picked/rejected counts, capture date span).
+    /// Returns cached sidebar metadata summary for `rollID` (frame count, picked/rejected/processing counts, capture date span).
     func rollSummary(for rollID: UUID) -> RollMetadataSummary? {
         if let summary = rollSummaries[rollID] {
             return summary
@@ -1160,6 +1318,8 @@ final class EditorViewModel: ObservableObject {
                 totalCount: stats.total,
                 pickedCount: stats.picked,
                 rejectedCount: stats.rejected,
+                editedPendingCount: stats.editedPending,
+                printedCount: stats.printed,
                 earliestCaptureDate: span?.earliest,
                 latestCaptureDate: span?.latest
             )
@@ -1209,10 +1369,19 @@ final class EditorViewModel: ObservableObject {
 
                 var picked = 0
                 var rejected = 0
+                var editedPending = 0
+                var printed = 0
                 for url in scanned {
                     let rec = store.record(for: url)
                     if rec.flag == .picked { picked += 1 }
                     else if rec.flag == .rejected { rejected += 1 }
+                    if rec.flag != .rejected {
+                        if rec.isPrinted {
+                            printed += 1
+                        } else if rec.hasEdits {
+                            editedPending += 1
+                        }
+                    }
                 }
 
                 // Sample up to 24 evenly spaced frames (always including first & last) for fast date span discovery.
@@ -1263,6 +1432,8 @@ final class EditorViewModel: ObservableObject {
                 let totalCount = count
                 let pickedCount = picked
                 let rejectedCount = rejected
+                let editedPendingCount = editedPending
+                let printedCount = printed
                 let foundEarliest = earliest
                 let foundLatest = latest
 
@@ -1283,20 +1454,25 @@ final class EditorViewModel: ObservableObject {
 
                     if self.activeRollID == rollID {
                         let live = self.flagCounts
-                        self.rollStats[rollID] = (live.all, live.picked, live.rejected)
+                        let breakdown = self.darkroomRollBreakdown
+                        self.rollStats[rollID] = (live.all, live.picked, live.rejected, breakdown.editedPending, breakdown.printed)
                         self.rollSummaries[rollID] = RollMetadataSummary(
                             totalCount: live.all,
                             pickedCount: live.picked,
                             rejectedCount: live.rejected,
+                            editedPendingCount: breakdown.editedPending,
+                            printedCount: breakdown.printed,
                             earliestCaptureDate: mergedEarliest,
                             latestCaptureDate: mergedLatest
                         )
                     } else {
-                        self.rollStats[rollID] = (totalCount, pickedCount, rejectedCount)
+                        self.rollStats[rollID] = (totalCount, pickedCount, rejectedCount, editedPendingCount, printedCount)
                         self.rollSummaries[rollID] = RollMetadataSummary(
                             totalCount: totalCount,
                             pickedCount: pickedCount,
                             rejectedCount: rejectedCount,
+                            editedPendingCount: editedPendingCount,
+                            printedCount: printedCount,
                             earliestCaptureDate: mergedEarliest,
                             latestCaptureDate: mergedLatest
                         )
@@ -2185,12 +2361,12 @@ final class EditorViewModel: ObservableObject {
                 timestamp: now
             )
             selectedItemURL = targetURL
-            BlixFeedback.shared.slideDrop()
+            BlixFeedback.shared.projectorAdvance()
             if workspaceMode == .contactSheet && (isLoupeMode || isFocusCullingMode) {
                 loadLoupePreview(
                     for: targetURL,
                     deferHQForRapidBrowse: false,
-                    hqCommitNotBefore: now + BlixMotion.slideCrossfadeDuration,
+                    hqCommitNotBefore: now + BlixMotion.projectorTotalDuration,
                     preloadImmediately: isOpticalLoupeActive
                 )
             }
@@ -2905,7 +3081,7 @@ final class EditorViewModel: ObservableObject {
                 scheduleLightTableFullResUpgrade(
                     for: url,
                     immediate: isOpticalLoupeActive,
-                    commitNotBefore: CFAbsoluteTimeGetCurrent() + BlixMotion.slideCrossfadeDuration,
+                    commitNotBefore: CFAbsoluteTimeGetCurrent() + BlixMotion.projectorRapidSettleDuration,
                     preloadImmediately: isOpticalLoupeActive
                 )
             }
@@ -2983,7 +3159,7 @@ final class EditorViewModel: ObservableObject {
             cancelRapidBrowseTracking()
             switchKind = .step(direction: step)
             if workspaceMode == .contactSheet && (isLoupeMode || isFocusCullingMode) {
-                BlixFeedback.shared.slideDrop()
+                BlixFeedback.shared.projectorAdvance()
             } else {
                 BlixFeedback.shared.play(.filmAdvance)
             }
@@ -3009,7 +3185,7 @@ final class EditorViewModel: ObservableObject {
                 loadLoupePreview(
                     for: targetURL,
                     deferHQForRapidBrowse: isRapid,
-                    hqCommitNotBefore: isRapid ? nil : (now + BlixMotion.slideCrossfadeDuration),
+                    hqCommitNotBefore: isRapid ? nil : (now + BlixMotion.projectorTotalDuration),
                     preloadImmediately: false,
                     cachedList: list
                 )
@@ -3151,6 +3327,9 @@ final class EditorViewModel: ObservableObject {
 
         catalogStore.update(url: target, flag: flag)
         catalogStore.save()
+        if workspaceMode == .darkroom && flag != .rejected && darkroomFilter.isActive && target == currentActiveURL {
+            darkroomStickyActiveURL = target
+        }
         if let idx = libraryItems.firstIndex(where: { $0.url == target }) {
             libraryItems[idx].flag = flag
         }
@@ -3159,7 +3338,14 @@ final class EditorViewModel: ObservableObject {
 
         // Dynamically remove rejected frames from the Darkroom workspace & advance smoothly
         if removingFromDarkroom && (target == currentActiveURL || target == selectedItemURL) {
-            let remaining = darkroomItems
+            if darkroomStickyActiveURL == target {
+                darkroomStickyActiveURL = nil
+            }
+            var remaining = darkroomItems
+            if remaining.isEmpty && darkroomFilter.isActive {
+                darkroomFilter = DarkroomFilter()
+                remaining = darkroomItems
+            }
             if !remaining.isEmpty {
                 let nextIdx = min(prevDarkroomIdx ?? 0, remaining.count - 1)
                 navigationDirection = (prevDarkroomIdx ?? 0) < remaining.count ? 1 : -1
@@ -3214,6 +3400,9 @@ final class EditorViewModel: ObservableObject {
         let clamped = max(0, min(5, rating))
         catalogStore.update(url: target, rating: clamped)
         catalogStore.save()
+        if workspaceMode == .darkroom && darkroomFilter.isActive && target == currentActiveURL && !isRejected(target) {
+            darkroomStickyActiveURL = target
+        }
         if let idx = libraryItems.firstIndex(where: { $0.url == target }) {
             libraryItems[idx].rating = clamped
         }
@@ -3229,10 +3418,20 @@ final class EditorViewModel: ObservableObject {
     }
 
     func enterDarkroom() {
-        let items = darkroomItems
+        var items = darkroomItems
+        if items.isEmpty && darkroomFilter.isActive {
+            darkroomFilter = DarkroomFilter()
+            darkroomStickyActiveURL = nil
+            items = darkroomItems
+        }
         guard !items.isEmpty else { return }
         let target: URL
         if let selected = selectedItemURL, items.contains(where: { $0.url == selected }) {
+            target = selected
+        } else if let selected = selectedItemURL, !isRejected(selected) {
+            // User explicitly selected a non-rejected frame on the Light Table that didn't match an old Darkroom filter
+            darkroomFilter = DarkroomFilter()
+            darkroomStickyActiveURL = nil
             target = selected
         } else if let active = currentActiveURL, items.contains(where: { $0.url == active }) {
             target = active
@@ -3248,16 +3447,64 @@ final class EditorViewModel: ObservableObject {
         }
     }
 
-    func openInDarkroom(_ url: URL) {
+    func openInDarkroom(_ url: URL, exitLightTableSubmodes: Bool = false) {
+        if exitLightTableSubmodes && workspaceMode != .darkroom {
+            pendingExitLightTableSubmodesOnUnmount = true
+        }
         openInDarkroomInternal(url, emitSwitchEvent: true)
+    }
+
+    /// Runs strictly after the obsidian shutter closes and Light Table unmounts,
+    /// avoiding HQ badge blinks, zoom snaps, or sidebar flashes during the 60ms close.
+    func cleanupAfterLeavingLightTableView() {
+        guard workspaceMode != .contactSheet else { return }
+        clearLightTableFullRes()
+        resetLightTableZoom()
+        if pendingExitLightTableSubmodesOnUnmount {
+            pendingExitLightTableSubmodesOnUnmount = false
+            compareLoadTask?.cancel()
+            compareLoadTask = nil
+            compareFullResTask?.cancel()
+            compareFullResTask = nil
+            compareImages.removeAll()
+            compareURLs = []
+            compareFocusIndex = 0
+            autoAdvanceTask?.cancel()
+            autoAdvanceTask = nil
+            clearCullUndoFeedback()
+            isCullingSummaryVisible = false
+            focusCullingFeedbackFlag = nil
+            if isFocusCullingMode {
+                isFocusCullingMode = false
+                showRollsSidebar = savedSidebarBeforeFocus
+            }
+        }
+    }
+
+    /// Runs strictly after the obsidian shutter closes and Darkroom unmounts.
+    func cleanupAfterLeavingDarkroomView() {
+        guard workspaceMode != .darkroom else { return }
+        cancelDarkroomDecodeAndScrubState()
     }
 
     private func openInDarkroomInternal(_ url: URL, emitSwitchEvent: Bool) {
         guard !isRejected(url) else { return }
         loupePreviewTask?.cancel()
         developedLoupeTask?.cancel()
-        clearLightTableFullRes()
         let wasInDarkroom = (workspaceMode == .darkroom)
+        if wasInDarkroom {
+            clearLightTableFullRes()
+        }
+        if !wasInDarkroom,
+           darkroomFilter.isActive,
+           let item = libraryItems.first(where: { $0.url == url }),
+           !darkroomFilter.matches(item) {
+            // Opening a specific photo directly from Light Table resets any stale Darkroom filter
+            darkroomFilter = DarkroomFilter()
+            darkroomStickyActiveURL = nil
+        } else if darkroomStickyActiveURL != nil && darkroomStickyActiveURL != url {
+            darkroomStickyActiveURL = nil
+        }
         let oldURL = selectedItemURL
         var stepDir = navigationDirection
         if let oldURL, oldURL != url {
@@ -3331,7 +3578,7 @@ final class EditorViewModel: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
     }
 
-    private func cancelDarkroomDecodeAndScrubState() {
+    private func cancelDarkroomBackgroundDecodeTasks() {
         activeLoadToken &+= 1
         pendingDarkroomProxyRequest = nil
         pendingDarkroomFastPreviewRequest = nil
@@ -3339,6 +3586,10 @@ final class EditorViewModel: ObservableObject {
         prefetchProxyTask = nil
         isDecodingProxy = false
         cancelDarkroomLoadingIndicator()
+    }
+
+    private func cancelDarkroomDecodeAndScrubState() {
+        cancelDarkroomBackgroundDecodeTasks()
         clearDarkroomScrubPreview()
     }
 
@@ -4055,8 +4306,12 @@ final class EditorViewModel: ObservableObject {
         let edited = params != EditParameters()
         if let idx = libraryItems.firstIndex(where: { $0.url == url }) {
             if libraryItems[idx].hasEdits != edited || libraryItems[idx].isPrinted {
+                if workspaceMode == .darkroom && darkroomFilter.isActive && url == currentActiveURL {
+                    darkroomStickyActiveURL = url
+                }
                 libraryItems[idx].hasEdits = edited
                 libraryItems[idx].isPrinted = false
+                updateStats(for: activeRollID, items: libraryItems)
             }
         }
         scheduleDevelopedThumbnailUpdate(immediate: false)
@@ -5236,10 +5491,14 @@ final class EditorViewModel: ObservableObject {
     private func markPrinted(_ urls: [URL]) {
         for url in urls {
             catalogStore.update(url: url, isPrinted: true)
+            if workspaceMode == .darkroom && darkroomFilter.isActive && url == currentActiveURL {
+                darkroomStickyActiveURL = url
+            }
             if let idx = libraryItems.firstIndex(where: { $0.url == url }) {
                 libraryItems[idx].isPrinted = true
             }
         }
+        updateStats(for: activeRollID, items: libraryItems)
         catalogStore.save()
     }
 }

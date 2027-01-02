@@ -14,6 +14,7 @@ private struct FilmstripCellFramePreferenceKey: PreferenceKey {
 struct FilmstripView: View {
     @ObservedObject var viewModel: EditorViewModel
     @ObservedObject var settings: AppSettings
+    var workspaceMode: WorkspaceMode? = nil
     var enableTweezersPickup: Bool = false
     var coordinateSpaceName: String = "blix-light-table-stage"
 
@@ -23,17 +24,23 @@ struct FilmstripView: View {
     init(
         viewModel: EditorViewModel,
         settings: AppSettings,
+        workspaceMode: WorkspaceMode? = nil,
         enableTweezersPickup: Bool = false,
         coordinateSpaceName: String = "blix-light-table-stage"
     ) {
         self.viewModel = viewModel
         self.settings = settings
+        self.workspaceMode = workspaceMode
         self.enableTweezersPickup = enableTweezersPickup
         self.coordinateSpaceName = coordinateSpaceName
     }
 
+    private var effectiveWorkspaceMode: WorkspaceMode {
+        workspaceMode ?? viewModel.workspaceMode
+    }
+
     private var displayedItems: [FilmFrame] {
-        viewModel.workspaceMode == .darkroom ? viewModel.darkroomItems : viewModel.filteredItems
+        effectiveWorkspaceMode == .darkroom ? viewModel.darkroomItems : viewModel.filteredItems
     }
 
     var body: some View {
@@ -120,7 +127,7 @@ struct FilmstripView: View {
     }
 
     private func handleCellTap(item: FilmFrame, sourceFrame: CGRect, thumbnail: NSImage?) {
-        if enableTweezersPickup && viewModel.workspaceMode == .contactSheet {
+        if enableTweezersPickup && effectiveWorkspaceMode == .contactSheet {
             // Clicking the already-selected thumbnail does NOTHING (spec §3.2 ③ Tier 3)
             guard item.url != viewModel.selectedItemURL else { return }
             viewModel.selectPhotoWithTweezers(item.url, sourceFrame: sourceFrame, thumbnail: thumbnail)
@@ -130,7 +137,7 @@ struct FilmstripView: View {
         if viewModel.selectedItemURL != item.url {
             BlixFeedback.shared.play(.filmAdvance)
         }
-        if viewModel.workspaceMode == .darkroom {
+        if effectiveWorkspaceMode == .darkroom {
             viewModel.openInDarkroom(item.url)
         } else {
             viewModel.selectItem(item.url)

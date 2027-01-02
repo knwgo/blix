@@ -91,6 +91,77 @@ public struct LibraryFilter: Equatable, Sendable {
     }
 }
 
+/// Mutually exclusive Darkroom processing stages across non-rejected frames.
+/// Partitions every available frame cleanly (`unedited + editedPendingPrint + printed == availableCount`)
+/// and maps 1:1 to the dual-segment Darkroom progress bar.
+public enum DarkroomProcessFilter: String, CaseIterable, Identifiable, Sendable {
+    case all
+    case unedited            // !hasEdits && !isPrinted
+    case editedPendingPrint  // hasEdits && !isPrinted
+    case printed             // isPrinted
+
+    public var id: String { rawValue }
+}
+
+/// Pick flag subset valid inside Darkroom (rejected frames are always excluded).
+public enum DarkroomFlagFilter: String, CaseIterable, Identifiable, Sendable {
+    case all
+    case picked
+    case unflagged
+
+    public var id: String { rawValue }
+}
+
+/// Dedicated Darkroom filter decoupled from the Light Table's culling filter.
+public struct DarkroomFilter: Equatable, Sendable {
+    public var processFilter: DarkroomProcessFilter
+    public var flagFilter: DarkroomFlagFilter
+    public var minRating: Int
+
+    public init(
+        processFilter: DarkroomProcessFilter = .all,
+        flagFilter: DarkroomFlagFilter = .all,
+        minRating: Int = 0
+    ) {
+        self.processFilter = processFilter
+        self.flagFilter = flagFilter
+        self.minRating = max(0, min(5, minRating))
+    }
+
+    public var isActive: Bool {
+        processFilter != .all || flagFilter != .all || minRating > 0
+    }
+
+    public func matches(_ item: FilmFrame) -> Bool {
+        guard item.flag != .rejected else { return false }
+
+        switch processFilter {
+        case .all:
+            break
+        case .unedited:
+            if item.hasEdits || item.isPrinted { return false }
+        case .editedPendingPrint:
+            if !item.hasEdits || item.isPrinted { return false }
+        case .printed:
+            if !item.isPrinted { return false }
+        }
+
+        switch flagFilter {
+        case .all:
+            break
+        case .picked:
+            if item.flag != .picked { return false }
+        case .unflagged:
+            if item.flag != .unflagged { return false }
+        }
+
+        if minRating > 0 && item.rating < minRating {
+            return false
+        }
+        return true
+    }
+}
+
 public struct FilmFrame: Identifiable, Sendable {
     public let id: URL
     public let url: URL

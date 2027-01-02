@@ -4255,7 +4255,119 @@ struct VerifyRunner {
         try check(abs(p3RedP3Overlay.x - p3RedP3Clean.x) < 1e-4 && abs(p3RedP3Overlay.y - p3RedP3Clean.y) < 1e-4 && abs(p3RedP3Overlay.z - p3RedP3Clean.z) < 1e-4,
                   "13e P3-valid R=1.04 stays un-painted in Display P3 mode (got \(p3RedP3Overlay) vs clean \(p3RedP3Clean))")
 
-        print("[PASS] 13. Stock-Relative Gamut-Aware Clipping Detection, 320x240 GPU/CPU Histogram Parity & Canvas Clipping Overlay")
+        // 13f. Slide Projector display_fragment shutter curtain, dark gate & mipmap-coupled linear bokeh defocus
+        func renderProjectorDisplay(
+            blurPx: Float,
+            shutter0: SIMD4<Float>,
+            viewTransform: SIMD4<Float> = SIMD4<Float>(1, 1, 0, 0),
+            stepEdge: Bool = false
+        ) throws -> (MTLTexture, (Int, Int) -> SIMD3<Float>) {
+            let dw = 128, dh = 128
+            let srcDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: dw, height: dh, mipmapped: true)
+            srcDesc.usage = [.shaderRead]
+            srcDesc.storageMode = engine.device.hasUnifiedMemory ? .shared : .managed
+            let srcT = try XCTUnwrapCompat(engine.device.makeTexture(descriptor: srcDesc))
+            var bgra = [UInt8](repeating: 0, count: dw * dh * 4)
+            for y in 0..<dh {
+                for x in 0..<dw {
+                    let i = (y * dw + x) * 4
+                    let v: UInt8 = stepEdge ? (x < dw / 2 ? 235 : 20) : 205
+                    bgra[i] = v; bgra[i + 1] = v; bgra[i + 2] = v; bgra[i + 3] = 255
+                }
+            }
+            srcT.replace(region: MTLRegionMake2D(0, 0, dw, dh), mipmapLevel: 0, withBytes: bgra, bytesPerRow: dw * 4)
+
+            let rtDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: dw, height: dh, mipmapped: false)
+            rtDesc.usage = [.renderTarget, .shaderRead]
+            rtDesc.storageMode = engine.device.hasUnifiedMemory ? .shared : .managed
+            let rtTex = try XCTUnwrapCompat(engine.device.makeTexture(descriptor: rtDesc))
+
+            let cmdBuf = try XCTUnwrapCompat(engine.commandQueue.makeCommandBuffer())
+            if let mipBlit = cmdBuf.makeBlitCommandEncoder() {
+                mipBlit.generateMipmaps(for: srcT)
+                mipBlit.endEncoding()
+            }
+
+            let rpd = MTLRenderPassDescriptor()
+            rpd.colorAttachments[0].texture = rtTex
+            rpd.colorAttachments[0].loadAction = .clear
+            rpd.colorAttachments[0].storeAction = .store
+            rpd.colorAttachments[0].clearColor = MTLClearColor(red: 0.0392, green: 0.0392, blue: 0.0392, alpha: 1)
+
+            let enc = try XCTUnwrapCompat(cmdBuf.makeRenderCommandEncoder(descriptor: rpd))
+            var dispU = DisplayUniforms(viewTransform: viewTransform)
+            var fragU = DisplayFragmentUniforms(
+                flags: SIMD4<Float>(0, 0, 0, 0),
+                viewTransform: viewTransform,
+                loupe0: .zero,
+                loupe1: SIMD4<Float>(0, Float(dw), Float(dh), 0),
+                transition0: SIMD4<Float>(1.0, blurPx, 0.0, 1.0),
+                shutter0: shutter0
+            )
+            enc.setRenderPipelineState(engine.displayPipeline)
+            enc.setVertexBytes(&dispU, length: MemoryLayout<DisplayUniforms>.stride, index: 0)
+            enc.setFragmentTexture(srcT, index: 0)
+            enc.setFragmentBytes(&fragU, length: MemoryLayout<DisplayFragmentUniforms>.stride, index: 0)
+            enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            enc.endEncoding()
+            if rtTex.storageMode == .managed, let blit = cmdBuf.makeBlitCommandEncoder() {
+                blit.synchronize(resource: rtTex)
+                blit.endEncoding()
+            }
+            cmdBuf.commit()
+            cmdBuf.waitUntilCompleted()
+            try check(cmdBuf.status == .completed, "13f projector display_fragment command buffer completed")
+
+            let reader: (Int, Int) -> SIMD3<Float> = { x, y in
+                var p = [UInt8](repeating: 0, count: 4)
+                rtTex.getBytes(&p, bytesPerRow: dw * 4, from: MTLRegionMake2D(x, y, 1, 1), mipmapLevel: 0)
+                return SIMD3<Float>(Float(p[2]) / 255.0, Float(p[1]) / 255.0, Float(p[0]) / 255.0)
+            }
+            return (rtTex, reader)
+        }
+
+        // Closed dark gate -> uniform #0A0A0A across entire frame
+        let (_, darkGateRead) = try renderProjectorDisplay(blurPx: 14.0, shutter0: SIMD4<Float>(0.0, 0.055, 0.85, 0.5))
+        let dgLeft = darkGateRead(16, 64), dgCenter = darkGateRead(64, 64), dgRight = darkGateRead(112, 64)
+        try check(abs(dgLeft.x - 0.0392) < 0.01 && abs(dgCenter.x - 0.0392) < 0.01 && abs(dgRight.x - 0.0392) < 0.01,
+                  "13f dark gate (gateHalf=0) cleanly eclipses frame to #0A0A0A (got L=\(dgLeft.x) C=\(dgCenter.x) R=\(dgRight.x))")
+
+        // Outgoing slide shifting LEFT through stationary optical gate (gateHalf=0.55):
+        // photo spans NDC [-1.10..0.0]; left outside gate (x=12, ndc=-0.81) eclipsed, left-center inside gate (x=46, ndc=-0.28) lit, right (x=90, ndc=+0.41) dark
+        let (_, exitLeftRead) = try renderProjectorDisplay(
+            blurPx: 0.0,
+            shutter0: SIMD4<Float>(0.55, 0.055, 0.0, 0.0),
+            viewTransform: SIMD4<Float>(0.55, 0.55, -0.55, 0)
+        )
+        let exOutL = exitLeftRead(12, 64).x, exGateL = exitLeftRead(46, 64).x, exGateR = exitLeftRead(90, 64).x
+        try check(exOutL < 0.06 && exGateL > 0.72 && exGateR < 0.06,
+                  "13f stationary optical gate clips sliding-out photo cleanly at left gate edge (outL=\(exOutL) gateL=\(exGateL) gateR=\(exGateR))")
+
+        // Incoming slide entering FROM RIGHT through stationary optical gate (exact mirror)
+        let (_, enterRightRead) = try renderProjectorDisplay(
+            blurPx: 0.0,
+            shutter0: SIMD4<Float>(0.55, 0.055, 0.0, 0.0),
+            viewTransform: SIMD4<Float>(0.55, 0.55, 0.55, 0)
+        )
+        let enGateL = enterRightRead(38, 64).x, enGateR = enterRightRead(82, 64).x, enOutR = enterRightRead(116, 64).x
+        try check(enGateL < 0.06 && enGateR > 0.72 && enOutR < 0.06,
+                  "13f stationary optical gate clips sliding-in photo cleanly at right gate edge (gateL=\(enGateL) gateR=\(enGateR) outR=\(enOutR))")
+
+        // Optical defocus softens sharp interior step edge & subtly feathers outer frame border without NaN
+        let (_, sharpRead) = try renderProjectorDisplay(blurPx: 0.0, shutter0: SIMD4<Float>(2.0, 0.0, 0.0, 0.0), viewTransform: SIMD4<Float>(0.65, 0.65, 0, 0), stepEdge: true)
+        let (_, defocusRead) = try renderProjectorDisplay(blurPx: 10.0, shutter0: SIMD4<Float>(2.0, 0.0, 0.65, 0.0), viewTransform: SIMD4<Float>(0.65, 0.65, 0, 0), stepEdge: true)
+        let sharpJump = abs(sharpRead(61, 64).x - sharpRead(67, 64).x)
+        let defocusJump = abs(defocusRead(61, 64).x - defocusRead(67, 64).x)
+        // Outer border of 0.65x scaled photo is at x ≈ 22.4; x=20 is just outside photo in #0A0A0A wall
+        let sharpBorderOut = sharpRead(20, 64).x
+        let defocusBorderOut = defocusRead(20, 64).x
+        let farWall = defocusRead(2, 64)
+        try check(sharpJump > 0.70 && defocusJump < sharpJump * 0.55,
+                  "13f optical bokeh defocus smoothly softens interior step edge (sharpJump=\(sharpJump), defocusJump=\(defocusJump))")
+        try check(sharpBorderOut < 0.05 && defocusBorderOut > 0.14 && abs(farWall.x - 0.0392) < 0.01,
+                  "13f optical defocus feathers projected border softly into #0A0A0A wall while keeping far wall clean (sharpOut=\(sharpBorderOut), defocusOut=\(defocusBorderOut), farWall=\(farWall))")
+
+        print("[PASS] 13. Stock-Relative Gamut-Aware Clipping Detection, 320x240 GPU/CPU Histogram Parity, Canvas Overlay & Slide Projector Shader")
     }
 
     // 14. Scene-Linear Edge-Preserving Guided-Filter Highlight Roll-Off (Highlights < 0)
@@ -4544,6 +4656,32 @@ struct VerifyRunner {
         try check(!pruneHist.canUndo && !pruneHist.canRedo && pruneHist.undoCount == 0 && pruneHist.redoCount == 0,
                   "15f clear() empties both undo and redo stacks")
 
-        print("[PASS] 15. Quick Culling & Compare Mode Undo / Redo History (flag, rating, cap, compare strip restore & trash pruning)")
+        // 15g. DarkroomFilter mutually exclusive processing stages, pick/rating facets & reject exclusion
+        let fUnedited = FilmFrame(url: u1, frameNumber: 1, flag: .unflagged, rating: 2, hasEdits: false, isPrinted: false)
+        let fPending  = FilmFrame(url: u2, frameNumber: 2, flag: .picked,    rating: 4, hasEdits: true,  isPrinted: false)
+        let fPrinted  = FilmFrame(url: u3, frameNumber: 3, flag: .picked,    rating: 5, hasEdits: true,  isPrinted: true)
+        let fRejected = FilmFrame(url: u4, frameNumber: 4, flag: .rejected,  rating: 5, hasEdits: true,  isPrinted: true)
+        let sampleRoll = [fUnedited, fPending, fPrinted, fRejected]
+
+        let allDarkroom = DarkroomFilter()
+        try check(!allDarkroom.isActive, "15g default DarkroomFilter is inactive")
+        let availFrames = sampleRoll.filter { allDarkroom.matches($0) }
+        try check(availFrames.map(\.url) == [u1, u2, u3],
+                  "15g DarkroomFilter always excludes rejected photos")
+
+        let uneditedSet = sampleRoll.filter { DarkroomFilter(processFilter: .unedited).matches($0) }
+        let pendingSet  = sampleRoll.filter { DarkroomFilter(processFilter: .editedPendingPrint).matches($0) }
+        let printedSet  = sampleRoll.filter { DarkroomFilter(processFilter: .printed).matches($0) }
+        try check(uneditedSet.map(\.url) == [u1]
+                  && pendingSet.map(\.url) == [u2]
+                  && printedSet.map(\.url) == [u3]
+                  && uneditedSet.count + pendingSet.count + printedSet.count == availFrames.count,
+                  "15g unedited / pending-print / printed strictly partition all non-rejected frames")
+
+        let pickedHighStar = DarkroomFilter(processFilter: .all, flagFilter: .picked, minRating: 5)
+        try check(pickedHighStar.isActive && sampleRoll.filter { pickedHighStar.matches($0) }.map(\.url) == [u3],
+                  "15g DarkroomFilter composes pick flag + minimum star rating cleanly")
+
+        print("[PASS] 15. Quick Culling & Compare Undo/Redo History + Darkroom Filter Partitioning")
     }
 }

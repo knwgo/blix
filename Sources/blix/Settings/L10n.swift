@@ -88,8 +88,12 @@ enum L10n {
         case aboutEngineSubtitle, aboutDesignPrinciple
         case aboutProcessLabel, aboutEngineLabel, aboutFormatLabel
 
-        // Rolls Sidebar Metadata (§3.8)
+        // Rolls Sidebar Metadata & Darkroom Roll Progress / Filter Hub (§3.8)
         case rollFrameCountFmt, rollPickedCountFmt, rollRejectedCountFmt, rollCanisterProgressLabel
+        case rollProgressTooltipFmt, rollProgressTooltipWithRejectedFmt
+        case darkroomFilterUnedited, darkroomFilterStatusTitle, darkroomFilterFlagTitle, darkroomFilterRatingTitle
+        case darkroomFilterAvailableFmt, darkroomFilterMatchedFmt, darkroomFilterEmpty, darkroomFilterNoMatchShort
+        case darkroomFilterTooltip, darkroomFilterClearOneClick
 
         // Frame Counter & Culling (§2.3, §3.2, §3.4)
         case cullPickedLabel, cullRejectedLabel, frameCounterFormat, frameCounterAccessibility
@@ -551,11 +555,29 @@ enum L10n {
         .aboutEngineLabel: ("核心引擎", "ENGINE"),
         .aboutFormatLabel: ("片幅规格", "FORMAT"),
 
-        // Rolls Sidebar Metadata (§3.8)
+        // Rolls Sidebar Metadata & Darkroom Roll Progress / Filter Hub (§3.8)
         .rollFrameCountFmt: ("%d 张", "%d frames"),
         .rollPickedCountFmt: ("%d 精选", "%d picked"),
         .rollRejectedCountFmt: ("%d 废片", "%d rejected"),
-        .rollCanisterProgressLabel: ("精选进度", "Picked Progress"),
+        .rollCanisterProgressLabel: ("暗房冲印进度", "Darkroom Progress"),
+        .rollProgressTooltipFmt: (
+            "%@ · %d 张可用｜已冲印 %d · 待冲印 %d · 未修改 %d",
+            "%@ · %d available · %d printed · %d ready to print · %d unedited"
+        ),
+        .rollProgressTooltipWithRejectedFmt: (
+            "%@ · %d 张可用（废片 %d）｜已冲印 %d · 待冲印 %d · 未修改 %d",
+            "%@ · %d available (%d rejected) · %d printed · %d ready to print · %d unedited"
+        ),
+        .darkroomFilterUnedited: ("未修改", "Unedited"),
+        .darkroomFilterStatusTitle: ("暗房状态", "Darkroom Status"),
+        .darkroomFilterFlagTitle: ("选片标记", "Pick Flag"),
+        .darkroomFilterRatingTitle: ("最低星级", "Minimum Rating"),
+        .darkroomFilterAvailableFmt: ("%d 张可用", "%d available"),
+        .darkroomFilterMatchedFmt: ("匹配 %d / %d 张", "%d of %d matched"),
+        .darkroomFilterEmpty: ("当前筛选条件下无匹配底片", "No frames match the current Darkroom filter"),
+        .darkroomFilterNoMatchShort: ("无匹配底片", "No matches"),
+        .darkroomFilterTooltip: ("查看胶卷暗房进度并按状态筛选底片", "View roll progress and filter Darkroom frames"),
+        .darkroomFilterClearOneClick: ("清除暗房筛选", "Clear Darkroom Filter"),
 
         // Frame Counter & Culling (§2.3, §3.2, §3.4)
         .cullPickedLabel: ("精选", "Picked"),

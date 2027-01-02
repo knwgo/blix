@@ -47,7 +47,9 @@ private struct OutgoingSlideDescriptor {
 private final class ContactSheetKeyMonitor: ObservableObject {
     private var keyUpMonitor: Any?
     private var keyDownMonitor: Any?
-    weak var hostWindow: NSWindow?
+    /// Value-type window identity (`NSWindow.windowNumber`) avoids `objc_storeWeak` crashes
+    /// when SwiftUI's `FirstResponderObserver` fires during `-[NSWindow dealloc]`.
+    var hostWindowNumber: Int?
 
     func install(
         onArrowKeyUp: @escaping @MainActor () -> Void,
@@ -72,7 +74,7 @@ private final class ContactSheetKeyMonitor: ObservableObject {
                 let consumed: Bool = MainActor.assumeIsolated {
                     guard let self,
                           let win = event.window,
-                          (self.hostWindow == nil || win === self.hostWindow),
+                          (self.hostWindowNumber == nil || win.windowNumber == self.hostWindowNumber),
                           win.isKeyWindow,
                           win.attachedSheet == nil,
                           win.sheetParent == nil,
@@ -113,28 +115,25 @@ private final class ContactSheetKeyMonitor: ObservableObject {
 }
 
 private struct ContactSheetWindowAnchor: NSViewRepresentable {
-    let onWindowResolved: (NSWindow?) -> Void
+    let onWindowNumberResolved: (Int?) -> Void
 
     final class AnchorView: NSView {
-        var onWindowResolved: ((NSWindow?) -> Void)?
+        var onWindowNumberResolved: ((Int?) -> Void)?
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            onWindowResolved?(window)
+            onWindowNumberResolved?(window?.windowNumber)
         }
     }
 
     func makeNSView(context: Context) -> AnchorView {
         let view = AnchorView()
-        view.onWindowResolved = onWindowResolved
+        view.onWindowNumberResolved = onWindowNumberResolved
         return view
     }
 
     func updateNSView(_ nsView: AnchorView, context: Context) {
-        nsView.onWindowResolved = onWindowResolved
-        if nsView.window != nil {
-            onWindowResolved(nsView.window)
-        }
+        nsView.onWindowNumberResolved = onWindowNumberResolved
     }
 }
 
@@ -150,7 +149,6 @@ private struct TweezersFlightState: Identifiable {
 struct ContactSheetView: View {
     @ObservedObject var viewModel: EditorViewModel
     @ObservedObject var settings: AppSettings
-    var workspaceTransitionNamespace: Namespace.ID? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var gridLightboxNamespace
@@ -176,12 +174,10 @@ struct ContactSheetView: View {
 
     init(
         viewModel: EditorViewModel,
-        settings: AppSettings,
-        workspaceTransitionNamespace: Namespace.ID? = nil
+        settings: AppSettings
     ) {
         self.viewModel = viewModel
         self.settings = settings
-        self.workspaceTransitionNamespace = workspaceTransitionNamespace
         self._diffuserBrightness = State(initialValue: viewModel.isLightTableLit ? 1.0 : 0.0)
         self._lastHandledSwitchID = State(initialValue: viewModel.lastFrameSwitch?.id)
         self._lastHandledRapidSettledToken = State(initialValue: viewModel.rapidBrowseSettledToken)
@@ -429,8 +425,8 @@ struct ContactSheetView: View {
     private func applyStateObservers<V: View>(_ content: V) -> some View {
         content
             .background(
-                ContactSheetWindowAnchor { win in
-                    keyMonitor.hostWindow = win
+                ContactSheetWindowAnchor { winNum in
+                    keyMonitor.hostWindowNumber = winNum
                 }
                 .allowsHitTesting(false)
             )
@@ -466,6 +462,9 @@ struct ContactSheetView: View {
                 ignitionTask = nil
                 cancelStageSwitchTasks()
                 viewModel.isSearchInputFocused = false
+                if viewModel.workspaceMode != .contactSheet {
+                    viewModel.cleanupAfterLeavingLightTableView()
+                }
             }
             .onChange(of: isSearchFieldFocused) { _, focused in
                 viewModel.isSearchInputFocused = focused
@@ -619,17 +618,12 @@ struct ContactSheetView: View {
             if viewModel.compareFocusIndex < viewModel.compareURLs.count {
                 let target = viewModel.compareURLs[viewModel.compareFocusIndex]
                 guard !viewModel.isRejected(target) else { return .handled }
-                viewModel.exitCompareMode()
-                viewModel.exitFocusCulling()
-                viewModel.openInDarkroom(target)
+                viewModel.openInDarkroom(target, exitLightTableSubmodes: true)
                 return .handled
             }
         } else if let url = viewModel.selectedItemURL {
             guard !viewModel.isRejected(url) else { return .handled }
-            if viewModel.isFocusCullingMode {
-                viewModel.exitFocusCulling()
-            }
-            viewModel.openInDarkroom(url)
+            viewModel.openInDarkroom(url, exitLightTableSubmodes: viewModel.isFocusCullingMode)
             return .handled
         }
         return .ignored
@@ -1677,9 +1671,10 @@ struct ContactSheetView: View {
                             sound: .leverWind
                         ) {
                             viewModel.filter.flagFilter = .picked
-                            viewModel.exitFocusCulling()
                             if let firstPick = viewModel.filteredItems.first?.url {
-                                viewModel.openInDarkroom(firstPick)
+                                viewModel.openInDarkroom(firstPick, exitLightTableSubmodes: true)
+                            } else {
+                                viewModel.exitFocusCulling()
                             }
                         }
                     }
@@ -2093,14 +2088,6 @@ struct ContactSheetView: View {
                         enabled: !reduceMotion
                     )
                 )
-                .modifier(
-                    OptionalMatchedGeometry(
-                        id: "blix-active-frame-\(item.url.path)",
-                        namespace: workspaceTransitionNamespace,
-                        isSource: true,
-                        enabled: isSelected && !reduceMotion
-                    )
-                )
 
                 // Top & bottom mount engravings (overlaid cleanly in mount margins)
                 VStack(spacing: 0) {
@@ -2301,8 +2288,7 @@ struct ContactSheetView: View {
                                 magnification: viewModel.loupeMagnification,
                                 lightSpillIntensity: diffuserBrightness,
                                 stageCoordinateSpaceName: "blix-light-table-stage",
-                                gridLightboxNamespace: gridLightboxNamespace,
-                                workspaceTransitionNamespace: workspaceTransitionNamespace
+                                gridLightboxNamespace: gridLightboxNamespace
                             )
                         } else if let img = metalDisplayImg {
                             LightTableMetalCanvasView(
@@ -2345,14 +2331,6 @@ struct ContactSheetView: View {
                                 OptionalMatchedGeometry(
                                     id: "blix-grid-lightbox-\(item.url.path)",
                                     namespace: gridLightboxNamespace,
-                                    isSource: true,
-                                    enabled: !reduceMotion
-                                )
-                            )
-                            .modifier(
-                                OptionalMatchedGeometry(
-                                    id: "blix-active-frame-\(item.url.path)",
-                                    namespace: workspaceTransitionNamespace,
                                     isSource: true,
                                     enabled: !reduceMotion
                                 )
@@ -2422,6 +2400,7 @@ struct ContactSheetView: View {
                         FilmstripView(
                             viewModel: viewModel,
                             settings: settings,
+                            workspaceMode: .contactSheet,
                             enableTweezersPickup: true,
                             coordinateSpaceName: "blix-light-table-stage"
                         )
@@ -2859,8 +2838,7 @@ struct ContactSheetView: View {
                 helpText: settings.t(.shortcutOpenDarkroom)
             ) {
                 if let url = selectedURL, !viewModel.isRejected(url) {
-                    viewModel.exitFocusCulling()
-                    viewModel.openInDarkroom(url)
+                    viewModel.openInDarkroom(url, exitLightTableSubmodes: true)
                 }
             }
 
@@ -2957,9 +2935,7 @@ struct ContactSheetView: View {
                 helpText: settings.t(.shortcutOpenDarkroom)
             ) {
                 if let url = focusedURL, !viewModel.isRejected(url) {
-                    viewModel.exitCompareMode()
-                    viewModel.exitFocusCulling()
-                    viewModel.openInDarkroom(url)
+                    viewModel.openInDarkroom(url, exitLightTableSubmodes: true)
                 }
             }
 
@@ -3827,7 +3803,6 @@ private struct SingleSlideLightTableView: View {
     let lightSpillIntensity: Double
     let stageCoordinateSpaceName: String
     let gridLightboxNamespace: Namespace.ID
-    let workspaceTransitionNamespace: Namespace.ID?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -3847,6 +3822,15 @@ private struct SingleSlideLightTableView: View {
 
     // 1pt tactile seat into the film holder after crossfade / rapid settle
     @State private var carrierSeatOffset: CGFloat = 0
+
+    // Film Slide Projector 4-phase full-carrier transition state (←/→ single step & rapid-browse focus lock)
+    @State private var outgoingSlideFactor: CGFloat = 0.0
+    @State private var outgoingBlurRadius: CGFloat = 0.0
+    @State private var incomingSlideFactor: CGFloat = 0.0
+    @State private var incomingCarrierOpacity: Double = 1.0
+    @State private var incomingBlurRadius: CGFloat = 0.0
+    @State private var incomingFocusScale: CGFloat = 1.0
+    @State private var incomingWarmBloom: Double = 0.0
 
     // Fast Culling frame-edge flash (pickEmerald / safelightCrimson)
     @State private var cullFlashColor: Color?
@@ -3906,8 +3890,11 @@ private struct SingleSlideLightTableView: View {
                         )
                     }
                 )
-                .offset(y: carrierSeatOffset)
-                .opacity(isHiddenForTweezersFlight ? 0.0 : 1.0)
+                .offset(
+                    x: incomingSlideFactor * (max(metrics.frameTotalW * 0.96, geo.size.width * 0.56) + 56),
+                    y: carrierSeatOffset
+                )
+                .opacity(isHiddenForTweezersFlight ? 0.0 : incomingCarrierOpacity)
 
                 if ghostAboveCarrier {
                     ghostLayer(geo: geo)
@@ -3978,6 +3965,7 @@ private struct SingleSlideLightTableView: View {
                 item: ghost.item,
                 captureISO: ghost.captureISO
             )
+            let exitDistance = max(ghostMetrics.frameTotalW * 0.96, geo.size.width * 0.56) + 56
 
             Perforated35mmSlideCarrier(
                 metrics: ghostMetrics,
@@ -3997,15 +3985,20 @@ private struct SingleSlideLightTableView: View {
                         .interpolation(.high)
                         .aspectRatio(contentMode: .fit)
                         .opacity(ghost.item?.flag == .rejected ? 0.45 : 1.0)
+                        .blur(radius: outgoingBlurRadius)
                 }
+                .clipped()
             }
-            .offset(outgoingOffset)
+            .offset(
+                x: outgoingOffset.width + outgoingSlideFactor * exitDistance,
+                y: outgoingOffset.height
+            )
             .opacity(outgoingOpacity)
             .allowsHitTesting(false)
         }
     }
 
-    // MARK: - Interruptible Constant-Light Crossfade & 1pt Seat State Machine
+    // MARK: - Interruptible Slide Projector / Crossfade State Machine
 
     private func snapAllToNeutral(settled: Bool) {
         var tx = Transaction()
@@ -4015,6 +4008,13 @@ private struct SingleSlideLightTableView: View {
             outgoingOpacity = 0.0
             outgoingOffset = .zero
             ghostAboveCarrier = true
+            outgoingSlideFactor = 0.0
+            outgoingBlurRadius = 0.0
+            incomingSlideFactor = 0.0
+            incomingCarrierOpacity = 1.0
+            incomingBlurRadius = 0.0
+            incomingFocusScale = 1.0
+            incomingWarmBloom = 0.0
             carrierSeatOffset = 0
             cullFlashColor = nil
             cullFlashOpacity = 0.0
@@ -4033,11 +4033,11 @@ private struct SingleSlideLightTableView: View {
             snapAllToNeutral(settled: event.kind == .instant)
 
         case .step(let dir):
-            runCarrierCrossfade(
-                gen: gen,
-                drift: reduceMotion ? .zero : CGSize(width: -CGFloat(dir) * BlixMotion.slideParallaxPt, height: 0),
-                flashColor: nil
-            )
+            if reduceMotion {
+                runCarrierCrossfade(gen: gen, drift: .zero, flashColor: nil)
+            } else {
+                runProjectorStep(gen: gen, direction: dir)
+            }
 
         case .cullPick:
             runCarrierCrossfade(
@@ -4062,6 +4062,103 @@ private struct SingleSlideLightTableView: View {
         }
     }
 
+    /// 4-phase Film Slide Projector full-carrier transition on the 5000K lightbox:
+    /// Phase 1 (0–145ms): entire outgoing 35mm slide carrier (frame, rebates, sprockets & photo) glides out LEFT (->) / RIGHT (<-).
+    /// Phase 2 (145–205ms): crisp 60ms mechanical swap beat over the glowing 5000K glass.
+    /// Phase 3 (205–360ms): entire incoming 35mm slide carrier (with its own rebate & aspect ratio) glides in from RIGHT (->) / LEFT (<-) softly out of focus.
+    /// Phase 4 (360–590ms): brief soft-focus recognition beat + smooth monotonic autofocus pull & focus-breathing lock inside one stable view tree (zero flash).
+    private func runProjectorStep(gen: Int, direction: Int) {
+        let hasOutgoing = (outgoingSlide != nil)
+        let peakBlur = BlixMotion.projectorPeakDefocusPt * 0.88
+
+        var snapTx = Transaction()
+        snapTx.disablesAnimations = true
+        withTransaction(snapTx) {
+            ghostAboveCarrier = true
+            outgoingGhost = outgoingSlide
+            outgoingOpacity = hasOutgoing ? 1.0 : 0.0
+            outgoingOffset = .zero
+            outgoingSlideFactor = 0.0
+            outgoingBlurRadius = 0.0
+            incomingSlideFactor = CGFloat(direction)
+            incomingCarrierOpacity = 0.0
+            incomingBlurRadius = peakBlur * 1.06
+            incomingFocusScale = 1.0 + BlixMotion.projectorFocusBreathScale
+            incomingWarmBloom = 0.85
+            carrierSeatOffset = 0
+            cullFlashColor = nil
+            cullFlashOpacity = 0.0
+            isTransitionSettled = false
+        }
+
+        if hasOutgoing {
+            let closeDur = BlixMotion.projectorCloseDuration
+            withAnimation(.timingCurve(0.45, 0.0, 0.86, 0.44, duration: closeDur)) {
+                outgoingSlideFactor = -CGFloat(direction)
+                outgoingBlurRadius = 4.8
+            }
+            withAnimation(.easeIn(duration: closeDur * 0.45).delay(closeDur * 0.55)) {
+                outgoingOpacity = 0.0
+            }
+        }
+
+        transitionTask = Task { @MainActor in
+            if hasOutgoing {
+                let closeNs = UInt64(BlixMotion.projectorCloseDuration * 1_000_000_000)
+                try? await Task.sleep(nanoseconds: closeNs)
+                guard !Task.isCancelled, transitionGen == gen else { return }
+
+                var clearOutTx = Transaction()
+                clearOutTx.disablesAnimations = true
+                withTransaction(clearOutTx) {
+                    outgoingGhost = nil
+                    outgoingOpacity = 0.0
+                    outgoingSlideFactor = 0.0
+                    outgoingBlurRadius = 0.0
+                }
+            }
+
+            let darkNs = UInt64(BlixMotion.projectorDarkHoldDuration * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: darkNs)
+            guard !Task.isCancelled, transitionGen == gen else { return }
+
+            // Phase 3: entire incoming 35mm carrier glides in from RIGHT (->) / LEFT (<-) to center stop defocused
+            let openDur = BlixMotion.projectorOpenDuration
+            withAnimation(.timingCurve(0.14, 0.86, 0.24, 1.0, duration: openDur)) {
+                incomingSlideFactor = 0.0
+                incomingBlurRadius = peakBlur
+            }
+            withAnimation(.easeOut(duration: 0.055)) {
+                incomingCarrierOpacity = 1.0
+            }
+
+            let openNs = UInt64(openDur * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: openNs)
+            guard !Task.isCancelled, transitionGen == gen else { return }
+
+            // Phase 4a: brief soft-focus recognition beat
+            let beatNs = UInt64(BlixMotion.projectorFocusBeatDuration * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: beatNs)
+            guard !Task.isCancelled, transitionGen == gen else { return }
+
+            // Phase 4b: smooth projection lens autofocus pull & 1.2% focus-breathing lock (same view tree, zero dark flash)
+            withAnimation(.easeInOut(duration: BlixMotion.projectorFocusPullDuration)) {
+                incomingBlurRadius = 0.0
+                incomingFocusScale = 1.0
+                incomingWarmBloom = 0.0
+            }
+
+            let pullNs = UInt64(BlixMotion.projectorFocusPullDuration * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: pullNs)
+            guard !Task.isCancelled, transitionGen == gen else { return }
+
+            isTransitionSettled = true
+            if transitionGen == gen {
+                transitionTask = nil
+            }
+        }
+    }
+
     private func runCarrierCrossfade(gen: Int, drift: CGSize, flashColor: Color?) {
         let duration = reduceMotion ? BlixMotion.reducedCrossfadeDuration : BlixMotion.slideCrossfadeDuration
 
@@ -4072,6 +4169,13 @@ private struct SingleSlideLightTableView: View {
             outgoingGhost = outgoingSlide
             outgoingOpacity = outgoingSlide != nil ? 1.0 : 0.0
             outgoingOffset = .zero
+            outgoingSlideFactor = 0.0
+            outgoingBlurRadius = 0.0
+            incomingSlideFactor = 0.0
+            incomingCarrierOpacity = 1.0
+            incomingBlurRadius = 0.0
+            incomingFocusScale = 1.0
+            incomingWarmBloom = 0.0
             carrierSeatOffset = 0
             cullFlashColor = flashColor
             cullFlashOpacity = flashColor != nil ? 0.92 : 0.0
@@ -4136,26 +4240,67 @@ private struct SingleSlideLightTableView: View {
             outgoingGhost = outgoingSlide
             outgoingOpacity = outgoingSlide != nil ? 1.0 : 0.0
             outgoingOffset = .zero
+            outgoingSlideFactor = 0.0
+            outgoingBlurRadius = 0.0
+            incomingSlideFactor = 0.0
+            incomingCarrierOpacity = 1.0
+            incomingBlurRadius = 0.0
+            incomingFocusScale = 1.0
+            incomingWarmBloom = 0.0
             carrierSeatOffset = 0
             cullFlashColor = nil
             cullFlashOpacity = 0.0
         }
     }
 
-    /// Tier 2 Rapid Browse closing landing: crisp 1pt mechanical seat confirmation.
+    /// Tier 2 Rapid Browse closing landing: crisp autofocus lock + 1pt tactile seat (zero blackout).
     private func runRapidSettleCueDrop() {
         transitionGen &+= 1
         let gen = transitionGen
         transitionTask?.cancel()
         transitionTask = nil
 
-        snapAllToNeutral(settled: true)
-        if !reduceMotion {
-            transitionTask = Task { @MainActor in
-                await runSeat(gen: gen)
-                if transitionGen == gen {
-                    transitionTask = nil
-                }
+        if reduceMotion {
+            snapAllToNeutral(settled: true)
+            return
+        }
+
+        var snapTx = Transaction()
+        snapTx.disablesAnimations = true
+        withTransaction(snapTx) {
+            outgoingGhost = nil
+            outgoingOpacity = 0.0
+            outgoingOffset = .zero
+            ghostAboveCarrier = true
+            outgoingSlideFactor = 0.0
+            outgoingBlurRadius = 0.0
+            incomingSlideFactor = 0.0
+            incomingCarrierOpacity = 1.0
+            incomingBlurRadius = BlixMotion.projectorRapidSettleDefocusPt * 0.85
+            incomingFocusScale = 1.006
+            incomingWarmBloom = 0.30
+            carrierSeatOffset = 0
+            cullFlashColor = nil
+            cullFlashOpacity = 0.0
+            isTransitionSettled = false
+        }
+
+        withAnimation(.easeOut(duration: BlixMotion.projectorRapidSettleDuration)) {
+            incomingBlurRadius = 0.0
+            incomingFocusScale = 1.0
+            incomingWarmBloom = 0.0
+        }
+
+        transitionTask = Task { @MainActor in
+            await runSeat(gen: gen)
+            let remain = max(0.0, BlixMotion.projectorRapidSettleDuration - 0.04)
+            if remain > 0.005 {
+                try? await Task.sleep(nanoseconds: UInt64(remain * 1_000_000_000))
+            }
+            guard !Task.isCancelled, transitionGen == gen else { return }
+            isTransitionSettled = true
+            if transitionGen == gen {
+                transitionTask = nil
             }
         }
     }
@@ -4171,7 +4316,10 @@ private struct SingleSlideLightTableView: View {
                     isRejected: item.flag == .rejected,
                     isLoupeActive: isLoupeActive,
                     magnification: magnification,
-                    castsLightboxShadow: true
+                    castsLightboxShadow: true,
+                    defocusBlurRadius: incomingBlurRadius,
+                    focusBreathScale: incomingFocusScale,
+                    warmLampBloom: incomingWarmBloom
                 )
             } else {
                 ProgressView()
@@ -4182,14 +4330,6 @@ private struct SingleSlideLightTableView: View {
             OptionalMatchedGeometry(
                 id: "blix-grid-lightbox-\(item.url.path)",
                 namespace: gridLightboxNamespace,
-                isSource: true,
-                enabled: !reduceMotion
-            )
-        )
-        .modifier(
-            OptionalMatchedGeometry(
-                id: "blix-active-frame-\(item.url.path)",
-                namespace: workspaceTransitionNamespace,
                 isSource: true,
                 enabled: !reduceMotion
             )
@@ -4393,6 +4533,9 @@ private struct LightTableLoupeView: View {
     let castsLightboxShadow: Bool
     var loupeDiameter: CGFloat = 236
     var syncedNormalizedPoint: Binding<CGPoint?>? = nil
+    var defocusBlurRadius: CGFloat = 0
+    var focusBreathScale: CGFloat = 1.0
+    var warmLampBloom: Double = 0
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hoverPoint: CGPoint?
@@ -4418,12 +4561,24 @@ private struct LightTableLoupeView: View {
             }()
 
             ZStack {
-                // Base aperture ALWAYS renders the fast screen-res preview (<1ms upload, zero 182 MB main-thread hitch)
+                // Base aperture ALWAYS renders the fast screen-res preview inside one stable view tree
+                // so optical focus-pull & breathing animate continuously without view teardown/dark flash,
+                // while sibling `InertialLoupeOverlay` stays 100% unclipped at photo borders.
                 Image(nsImage: displayImage)
                     .resizable()
                     .interpolation(.high)
                     .aspectRatio(contentMode: .fit)
                     .frame(width: fittedSize.width, height: fittedSize.height)
+                    .scaleEffect(focusBreathScale)
+                    .blur(radius: defocusBlurRadius)
+                    .overlay {
+                        Color(red: 1.0, green: 0.94, blue: 0.84)
+                            .opacity(0.10 * warmLampBloom)
+                            .blendMode(.plusLighter)
+                            .allowsHitTesting(false)
+                    }
+                    .frame(width: fittedSize.width, height: fittedSize.height)
+                    .clipped()
                     .opacity(isRejected ? 0.45 : 1.0)
 
                 // Optical Loupe crops 1:1 sensor pixels strictly from `loupeSourceImage` (45MP HQ when available)

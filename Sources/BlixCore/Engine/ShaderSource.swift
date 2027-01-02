@@ -36,6 +36,7 @@ public enum ShaderSource {
         float4 shadowThresholds;    // xyz: active-gamut shadow crush thresholds, w: 0
         float4 highlightThresholds; // xyz: active-gamut highlight clip thresholds, w: 0
         float4 transition0;         // x: brightness, y: blurPx, z: safelightRed, w: photoOpacity
+        float4 shutter0;            // x: gateHalfNDC (>=1.99 open/off, <=0.001 dark gate, else stationary optical gate half-width), y: gatePenumbraNDC, z: warmBloom (0..1), w: motionStretchX
     };
 
     struct HistogramUniforms {
@@ -2998,28 +2999,104 @@ public enum ShaderSource {
         if (blurPx <= 0.01f) {
             return sampleDisplayPhoto(tex, s, uv, ddx, ddy, u);
         }
-        if (uv.x < 0.0f || uv.x > 1.0f || uv.y < 0.0f || uv.y > 1.0f) {
+
+        float stretchX = 1.0f + clamp(u.shutter0.w, 0.0f, 2.5f);
+        float2 stepX = ddx * (blurPx * stretchX);
+        float2 stepY = ddy * blurPx;
+        float2 marginUV = abs(stepX) * 1.15f + abs(stepY) * 1.15f;
+        if (uv.x < -marginUV.x || uv.x > 1.0f + marginUV.x || uv.y < -marginUV.y || uv.y > 1.0f + marginUV.y) {
             return float3(0.0392f, 0.0392f, 0.0392f);
         }
-        // Lightweight 9-tap separable Gaussian blur (1/16, 2/16, 1/16) active strictly during cueDrop landing
-        float2 stepX = ddx * blurPx;
-        float2 stepY = ddy * blurPx;
-        float2 uMin = float2(0.0f);
-        float2 uMax = float2(1.0f);
 
-        float3 c00 = sampleDisplayPhoto(tex, s, clamp(uv - stepX - stepY, uMin, uMax), ddx, ddy, u);
-        float3 c10 = sampleDisplayPhoto(tex, s, clamp(uv         - stepY, uMin, uMax), ddx, ddy, u);
-        float3 c20 = sampleDisplayPhoto(tex, s, clamp(uv + stepX - stepY, uMin, uMax), ddx, ddy, u);
-        float3 c01 = sampleDisplayPhoto(tex, s, clamp(uv - stepX,         uMin, uMax), ddx, ddy, u);
-        float3 c11 = sampleDisplayPhoto(tex, s, uv,                                    ddx, ddy, u);
-        float3 c21 = sampleDisplayPhoto(tex, s, clamp(uv + stepX,         uMin, uMax), ddx, ddy, u);
-        float3 c02 = sampleDisplayPhoto(tex, s, clamp(uv - stepX + stepY, uMin, uMax), ddx, ddy, u);
-        float3 c12 = sampleDisplayPhoto(tex, s, clamp(uv         + stepY, uMin, uMax), ddx, ddy, u);
-        float3 c22 = sampleDisplayPhoto(tex, s, clamp(uv + stepX + stepY, uMin, uMax), ddx, ddy, u);
+        // Mipmap-coupled 13-tap dual-ring optical CoC bokeh disc accumulated in linear irradiance
+        // (eliminates sparse-tap ghost stamping, blooms bright highlights like a real projection lens,
+        // and softly feathers the 4 projected frame edges into the dark obsidian projection room).
+        const float2 kDiskOffsets[13] = {
+            float2( 0.0000f,  0.0000f),
+            float2( 0.4342f,  0.1799f),
+            float2(-0.1799f,  0.4342f),
+            float2(-0.4342f, -0.1799f),
+            float2( 0.1799f, -0.4342f),
+            float2( 0.9500f,  0.0000f),
+            float2( 0.6718f,  0.6718f),
+            float2( 0.0000f,  0.9500f),
+            float2(-0.6718f,  0.6718f),
+            float2(-0.9500f,  0.0000f),
+            float2(-0.6718f, -0.6718f),
+            float2( 0.0000f, -0.9500f),
+            float2( 0.6718f, -0.6718f)
+        };
+        const float kDiskWeights[13] = {
+            0.0900f,
+            0.0925f, 0.0925f, 0.0925f, 0.0925f,
+            0.0675f, 0.0675f, 0.0675f, 0.0675f,
+            0.0675f, 0.0675f, 0.0675f, 0.0675f
+        };
 
-        return (c00 + c20 + c02 + c22) * 0.0625f
-             + (c10 + c01 + c21 + c12) * 0.125f
-             + c11 * 0.25f;
+        float2 mipDDX = ddx * max(1.0f, blurPx * stretchX * 0.64f);
+        float2 mipDDY = ddy * max(1.0f, blurPx * 0.64f);
+
+        float3 accLin = float3(0.0f);
+        for (int i = 0; i < 13; ++i) {
+            float2 tapUV = uv + stepX * kDiskOffsets[i].x + stepY * kDiskOffsets[i].y;
+            float3 tapSRGB = sampleDisplayPhoto(tex, s, tapUV, mipDDX, mipDDY, u);
+            accLin += srgbToLinear(tapSRGB) * kDiskWeights[i];
+        }
+        return linearToSRGB(max(accLin, float3(0.0f)));
+    }
+
+    inline float3 applyProjectorShutter(
+        float3 col,
+        float2 ndc,
+        float2 photoUV,
+        constant DisplayFragmentUniforms& u
+    ) {
+        float gateHalf = u.shutter0.x;
+        float penRaw = u.shutter0.y;
+        float warmBloom = u.shutter0.z;
+
+        // Bit-for-bit neutral bypass when gate is fully open (>=1.99) and bloom is off
+        if (gateHalf >= 1.99f && warmBloom <= 0.001f) {
+            return col;
+        }
+
+        const float3 wallSRGB = float3(0.0392f, 0.0392f, 0.0392f);
+        if (gateHalf <= 0.001f) {
+            return wallSRGB;
+        }
+
+        float3 wallLin = srgbToLinear(wallSRGB);
+        float3 colLin = srgbToLinear(col);
+
+        // Stationary central optical projection gate window across ndc.x in [-gateHalf, +gateHalf]
+        // with soft out-of-focus optical penumbra so sliding photos naturally exit & enter the beam cone.
+        float gateMask = 1.0f;
+        float edgeSpill = 0.0f;
+        if (gateHalf < 1.99f) {
+            float pen = max(0.012f, abs(penRaw));
+            // Strictly edge0 < edge1 (pen >= 0.012f) to guarantee zero Metal smoothstep NaN
+            float leftMask  = smoothstep(-gateHalf - pen, -gateHalf + pen, ndc.x);
+            float rightMask = 1.0f - smoothstep(gateHalf - pen, gateHalf + pen, ndc.x);
+            gateMask = leftMask * rightMask;
+            edgeSpill = 4.0f * gateMask * (1.0f - gateMask);
+        }
+
+        if (warmBloom > 0.001f) {
+            float wb = clamp(warmBloom, 0.0f, 1.0f);
+            float3 photoExcess = max(colLin - wallLin, float3(0.0f));
+            float3 warmTint = mix(float3(1.0f), float3(1.055f, 1.012f, 0.945f), wb);
+            float3 bloomed = photoExcess * warmTint
+                           + photoExcess * photoExcess * float3(0.11f, 0.09f, 0.065f) * wb;
+            float insideMask = smoothstep(-0.04f, 0.02f, photoUV.x)
+                             * (1.0f - smoothstep(0.98f, 1.04f, photoUV.x))
+                             * smoothstep(-0.04f, 0.02f, photoUV.y)
+                             * (1.0f - smoothstep(0.98f, 1.04f, photoUV.y));
+            bloomed += float3(0.024f, 0.019f, 0.012f) * edgeSpill * wb * insideMask;
+            colLin = wallLin + bloomed;
+        }
+
+        float3 gatedLin = mix(wallLin, colLin, gateMask);
+        return clamp(linearToSRGB(max(gatedLin, float3(0.0f))), 0.0f, 1.0f);
     }
 
     inline float3 applyDisplayTransition(
@@ -3057,6 +3134,10 @@ public enum ShaderSource {
         texture2d<float, access::sample> tex [[texture(0)]],
         constant DisplayFragmentUniforms& u [[buffer(0)]]
     ) {
+        if (u.shutter0.x <= 0.001f && u.loupe1.x <= 0.5f) {
+            return float4(0.0392f, 0.0392f, 0.0392f, 1.0f);
+        }
+
         constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::linear);
         float2 drawSize = max(u.loupe1.yz, float2(1.0f));
         float2 fragPx = in.position.xy;
@@ -3069,9 +3150,14 @@ public enum ShaderSource {
         float2 dUVdx = dfdx(photoUV);
         float2 dUVdy = dfdy(photoUV);
         bool insidePhoto = (photoUV.x >= 0.0f && photoUV.x <= 1.0f && photoUV.y >= 0.0f && photoUV.y <= 1.0f);
-        float3 baseCol = applyDisplayTransition(
-            sampleDisplayPhotoBlurred(tex, s, photoUV, dUVdx, dUVdy, u),
-            insidePhoto,
+        float3 baseCol = applyProjectorShutter(
+            applyDisplayTransition(
+                sampleDisplayPhotoBlurred(tex, s, photoUV, dUVdx, dUVdy, u),
+                insidePhoto,
+                u
+            ),
+            ndc,
+            photoUV,
             u
         );
 

@@ -74,10 +74,12 @@ struct RollsSidebarView: View {
             ScrollView(.vertical, showsIndicators: false) {
                 LazyVStack(spacing: 4) {
                     ForEach(viewModel.rolls) { roll in
+                        let summary = viewModel.rollSummary(for: roll.id)
                         RollSidebarRow(
                             roll: roll,
-                            summary: viewModel.rollSummary(for: roll.id),
+                            summary: summary,
                             subtitle: viewModel.rollSubtitle(for: roll),
+                            progressTooltip: viewModel.rollProgressTooltip(for: roll, summary: summary),
                             isActive: viewModel.activeRollID == roll.id,
                             isHovered: hoveredRollID == roll.id,
                             settings: settings,
@@ -185,6 +187,7 @@ private struct RollSidebarRow: View {
     let roll: FilmRoll
     let summary: RollMetadataSummary?
     let subtitle: String
+    let progressTooltip: String
     let isActive: Bool
     let isHovered: Bool
     @ObservedObject var settings: AppSettings
@@ -193,7 +196,9 @@ private struct RollSidebarRow: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var isAvailable: Bool { roll.isAvailable }
-    private var pickedProgress: Double { summary?.pickedProgress ?? 0 }
+    private var printedProgress: Double { summary?.printedProgress ?? 0 }
+    private var editedPendingProgress: Double { summary?.editedPendingProgress ?? 0 }
+    private var processedProgress: Double { summary?.processedProgress ?? 0 }
 
     var body: some View {
         Button(action: onSelect) {
@@ -211,7 +216,9 @@ private struct RollSidebarRow: View {
                         isActive: isActive,
                         isHovered: isHovered,
                         isOffline: !isAvailable,
-                        pickedProgress: pickedProgress,
+                        printedProgress: printedProgress,
+                        editedPendingProgress: editedPendingProgress,
+                        processedProgress: processedProgress,
                         progressLabel: settings.t(.rollCanisterProgressLabel)
                     )
 
@@ -262,24 +269,35 @@ private struct RollSidebarRow: View {
         }
         .buttonStyle(.plain)
         .blixCursor(.pointingHand)
+        .help(progressTooltip)
         .accessibilityAddTraits(isActive ? .isSelected : [])
         .animation(BlixMotion.resolve(BlixMotion.lever, reduceMotion: reduceMotion), value: isActive)
     }
 }
 
-// MARK: - Enlarged Upright 26pt 35mm Film Canister Glyph with Pulled-Out Leader Tongue & Progress Band (§3.8)
+// MARK: - Enlarged Upright 26pt 35mm Film Canister Glyph with Pulled-Out Leader Tongue & Dual-Segment Darkroom Progress (§3.8)
 
 private struct FilmCanisterGlyph: View {
     let isActive: Bool
     let isHovered: Bool
     let isOffline: Bool
-    let pickedProgress: Double
+    let printedProgress: Double
+    let editedPendingProgress: Double
+    let processedProgress: Double
     let progressLabel: String
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private var clampedProgress: CGFloat {
-        CGFloat(max(0.0, min(1.0, pickedProgress)))
+    private var clampedPrinted: CGFloat {
+        CGFloat(max(0.0, min(1.0, printedProgress)))
+    }
+
+    private var clampedPending: CGFloat {
+        CGFloat(max(0.0, min(1.0 - Double(clampedPrinted), editedPendingProgress)))
+    }
+
+    private var clampedProcessed: CGFloat {
+        CGFloat(max(0.0, min(1.0, processedProgress)))
     }
 
     private var topBandColor: Color {
@@ -343,24 +361,42 @@ private struct FilmCanisterGlyph: View {
                     }
                     .frame(height: 12)
 
-                    // Lower matte canister skirt + thin subtle picked/total progress band
+                    // Lower matte canister skirt + dual-segment Darkroom progress band (emerald: printed, amber: ready to print)
                     ZStack(alignment: .bottom) {
                         Rectangle()
                             .fill(Color(white: isActive ? 0.12 : 0.08))
 
-                        // Subtle recessed progress band (picked / total)
                         GeometryReader { geo in
+                            let totalW = geo.size.width
+                            let printedW: CGFloat = clampedPrinted > 0.0001
+                                ? min(totalW, max(2, totalW * clampedPrinted))
+                                : 0
+                            let remainingW = max(0, totalW - printedW)
+                            let pendingW: CGFloat = clampedPending > 0.0001 && remainingW > 0
+                                ? min(remainingW, max(2, totalW * clampedPending))
+                                : 0
+
                             ZStack(alignment: .leading) {
                                 Rectangle()
                                     .fill(Color.white.opacity(0.08))
-                                if clampedProgress > 0.001 {
+
+                                if isOffline {
                                     Rectangle()
-                                        .fill(
-                                            isOffline
-                                                ? BlixTheme.safelightCrimson
-                                                : BlixTheme.pickEmerald.opacity(isActive ? 0.95 : 0.72)
-                                        )
-                                        .frame(width: max(2, geo.size.width * clampedProgress))
+                                        .fill(BlixTheme.safelightCrimson.opacity(0.85))
+                                        .frame(width: totalW)
+                                } else if printedW > 0 || pendingW > 0 {
+                                    HStack(spacing: 0) {
+                                        if printedW > 0 {
+                                            Rectangle()
+                                                .fill(BlixTheme.pickEmerald.opacity(isActive ? 0.96 : 0.74))
+                                                .frame(width: printedW)
+                                        }
+                                        if pendingW > 0 {
+                                            Rectangle()
+                                                .fill(BlixTheme.rebateInk.opacity(isActive ? 0.94 : 0.72))
+                                                .frame(width: pendingW)
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -419,7 +455,7 @@ private struct FilmCanisterGlyph: View {
         .frame(width: 35, height: 34, alignment: .leading)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(progressLabel)
-        .accessibilityValue("\(Int((clampedProgress * 100).rounded()))%")
+        .accessibilityValue("\(Int((clampedProcessed * 100).rounded()))%")
     }
 }
 

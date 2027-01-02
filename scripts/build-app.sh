@@ -2,12 +2,32 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-CONFIG="release"
-if [[ "${1:-}" == "--debug" ]]; then
-    CONFIG="debug"
-fi
+MODE="release"
+case "${1:-}" in
+    ""|--release)
+        MODE="release"
+        ;;
+    --fast)
+        MODE="fast"
+        ;;
+    --debug)
+        MODE="debug"
+        ;;
+    -h|--help)
+        echo "Usage: $0 [--release | --fast | --debug]"
+        echo "  --release (default): Full Universal 2 (arm64 + x86_64) parallel WMO release build + /Applications install"
+        echo "  --fast:              Native host-arch incremental -O build (rapid local iteration) + /Applications install"
+        echo "  --debug:             Native host-arch unoptimized -Onone debug build (crash debugging only)"
+        exit 0
+        ;;
+    *)
+        echo "ERROR: Unknown option '${1}'. Use --release, --fast, or --debug." >&2
+        exit 1
+        ;;
+esac
 
-APP_VERSION="${APP_VERSION:-0.1.3}"
+APP_VERSION="${APP_VERSION:-0.1.4}"
+PARALLEL_UNIVERSAL="${PARALLEL_UNIVERSAL:-1}"
 
 # Ensure Universal (arm64 + x86_64) LibRaw fallback dynamic libraries are built
 "$ROOT_DIR/scripts/build-libraw.sh"
@@ -21,22 +41,68 @@ RES_DIR="$CONTENTS_DIR/Resources"
 rm -rf "$APP_DIR"
 mkdir -p "$MACOS_DIR" "$FRAMEWORKS_DIR" "$RES_DIR"
 
-if [[ "$CONFIG" == "release" ]]; then
-    echo "Building Blix Universal (arm64 + x86_64, $CONFIG, v$APP_VERSION)..."
-    swift build --package-path "$ROOT_DIR" -c "$CONFIG" --triple arm64-apple-macosx14.0 --product blix
-    swift build --package-path "$ROOT_DIR" -c "$CONFIG" --triple x86_64-apple-macosx14.0 --product blix
+if [[ "$MODE" == "release" ]]; then
+    X86_SCRATCH="$ROOT_DIR/.build-x86_64"
+    if [[ "$PARALLEL_UNIVERSAL" == "1" ]]; then
+        echo "Building Blix Universal (arm64 + x86_64 in parallel, release, v$APP_VERSION)..."
+        X86_LOG="$(mktemp "${TMPDIR:-/tmp}/blix-x86-build.XXXXXX")"
+        ARM_PID=""
+        X86_PID=""
+        cleanup_parallel() {
+            [[ -n "$ARM_PID" ]] && kill "$ARM_PID" 2>/dev/null || true
+            [[ -n "$X86_PID" ]] && kill "$X86_PID" 2>/dev/null || true
+            rm -f "$X86_LOG"
+        }
+        trap cleanup_parallel EXIT INT TERM
 
-    ARM_BIN_DIR="$(swift build --package-path "$ROOT_DIR" -c "$CONFIG" --triple arm64-apple-macosx14.0 --show-bin-path)"
-    X86_BIN_DIR="$(swift build --package-path "$ROOT_DIR" -c "$CONFIG" --triple x86_64-apple-macosx14.0 --show-bin-path)"
+        swift build --package-path "$ROOT_DIR" -c release --triple arm64-apple-macosx14.0 --product blix &
+        ARM_PID=$!
+
+        swift build --package-path "$ROOT_DIR" --scratch-path "$X86_SCRATCH" -c release --triple x86_64-apple-macosx14.0 --product blix >"$X86_LOG" 2>&1 &
+        X86_PID=$!
+
+        ARM_STATUS=0
+        X86_STATUS=0
+        wait "$ARM_PID" || ARM_STATUS=$?
+        ARM_PID=""
+        wait "$X86_PID" || X86_STATUS=$?
+        X86_PID=""
+
+        echo "--- x86_64 release build ---"
+        cat "$X86_LOG"
+        rm -f "$X86_LOG"
+        trap - EXIT INT TERM
+
+        if [[ "$ARM_STATUS" -ne 0 || "$X86_STATUS" -ne 0 ]]; then
+            echo "ERROR: Parallel Universal build failed (arm64=$ARM_STATUS, x86_64=$X86_STATUS)" >&2
+            exit 1
+        fi
+    else
+        echo "Building Blix Universal (arm64 + x86_64 serial, release, v$APP_VERSION)..."
+        swift build --package-path "$ROOT_DIR" -c release --triple arm64-apple-macosx14.0 --product blix
+        swift build --package-path "$ROOT_DIR" --scratch-path "$X86_SCRATCH" -c release --triple x86_64-apple-macosx14.0 --product blix
+    fi
+
+    ARM_BIN_DIR="$(swift build --package-path "$ROOT_DIR" -c release --triple arm64-apple-macosx14.0 --show-bin-path)"
+    X86_BIN_DIR="$(swift build --package-path "$ROOT_DIR" --scratch-path "$X86_SCRATCH" -c release --triple x86_64-apple-macosx14.0 --show-bin-path)"
     BIN_DIR="$ARM_BIN_DIR"
 
     lipo -create "$ARM_BIN_DIR/blix" "$X86_BIN_DIR/blix" -output "$MACOS_DIR/blix"
     chmod +x "$MACOS_DIR/blix"
-else
-    echo "Building Blix ($CONFIG native debug, v$APP_VERSION)..."
-    swift build --package-path "$ROOT_DIR" -c "$CONFIG" --product blix
-    BIN_DIR="$(swift build --package-path "$ROOT_DIR" -c "$CONFIG" --show-bin-path)"
+elif [[ "$MODE" == "fast" ]]; then
+    FAST_SCRATCH="$ROOT_DIR/.build-fast"
+    HOST_ARCH="$(uname -m)"
+    echo "Building Blix Fast Local ($HOST_ARCH, incremental -O, v$APP_VERSION)..."
+    swift build --package-path "$ROOT_DIR" --scratch-path "$FAST_SCRATCH" -c debug -Xswiftc -O --product blix
+    BIN_DIR="$(swift build --package-path "$ROOT_DIR" --scratch-path "$FAST_SCRATCH" -c debug -Xswiftc -O --show-bin-path)"
     cp "$BIN_DIR/blix" "$MACOS_DIR/blix"
+    chmod +x "$MACOS_DIR/blix"
+else
+    echo "Building Blix (native debug -Onone, v$APP_VERSION)..."
+    swift build --package-path "$ROOT_DIR" -c debug --product blix
+    BIN_DIR="$(swift build --package-path "$ROOT_DIR" -c debug --show-bin-path)"
+    cp "$BIN_DIR/blix" "$MACOS_DIR/blix"
+    chmod +x "$MACOS_DIR/blix"
 fi
 
 cp "$ROOT_DIR/Sources/blix/Resources/AppIcon.icns" "$RES_DIR/AppIcon.icns"
@@ -48,7 +114,7 @@ mkdir -p "$RES_DIR/Licenses/LibRaw"
 cp -f "$ROOT_DIR/Vendor/libraw/LICENSE.LGPL" "$RES_DIR/Licenses/LibRaw/LICENSE.LGPL"
 cp -f "$ROOT_DIR/Vendor/libraw/LICENSE.CDDL" "$RES_DIR/Licenses/LibRaw/LICENSE.CDDL"
 
-if [[ "$CONFIG" == "release" ]]; then
+if [[ "$MODE" == "release" ]]; then
     for UBIN in "$MACOS_DIR/blix" "$FRAMEWORKS_DIR/libraw_r.dylib" "$FRAMEWORKS_DIR/libblix_libraw.dylib"; do
         ARCHS="$(lipo -archs "$UBIN" 2>/dev/null || true)"
         if [[ " $ARCHS " != *" arm64 "* || " $ARCHS " != *" x86_64 "* ]]; then
@@ -105,11 +171,14 @@ codesign --force --deep --sign - "$APP_DIR" >/dev/null 2>&1 || true
 touch "$APP_DIR"
 echo "Packaged $APP_DIR successfully."
 
-# On local macOS machines (outside CI), also install release builds directly into /Applications
-if [[ -z "${CI:-}" && "$CONFIG" == "release" && -w "/Applications" ]]; then
+# On local macOS machines (outside CI), install release & fast (-O) builds directly into /Applications
+if [[ -z "${CI:-}" && ( "$MODE" == "release" || "$MODE" == "fast" ) && -w "/Applications" ]]; then
     INSTALL_DIR="/Applications/Blix.app"
     rm -rf "$INSTALL_DIR"
     cp -R "$APP_DIR" "$INSTALL_DIR"
     touch "$INSTALL_DIR"
     echo "Installed $INSTALL_DIR successfully."
+    if [[ "$MODE" == "fast" ]]; then
+        echo "Note: --fast builds native $(uname -m) only; run './scripts/build-app.sh' (Universal arm64 + x86_64) before release/push."
+    fi
 fi

@@ -237,10 +237,25 @@ enum BlixMotion {
     static let lever: Animation = .spring(response: 0.30, dampingFraction: 0.78)
     /// FrameCounter rolling drum & filmstrip auto-scroll (~2% mechanical overshoot)
     static let transport: Animation = .spring(response: 0.36, dampingFraction: 0.86)
-    // Light Table frame switch — "light stays on, only the slide changes"
-    static let slideCrossfadeDuration: TimeInterval = 0.12      // outgoing slide fades on top of incoming
+    // Light Table frame switch — Film Slide Projector full-carrier slide-out / slide-in + optical autofocus (←/→)
+    static let projectorCloseDuration: TimeInterval = 0.145        // Phase 1: outgoing slide + carrier visibly glides out LEFT (->) / RIGHT (<-)
+    static let projectorDarkHoldDuration: TimeInterval = 0.060     // Phase 2: crisp mechanical swap / dark gate beat
+    static let projectorOpenDuration: TimeInterval = 0.155         // Phase 3: incoming slide + carrier glides in from RIGHT (->) / LEFT (<-) defocused
+    static let projectorFocusBeatDuration: TimeInterval = 0.040    // Phase 4a: brief soft-focus recognition beat
+    static let projectorFocusPullDuration: TimeInterval = 0.190    // Phase 4b: projection lens autofocus lock
+    static let projectorFocusDuration: TimeInterval = projectorFocusBeatDuration + projectorFocusPullDuration
+    static let projectorTotalDuration: TimeInterval = projectorCloseDuration + projectorDarkHoldDuration + projectorOpenDuration + projectorFocusDuration
+    static let projectorGateSeatDelay: TimeInterval = 0.305        // mechanical gate stop tactile/audio moment as incoming slide seats
+    static let projectorPeakDefocusPt: CGFloat = 10.5              // peak circular optical CoC blur radius in logical points
+    static let projectorFocusBreathScale: CGFloat = 0.012          // subtle 1.2% projection-lens helicoid focus breathing
+    static let projectorGatePenumbraNDC: Float = 0.055             // soft optical penumbra width at stationary projector gate edge (NDC)
+    static let projectorRapidSettleDuration: TimeInterval = 0.155  // crisp focus-lock settle when releasing rapid hold-arrow scrub
+    static let projectorRapidSettleDefocusPt: CGFloat = 5.5        // gentle defocus lock radius after rapid browse
+
+    // Fast Culling directional exit & reduced motion fallbacks
+    static let slideCrossfadeDuration: TimeInterval = 0.12      // outgoing slide fades on top of incoming (P/X cull)
     static let slideCrossfade: Animation = .easeOut(duration: 0.12)
-    static let slideParallaxPt: CGFloat = 4                     // ←/→ outgoing drift
+    static let slideParallaxPt: CGFloat = 4                     // subtle parallax drift
     static let cullExitPt: CGFloat = 10                         // P up / X down outgoing drift
     static let slideSeatDepthPt: CGFloat = 1                    // 1pt seat into the holder
     static let slideSeatDown: Animation = .easeOut(duration: 0.04)

@@ -500,8 +500,19 @@ private struct LightTableMetalCanvasRepresentable: NSViewRepresentable {
 
     @MainActor
     final class Coordinator: NSObject, MTKViewDelegate {
+        private struct ProjectorGateState {
+            let direction: Int
+            let startExitProgress: Double     // 0 = centered, 1 = already cleared gate into dark hold
+            let closeDuration: CFTimeInterval
+            let darkHoldDuration: CFTimeInterval
+            var openStartTime: CFTimeInterval?
+            var lastExitProgress: Double
+            var lastEntryRemaining: Double    // 1 = at incoming gate edge, 0 = seated at center
+            var lastEvaluatedPhaseIsOutgoing: Bool
+        }
+
         private enum GPUTransitionMode {
-            case slideGate(direction: Int)
+            case projectorGate(ProjectorGateState)
             case cullDirectional(isPick: Bool)
             case tweezersLanding
             case cueDropOnly
@@ -509,7 +520,7 @@ private struct LightTableMetalCanvasRepresentable: NSViewRepresentable {
         }
 
         private struct ActiveGPUTransition {
-            let mode: GPUTransitionMode
+            var mode: GPUTransitionMode
             var startTime: CFTimeInterval
             let duration: CFTimeInterval
             var awaitingIncomingTexture: Bool = false
@@ -597,11 +608,11 @@ private struct LightTableMetalCanvasRepresentable: NSViewRepresentable {
                 view.setNeedsDisplay(view.bounds)
 
             case .step(let direction):
-                if let current = texture {
-                    outgoingTexture = current
-                }
-                let needsUploadWait = (outgoingTexture != nil)
                 if reduceMotion {
+                    if let current = texture {
+                        outgoingTexture = current
+                    }
+                    let needsUploadWait = (outgoingTexture != nil)
                     activeTransition = ActiveGPUTransition(
                         mode: .reducedFade,
                         startTime: now,
@@ -609,11 +620,50 @@ private struct LightTableMetalCanvasRepresentable: NSViewRepresentable {
                         awaitingIncomingTexture: needsUploadWait
                     )
                 } else {
+                    // Preserve physical continuity if interrupting an in-flight projector slide cycle
+                    var startExit = 0.0
+                    if case .projectorGate(let prev) = activeTransition?.mode {
+                        if prev.lastEvaluatedPhaseIsOutgoing {
+                            // Still sliding the previous outgoing slide out — continue smoothly from its current progress
+                            startExit = prev.lastExitProgress
+                            if outgoingTexture == nil {
+                                outgoingTexture = texture
+                            }
+                        } else if prev.openStartTime == nil {
+                            // Already inside the dark gate — stay in dark gate without popping back
+                            startExit = 1.0
+                        } else if let current = texture {
+                            // Incoming slide was already gliding in or focusing — eject it smoothly from near center
+                            outgoingTexture = current
+                            startExit = 0.0
+                        }
+                    } else if let current = texture {
+                        outgoingTexture = current
+                    }
+
+                    let hasOutgoing = (outgoingTexture != nil)
+                    let clampedStartExit = hasOutgoing ? max(0.0, min(1.0, startExit)) : 1.0
+                    let closeDur = BlixMotion.projectorCloseDuration * (1.0 - clampedStartExit)
+                    let darkDur = clampedStartExit >= 0.999
+                        ? min(0.045, BlixMotion.projectorDarkHoldDuration)
+                        : BlixMotion.projectorDarkHoldDuration
+                    let gateState = ProjectorGateState(
+                        direction: direction,
+                        startExitProgress: clampedStartExit,
+                        closeDuration: closeDur,
+                        darkHoldDuration: darkDur,
+                        openStartTime: nil,
+                        lastExitProgress: clampedStartExit,
+                        lastEntryRemaining: 1.0,
+                        lastEvaluatedPhaseIsOutgoing: clampedStartExit < 0.999
+                    )
+                    // Phase 1 slides `outgoingTexture` out immediately (0ms input latency); incoming texture
+                    // uploads invisibly during exit + dark gate before Phase 3 slides it in.
                     activeTransition = ActiveGPUTransition(
-                        mode: .slideGate(direction: direction),
+                        mode: .projectorGate(gateState),
                         startTime: now,
-                        duration: 0.22,
-                        awaitingIncomingTexture: needsUploadWait
+                        duration: closeDur + darkDur + BlixMotion.projectorOpenDuration + BlixMotion.projectorFocusDuration,
+                        awaitingIncomingTexture: false
                     )
                 }
                 updatePauseState(in: view)
@@ -694,7 +744,11 @@ private struct LightTableMetalCanvasRepresentable: NSViewRepresentable {
                 updatePauseState(in: view)
                 view.setNeedsDisplay(view.bounds)
             } else {
-                activeTransition = ActiveGPUTransition(mode: .cueDropOnly, startTime: now, duration: 0.10)
+                activeTransition = ActiveGPUTransition(
+                    mode: .cueDropOnly,
+                    startTime: now,
+                    duration: BlixMotion.projectorRapidSettleDuration
+                )
                 updatePauseState(in: view)
             }
         }
@@ -702,16 +756,25 @@ private struct LightTableMetalCanvasRepresentable: NSViewRepresentable {
         private struct EvaluatedGPUFrame {
             let texture: MTLTexture?
             let scaleMultiplier: CGFloat
-            let seatOffsetPt: CGFloat
+            let offsetPt: CGSize
+            let blurPt: CGFloat
+            let shutter0: SIMD4<Float>
             let overlayTexture: MTLTexture?
             let overlayOpacity: Float
             let overlayOffsetPt: CGSize
+
+            static let neutralShutter = SIMD4<Float>(2.0, 0.0, 0.0, 0.0)
         }
 
         private static func easeOut(_ u: Double) -> Double {
             let clamped = max(0.0, min(1.0, u))
             let inv = 1.0 - clamped
             return 1.0 - inv * inv
+        }
+
+        private static func smootherstep(_ u: Double) -> Double {
+            let x = max(0.0, min(1.0, u))
+            return x * x * x * (x * (x * 6.0 - 15.0) + 10.0)
         }
 
         private static func dampedCueProgress(_ u: Double) -> Double {
@@ -730,11 +793,13 @@ private struct LightTableMetalCanvasRepresentable: NSViewRepresentable {
         }
 
         private func evaluateTransition(now: CFTimeInterval, in view: MTKView) -> EvaluatedGPUFrame {
-            guard let anim = activeTransition else {
+            guard var anim = activeTransition else {
                 return EvaluatedGPUFrame(
                     texture: texture,
                     scaleMultiplier: 1.0,
-                    seatOffsetPt: 0.0,
+                    offsetPt: .zero,
+                    blurPt: 0.0,
+                    shutter0: EvaluatedGPUFrame.neutralShutter,
                     overlayTexture: nil,
                     overlayOpacity: 0.0,
                     overlayOffsetPt: .zero
@@ -744,13 +809,15 @@ private struct LightTableMetalCanvasRepresentable: NSViewRepresentable {
             let elapsed = max(0.0, now - anim.startTime)
 
             // Hold outgoingTexture 100% opaquely while the incoming MTLTexture uploads asynchronously (10–35ms)
-            // so displayBlendPipeline NEVER blends outgoingTexture over an empty #0A0A0A framebuffer!
+            // for crossfade modes (cull / reducedFade) so displayBlendPipeline never blends over #0A0A0A.
             if anim.awaitingIncomingTexture {
                 if elapsed < 1.0, let outTex = outgoingTexture {
                     return EvaluatedGPUFrame(
                         texture: outTex,
                         scaleMultiplier: 1.0,
-                        seatOffsetPt: 0.0,
+                        offsetPt: .zero,
+                        blurPt: 0.0,
+                        shutter0: EvaluatedGPUFrame.neutralShutter,
                         overlayTexture: nil,
                         overlayOpacity: 0.0,
                         overlayOffsetPt: .zero
@@ -762,7 +829,201 @@ private struct LightTableMetalCanvasRepresentable: NSViewRepresentable {
                 return EvaluatedGPUFrame(
                     texture: texture,
                     scaleMultiplier: 1.0,
-                    seatOffsetPt: 0.0,
+                    offsetPt: .zero,
+                    blurPt: 0.0,
+                    shutter0: EvaluatedGPUFrame.neutralShutter,
+                    overlayTexture: nil,
+                    overlayOpacity: 0.0,
+                    overlayOffsetPt: .zero
+                )
+            }
+
+            // Projector gate has its own dynamic Phase 2 dark-gate wait if incoming upload takes >205ms
+            if case .projectorGate(var gate) = anim.mode {
+                let boundsW = max(1.0, view.bounds.width)
+                let pen = BlixMotion.projectorGatePenumbraNDC
+
+                // Phase 1: Outgoing slide physically shoots LEFT (->) / RIGHT (<-) completely out of the stationary optical gate
+                if gate.closeDuration > 0.001 && elapsed < gate.closeDuration, let outTex = outgoingTexture {
+                    let u = max(0.0, min(1.0, elapsed / gate.closeDuration))
+                    let e = gate.startExitProgress + (1.0 - gate.startExitProgress) * pow(u, 1.70)
+                    gate.lastExitProgress = e
+                    gate.lastEvaluatedPhaseIsOutgoing = true
+                    anim.mode = .projectorGate(gate)
+                    activeTransition = anim
+
+                    let outFitted = fittedPhotoSize(for: outTex, in: view)
+                    let outScaleX = Float(outFitted.width / boundsW)
+                    let fullTravelPt = outFitted.width * 1.04 + CGFloat(pen) * boundsW * 0.52
+                    let ejectX = -CGFloat(gate.direction) * fullTravelPt * CGFloat(e)
+                    let gateHalf = outScaleX + pen * 0.35
+                    let blurPt = CGFloat(8.5 * pow(e, 0.9))
+                    let motionStretchX = Float(1.85 * e)
+                    let warmBloom = Float(0.22 * e)
+                    return EvaluatedGPUFrame(
+                        texture: outTex,
+                        scaleMultiplier: 1.0,
+                        offsetPt: CGSize(width: ejectX, height: 0),
+                        blurPt: blurPt,
+                        shutter0: SIMD4<Float>(gateHalf, pen, warmBloom, motionStretchX),
+                        overlayTexture: nil,
+                        overlayOpacity: 0.0,
+                        overlayOffsetPt: .zero
+                    )
+                }
+
+                // Phase 2: Dark Gate eclipse (holds cleanly until both darkHold elapsed & incoming texture uploaded)
+                let minGateOpenElapsed = gate.closeDuration + gate.darkHoldDuration
+                if gate.openStartTime == nil {
+                    if elapsed >= minGateOpenElapsed, texture != nil {
+                        gate.openStartTime = (elapsed < minGateOpenElapsed + 0.025)
+                            ? (anim.startTime + minGateOpenElapsed)
+                            : now
+                        gate.lastExitProgress = 1.0
+                        gate.lastEntryRemaining = 1.0
+                        gate.lastEvaluatedPhaseIsOutgoing = false
+                        anim.mode = .projectorGate(gate)
+                        activeTransition = anim
+                    } else if elapsed >= 2.5 {
+                        activeTransition = nil
+                        outgoingTexture = nil
+                        updatePauseState(in: view)
+                        return EvaluatedGPUFrame(
+                            texture: texture,
+                            scaleMultiplier: 1.0,
+                            offsetPt: .zero,
+                            blurPt: 0.0,
+                            shutter0: EvaluatedGPUFrame.neutralShutter,
+                            overlayTexture: nil,
+                            overlayOpacity: 0.0,
+                            overlayOffsetPt: .zero
+                        )
+                    } else {
+                        gate.lastExitProgress = 1.0
+                        gate.lastEntryRemaining = 1.0
+                        gate.lastEvaluatedPhaseIsOutgoing = false
+                        anim.mode = .projectorGate(gate)
+                        activeTransition = anim
+                        return EvaluatedGPUFrame(
+                            texture: texture ?? outgoingTexture,
+                            scaleMultiplier: 1.0,
+                            offsetPt: .zero,
+                            blurPt: 0.0,
+                            shutter0: SIMD4<Float>(0.0, pen, 0.0, 0.0),
+                            overlayTexture: nil,
+                            overlayOpacity: 0.0,
+                            overlayOffsetPt: .zero
+                        )
+                    }
+                }
+
+                let openStart = gate.openStartTime ?? now
+                let tOpen = max(0.0, now - openStart)
+                let openDur = BlixMotion.projectorOpenDuration
+                let focusDur = BlixMotion.projectorFocusDuration
+
+                guard let inTex = texture else {
+                    gate.lastExitProgress = 1.0
+                    gate.lastEntryRemaining = 1.0
+                    gate.lastEvaluatedPhaseIsOutgoing = false
+                    anim.mode = .projectorGate(gate)
+                    activeTransition = anim
+                    return EvaluatedGPUFrame(
+                        texture: outgoingTexture,
+                        scaleMultiplier: 1.0,
+                        offsetPt: .zero,
+                        blurPt: 0.0,
+                        shutter0: SIMD4<Float>(0.0, pen, 0.0, 0.0),
+                        overlayTexture: nil,
+                        overlayOpacity: 0.0,
+                        overlayOffsetPt: .zero
+                    )
+                }
+
+                // Phase 3: Incoming slide physically glides in from RIGHT (->) / LEFT (<-) across the optical gate (defocused)
+                if tOpen < openDur {
+                    let u = max(0.0, min(1.0, tOpen / max(0.001, openDur)))
+                    let slideEase = 1.0 - pow(1.0 - u, 2.85)
+                    let rem = 1.0 - slideEase
+                    gate.lastExitProgress = 0.0
+                    gate.lastEntryRemaining = rem
+                    gate.lastEvaluatedPhaseIsOutgoing = false
+                    anim.mode = .projectorGate(gate)
+                    activeTransition = anim
+
+                    let inFitted = fittedPhotoSize(for: inTex, in: view)
+                    let inScaleX = Float(inFitted.width / boundsW)
+                    let fullTravelPt = inFitted.width * 1.04 + CGFloat(pen) * boundsW * 0.52
+                    let entryX = CGFloat(gate.direction) * fullTravelPt * CGFloat(rem)
+                    let seatY: CGFloat = (u > 0.72)
+                        ? CGFloat(Self.seatCurve((u - 0.72) / 0.28)) * 0.7
+                        : 0.0
+                    // Smoothly widen optical gate over the final 25% so handoff to Phase 4 (2.0) is seamless
+                    let releaseFrac: Float = u > 0.75 ? Float((u - 0.75) / 0.25) : 0.0
+                    let gateHalf = inScaleX + pen * 0.35 + releaseFrac * 0.35
+                    let blurPt = BlixMotion.projectorPeakDefocusPt * CGFloat(1.08 - 0.08 * slideEase)
+                    let motionStretchX = Float(1.45 * rem)
+                    let warmBloom = Float(0.85 + 0.15 * rem)
+                    let scale = 1.0 + BlixMotion.projectorFocusBreathScale
+
+                    return EvaluatedGPUFrame(
+                        texture: inTex,
+                        scaleMultiplier: scale,
+                        offsetPt: CGSize(width: entryX, height: seatY),
+                        blurPt: blurPt,
+                        shutter0: SIMD4<Float>(gateHalf, pen, warmBloom, motionStretchX),
+                        overlayTexture: nil,
+                        overlayOpacity: 0.0,
+                        overlayOffsetPt: .zero
+                    )
+                }
+
+                // Phase 4: Projection lens autofocus recognition beat + crisp focus pull & focus-breathing lock
+                let tFocus = tOpen - openDur
+                if tFocus < focusDur {
+                    gate.lastExitProgress = 0.0
+                    gate.lastEntryRemaining = 0.0
+                    gate.lastEvaluatedPhaseIsOutgoing = false
+                    anim.mode = .projectorGate(gate)
+                    activeTransition = anim
+
+                    let beatDur = BlixMotion.projectorFocusBeatDuration
+                    let pullDur = BlixMotion.projectorFocusPullDuration
+                    let defocusNorm: Double
+                    if tFocus < beatDur {
+                        let uBeat = max(0.0, min(1.0, tFocus / max(0.001, beatDur)))
+                        defocusNorm = 1.0 - 0.07 * uBeat
+                    } else {
+                        let uPull = max(0.0, min(1.0, (tFocus - beatDur) / max(0.001, pullDur)))
+                        defocusNorm = 0.93 * (1.0 - Self.smootherstep(uPull))
+                    }
+
+                    let blurPt = BlixMotion.projectorPeakDefocusPt * CGFloat(defocusNorm)
+                    let scale = 1.0 + BlixMotion.projectorFocusBreathScale * CGFloat(defocusNorm)
+                    let warmBloom = Float(0.85 * pow(max(0.0, defocusNorm), 1.15))
+
+                    return EvaluatedGPUFrame(
+                        texture: inTex,
+                        scaleMultiplier: scale,
+                        offsetPt: .zero,
+                        blurPt: blurPt,
+                        shutter0: SIMD4<Float>(2.0, 0.0, warmBloom, 0.0),
+                        overlayTexture: nil,
+                        overlayOpacity: 0.0,
+                        overlayOffsetPt: .zero
+                    )
+                }
+
+                // Completed: crisp optical focus lock — return exact neutral bypass
+                activeTransition = nil
+                outgoingTexture = nil
+                updatePauseState(in: view)
+                return EvaluatedGPUFrame(
+                    texture: inTex,
+                    scaleMultiplier: 1.0,
+                    offsetPt: .zero,
+                    blurPt: 0.0,
+                    shutter0: EvaluatedGPUFrame.neutralShutter,
                     overlayTexture: nil,
                     overlayOpacity: 0.0,
                     overlayOffsetPt: .zero
@@ -776,7 +1037,9 @@ private struct LightTableMetalCanvasRepresentable: NSViewRepresentable {
                 return EvaluatedGPUFrame(
                     texture: texture,
                     scaleMultiplier: 1.0,
-                    seatOffsetPt: 0.0,
+                    offsetPt: .zero,
+                    blurPt: 0.0,
+                    shutter0: EvaluatedGPUFrame.neutralShutter,
                     overlayTexture: nil,
                     overlayOpacity: 0.0,
                     overlayOffsetPt: .zero
@@ -784,13 +1047,28 @@ private struct LightTableMetalCanvasRepresentable: NSViewRepresentable {
             }
 
             switch anim.mode {
+            case .projectorGate:
+                // Handled above
+                return EvaluatedGPUFrame(
+                    texture: texture,
+                    scaleMultiplier: 1.0,
+                    offsetPt: .zero,
+                    blurPt: 0.0,
+                    shutter0: EvaluatedGPUFrame.neutralShutter,
+                    overlayTexture: nil,
+                    overlayOpacity: 0.0,
+                    overlayOffsetPt: .zero
+                )
+
             case .reducedFade:
-                // Constant-light overlay crossfade only (zero drift, zero seat, zero dimming)
+                // Constant-light overlay crossfade only (zero drift, zero blackout, zero blur)
                 guard let baseTex = texture else {
                     return EvaluatedGPUFrame(
                         texture: outgoingTexture,
                         scaleMultiplier: 1.0,
-                        seatOffsetPt: 0.0,
+                        offsetPt: .zero,
+                        blurPt: 0.0,
+                        shutter0: EvaluatedGPUFrame.neutralShutter,
                         overlayTexture: nil,
                         overlayOpacity: 0.0,
                         overlayOffsetPt: .zero
@@ -800,61 +1078,33 @@ private struct LightTableMetalCanvasRepresentable: NSViewRepresentable {
                 return EvaluatedGPUFrame(
                     texture: baseTex,
                     scaleMultiplier: 1.0,
-                    seatOffsetPt: 0.0,
+                    offsetPt: .zero,
+                    blurPt: 0.0,
+                    shutter0: EvaluatedGPUFrame.neutralShutter,
                     overlayTexture: outgoingTexture,
                     overlayOpacity: Float(1.0 - e),
                     overlayOffsetPt: .zero
                 )
 
             case .cueDropOnly:
-                // 1pt tactile seat into the film holder after rapid browse stops
-                let seat = CGFloat(Self.seatCurve(elapsed / max(0.001, anim.duration))) * BlixMotion.slideSeatDepthPt
+                // Crisp autofocus lock + 1pt tactile seat when releasing rapid arrow-key scrub (zero blackout)
+                let u = max(0.0, min(1.0, elapsed / max(0.001, anim.duration)))
+                let focusEase = 1.0 - pow(1.0 - u, 2.6)
+                let defocusNorm = 1.0 - focusEase
+                let seat = CGFloat(Self.seatCurve(u)) * BlixMotion.slideSeatDepthPt
+                let blurPt = BlixMotion.projectorRapidSettleDefocusPt * CGFloat(defocusNorm)
+                let scale = 1.0 + 0.006 * CGFloat(defocusNorm)
+                let warmBloom = Float(0.32 * defocusNorm)
                 return EvaluatedGPUFrame(
                     texture: texture,
-                    scaleMultiplier: 1.0,
-                    seatOffsetPt: seat,
+                    scaleMultiplier: scale,
+                    offsetPt: CGSize(width: 0, height: seat),
+                    blurPt: blurPt,
+                    shutter0: SIMD4<Float>(2.0, 0.0, warmBloom, 0.0),
                     overlayTexture: nil,
                     overlayOpacity: 0.0,
                     overlayOffsetPt: .zero
                 )
-
-            case .slideGate(let direction):
-                // 0..120ms: outgoing fades on top of incoming with ±4pt parallax drift; 120..220ms: 1pt downward seat
-                guard let baseTex = texture else {
-                    return EvaluatedGPUFrame(
-                        texture: outgoingTexture,
-                        scaleMultiplier: 1.0,
-                        seatOffsetPt: 0.0,
-                        overlayTexture: nil,
-                        overlayOpacity: 0.0,
-                        overlayOffsetPt: .zero
-                    )
-                }
-                let crossfadeDur = BlixMotion.slideCrossfadeDuration
-                let p = elapsed / max(0.001, crossfadeDur)
-                if p < 1.0 {
-                    let e = Self.easeOut(p)
-                    let dx = -CGFloat(direction) * BlixMotion.slideParallaxPt * CGFloat(e)
-                    return EvaluatedGPUFrame(
-                        texture: baseTex,
-                        scaleMultiplier: 1.0,
-                        seatOffsetPt: 0.0,
-                        overlayTexture: outgoingTexture,
-                        overlayOpacity: Float(1.0 - e),
-                        overlayOffsetPt: CGSize(width: dx, height: 0)
-                    )
-                } else {
-                    let seatU = (elapsed - crossfadeDur) / max(0.001, anim.duration - crossfadeDur)
-                    let seat = CGFloat(Self.seatCurve(seatU)) * BlixMotion.slideSeatDepthPt
-                    return EvaluatedGPUFrame(
-                        texture: baseTex,
-                        scaleMultiplier: 1.0,
-                        seatOffsetPt: seat,
-                        overlayTexture: nil,
-                        overlayOpacity: 0.0,
-                        overlayOffsetPt: .zero
-                    )
-                }
 
             case .cullDirectional(let isPick):
                 // 0..120ms: outgoing fades on top of incoming drifting UP -10pt (P) or DOWN +10pt (X); 120..220ms: 1pt seat
@@ -862,7 +1112,9 @@ private struct LightTableMetalCanvasRepresentable: NSViewRepresentable {
                     return EvaluatedGPUFrame(
                         texture: outgoingTexture,
                         scaleMultiplier: 1.0,
-                        seatOffsetPt: 0.0,
+                        offsetPt: .zero,
+                        blurPt: 0.0,
+                        shutter0: EvaluatedGPUFrame.neutralShutter,
                         overlayTexture: nil,
                         overlayOpacity: 0.0,
                         overlayOffsetPt: .zero
@@ -876,7 +1128,9 @@ private struct LightTableMetalCanvasRepresentable: NSViewRepresentable {
                     return EvaluatedGPUFrame(
                         texture: baseTex,
                         scaleMultiplier: 1.0,
-                        seatOffsetPt: 0.0,
+                        offsetPt: .zero,
+                        blurPt: 0.0,
+                        shutter0: EvaluatedGPUFrame.neutralShutter,
                         overlayTexture: outgoingTexture,
                         overlayOpacity: Float(1.0 - e),
                         overlayOffsetPt: CGSize(width: 0, height: dy)
@@ -887,7 +1141,9 @@ private struct LightTableMetalCanvasRepresentable: NSViewRepresentable {
                     return EvaluatedGPUFrame(
                         texture: baseTex,
                         scaleMultiplier: 1.0,
-                        seatOffsetPt: seat,
+                        offsetPt: CGSize(width: 0, height: seat),
+                        blurPt: 0.0,
+                        shutter0: EvaluatedGPUFrame.neutralShutter,
                         overlayTexture: nil,
                         overlayOpacity: 0.0,
                         overlayOffsetPt: .zero
@@ -901,7 +1157,9 @@ private struct LightTableMetalCanvasRepresentable: NSViewRepresentable {
                     return EvaluatedGPUFrame(
                         texture: outTex,
                         scaleMultiplier: 1.0,
-                        seatOffsetPt: 0.0,
+                        offsetPt: .zero,
+                        blurPt: 0.0,
+                        shutter0: EvaluatedGPUFrame.neutralShutter,
                         overlayTexture: nil,
                         overlayOpacity: 0.0,
                         overlayOffsetPt: .zero
@@ -912,7 +1170,9 @@ private struct LightTableMetalCanvasRepresentable: NSViewRepresentable {
                     return EvaluatedGPUFrame(
                         texture: texture ?? outgoingTexture,
                         scaleMultiplier: 1.0,
-                        seatOffsetPt: seat,
+                        offsetPt: CGSize(width: 0, height: seat),
+                        blurPt: 0.0,
+                        shutter0: EvaluatedGPUFrame.neutralShutter,
                         overlayTexture: nil,
                         overlayOpacity: 0.0,
                         overlayOffsetPt: .zero
@@ -1451,7 +1711,9 @@ private struct LightTableMetalCanvasRepresentable: NSViewRepresentable {
                     view: view,
                     tex: baseTex,
                     scaleMultiplier: frameState.scaleMultiplier,
-                    offsetPt: CGSize(width: 0, height: frameState.seatOffsetPt),
+                    offsetPt: frameState.offsetPt,
+                    blurPt: frameState.blurPt,
+                    shutter0: frameState.shutter0,
                     blendAlpha: nil
                 )
 
@@ -1464,6 +1726,8 @@ private struct LightTableMetalCanvasRepresentable: NSViewRepresentable {
                         tex: overlayTex,
                         scaleMultiplier: 1.0,
                         offsetPt: frameState.overlayOffsetPt,
+                        blurPt: 0.0,
+                        shutter0: EvaluatedGPUFrame.neutralShutter,
                         blendAlpha: frameState.overlayOpacity
                     )
                 }
@@ -1481,6 +1745,8 @@ private struct LightTableMetalCanvasRepresentable: NSViewRepresentable {
             tex: MTLTexture,
             scaleMultiplier: CGFloat,
             offsetPt: CGSize,
+            blurPt: CGFloat,
+            shutter0: SIMD4<Float>,
             blendAlpha: Float?
         ) {
             let boundsW = max(1.0, Float(view.bounds.width))
@@ -1520,13 +1786,15 @@ private struct LightTableMetalCanvasRepresentable: NSViewRepresentable {
             let centerPxX = Float(pt.x) * backingX
             let centerPxY = (boundsH - Float(pt.y)) * backingY
             let radiusPx = Float(loupeRadiusPt) * backingX
+            let blurPx = max(0.0, Float(blurPt) * backingX)
 
             var fragUniforms = DisplayFragmentUniforms(
                 flags: SIMD4<Float>(0.0, 0, 0, 0),
                 viewTransform: vt,
                 loupe0: SIMD4<Float>(centerPxX, centerPxY, radiusPx, Float(loupeMagnification.factor)),
                 loupe1: SIMD4<Float>(loupeActiveNow ? 1.0 : 0.0, viewW, viewH, 0.0),
-                transition0: SIMD4<Float>(1.0, 0.0, 0.0, 1.0)
+                transition0: SIMD4<Float>(1.0, blurPx, 0.0, 1.0),
+                shutter0: shutter0
             )
 
             if let alpha = blendAlpha {

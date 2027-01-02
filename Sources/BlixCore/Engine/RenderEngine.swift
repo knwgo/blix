@@ -74,6 +74,7 @@ public struct DisplayFragmentUniforms {
     public var shadowThresholds: SIMD4<Float>    // xyz: active-gamut shadow crush thresholds, w: 0
     public var highlightThresholds: SIMD4<Float> // xyz: active-gamut highlight clip thresholds, w: 0
     public var transition0: SIMD4<Float>         // x: brightness, y: blurPx, z: safelightRed, w: photoOpacity
+    public var shutter0: SIMD4<Float>            // x: gateHalfNDC (>=1.99 open/off, <=0.001 dark gate, else stationary optical gate half-width), y: gatePenumbraNDC, z: warmBloom (0..1), w: motionStretchX
 
     public init(
         flags: SIMD4<Float>,
@@ -82,7 +83,8 @@ public struct DisplayFragmentUniforms {
         loupe1: SIMD4<Float>,
         shadowThresholds: SIMD4<Float> = SIMD4<Float>(0.006, 0.006, 0.006, 0),
         highlightThresholds: SIMD4<Float> = SIMD4<Float>(0.980, 0.980, 0.980, 0),
-        transition0: SIMD4<Float> = SIMD4<Float>(1.0, 0.0, 0.0, 1.0)
+        transition0: SIMD4<Float> = SIMD4<Float>(1.0, 0.0, 0.0, 1.0),
+        shutter0: SIMD4<Float> = SIMD4<Float>(2.0, 0.0, 0.0, 0.0)
     ) {
         self.flags = flags
         self.viewTransform = viewTransform
@@ -91,6 +93,7 @@ public struct DisplayFragmentUniforms {
         self.shadowThresholds = shadowThresholds
         self.highlightThresholds = highlightThresholds
         self.transition0 = transition0
+        self.shutter0 = shutter0
     }
 }
 

@@ -7,18 +7,18 @@ struct MainView: View {
     @ObservedObject var viewModel: EditorViewModel
     @ObservedObject var settings: AppSettings
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Namespace private var workspaceTransitionNS
     @FocusState private var isDarkroomFocused: Bool
 
     @State private var isDropTargeted = false
     @State private var welcomeEntered = false
     @State private var isWindowFullScreen = false
     @State private var windowWidth: CGFloat = 1440
+    @State private var showDarkroomFilterPopover = false
 
-    // Stage 4 Light Table -> Darkroom spatial handoff proxy state
-    @State private var transitionSettledForDarkroom = false
-    @State private var transitionProxyOpacity: Double = 1.0
-    @State private var transitionFadeTask: Task<Void, Never>?
+    // Crisp darkroom shutter transition state (dip to #0A0A0A obsidian -> atomic swap -> reveal)
+    @State private var displayedWorkspaceMode: WorkspaceMode = .contactSheet
+    @State private var shutterVeilOpacity: Double = 0.0
+    @State private var workspaceSwitchTask: Task<Void, Never>?
     @State private var darkroomKeyUpMonitor: Any?
 
     private var isTightSpacingWidth: Bool {
@@ -44,22 +44,20 @@ struct MainView: View {
                 ZStack {
                     if viewModel.rolls.isEmpty && viewModel.libraryItems.isEmpty && viewModel.metadata == nil {
                         emptyStateView
-                    } else if viewModel.workspaceMode == .contactSheet {
+                    } else if displayedWorkspaceMode == .contactSheet {
                         ContactSheetView(
                             viewModel: viewModel,
-                            settings: settings,
-                            workspaceTransitionNamespace: workspaceTransitionNS
+                            settings: settings
                         )
-                        .transition(.opacity)
                     } else {
                         darkroomWorkspace
-                            .transition(.opacity)
                     }
+
+                    // Always-mounted obsidian shutter veil: zero view-insertion hitch & zero crossfade ghosting
+                    BlixTheme.obsidianBg
+                        .opacity(shutterVeilOpacity)
+                        .allowsHitTesting(false)
                 }
-                .animation(
-                    BlixMotion.resolve(BlixMotion.transport, reduceMotion: reduceMotion),
-                    value: viewModel.workspaceMode
-                )
             }
 
             if viewModel.showShortcutsPopover {
@@ -97,17 +95,24 @@ struct MainView: View {
             }
         )
         .ignoresSafeArea(.container, edges: .top)
+        .onAppear {
+            if displayedWorkspaceMode != viewModel.workspaceMode {
+                displayedWorkspaceMode = viewModel.workspaceMode
+            }
+        }
+        .onDisappear {
+            workspaceSwitchTask?.cancel()
+            workspaceSwitchTask = nil
+        }
         .onChange(of: viewModel.workspaceMode) { oldMode, newMode in
             viewModel.showShortcutsPopover = false
+            if newMode != .darkroom {
+                showDarkroomFilterPopover = false
+            }
             handleWorkspaceModeTransition(from: oldMode, to: newMode)
         }
-        .onChange(of: viewModel.selectedItemURL) { _, _ in
-            if viewModel.workspaceMode == .darkroom && !transitionSettledForDarkroom {
-                transitionFadeTask?.cancel()
-                transitionFadeTask = nil
-                transitionSettledForDarkroom = true
-                transitionProxyOpacity = 0.0
-            }
+        .onChange(of: viewModel.activeRollID) { _, _ in
+            showDarkroomFilterPopover = false
         }
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
             let group = DispatchGroup()
@@ -153,44 +158,65 @@ struct MainView: View {
     private static let appIconImage: NSImage? = AppResources.appIconImage()
 
     private func handleWorkspaceModeTransition(from oldMode: WorkspaceMode, to newMode: WorkspaceMode) {
-        transitionFadeTask?.cancel()
-        transitionFadeTask = nil
+        workspaceSwitchTask?.cancel()
+        workspaceSwitchTask = nil
 
-        if newMode == .contactSheet {
-            transitionSettledForDarkroom = false
-            transitionProxyOpacity = 1.0
+        let isEmptyWorkspace = viewModel.rolls.isEmpty && viewModel.libraryItems.isEmpty && viewModel.metadata == nil
+
+        // Reduce Motion or empty library: instant zero-ghosting cut
+        if reduceMotion || isEmptyWorkspace {
+            var tx = Transaction()
+            tx.disablesAnimations = true
+            withTransaction(tx) {
+                displayedWorkspaceMode = newMode
+                shutterVeilOpacity = 0.0
+            }
+            performPostSwapCleanup(for: newMode)
             return
         }
 
-        // Entering Darkroom from Light Table
-        if reduceMotion {
-            transitionSettledForDarkroom = true
-            transitionProxyOpacity = 0.0
+        // User reversed direction before the shutter finished closing: simply lift the shutter back up
+        if displayedWorkspaceMode == newMode {
+            withAnimation(BlixMotion.shutterOpen) {
+                shutterVeilOpacity = 0.0
+            }
             return
         }
 
-        transitionSettledForDarkroom = false
-        transitionProxyOpacity = 1.0
+        // Phase 1: Crisp 60ms darkroom shutter close to pure #0A0A0A obsidian
+        withAnimation(BlixMotion.shutterClose) {
+            shutterVeilOpacity = 1.0
+        }
 
-        transitionFadeTask = Task { @MainActor in
-            // Allow matchedGeometryEffect flight to settle into the Darkroom easel (~200ms)
-            try? await Task.sleep(nanoseconds: 200_000_000)
+        workspaceSwitchTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 60_000_000)
             guard !Task.isCancelled else { return }
 
-            // Briefly wait for Metal canvas texture if still finishing initial proxy upload (capped at 400ms)
-            var extraWaited = 0
-            while viewModel.displayTexture == nil && extraWaited < 400 {
-                try? await Task.sleep(nanoseconds: 25_000_000)
-                guard !Task.isCancelled else { return }
-                extraWaited += 25
+            // Atomic view swap behind opaque obsidian shutter (zero crossfade, zero double-exposure ghosting)
+            var swapTx = Transaction()
+            swapTx.disablesAnimations = true
+            withTransaction(swapTx) {
+                displayedWorkspaceMode = newMode
             }
+            performPostSwapCleanup(for: newMode)
 
-            withAnimation(.easeOut(duration: 0.16)) {
-                transitionProxyOpacity = 0.0
-            }
-            try? await Task.sleep(nanoseconds: 170_000_000)
+            // Brief single-beat settle (~24ms) so MetalCanvasView / Inspector / Filmstrip commit their first frame
+            try? await Task.sleep(nanoseconds: 24_000_000)
             guard !Task.isCancelled else { return }
-            transitionSettledForDarkroom = true
+
+            // Phase 2: Crisp 90ms ease-out shutter reveal
+            withAnimation(BlixMotion.shutterOpen) {
+                shutterVeilOpacity = 0.0
+            }
+            workspaceSwitchTask = nil
+        }
+    }
+
+    private func performPostSwapCleanup(for activeMode: WorkspaceMode) {
+        if activeMode == .darkroom {
+            viewModel.cleanupAfterLeavingLightTableView()
+        } else {
+            viewModel.cleanupAfterLeavingDarkroomView()
         }
     }
 
@@ -201,13 +227,9 @@ struct MainView: View {
             get: { viewModel.workspaceMode },
             set: { newMode in
                 if newMode == .darkroom {
-                    withAnimation(BlixMotion.resolve(BlixMotion.transport, reduceMotion: reduceMotion)) {
-                        viewModel.enterDarkroom()
-                    }
+                    viewModel.enterDarkroom()
                 } else {
-                    withAnimation(BlixMotion.resolve(BlixMotion.panel, reduceMotion: reduceMotion)) {
-                        viewModel.workspaceMode = newMode
-                    }
+                    viewModel.workspaceMode = newMode
                 }
             }
         )
@@ -254,25 +276,44 @@ struct MainView: View {
                 )
                 .accessibilityLabel(settings.t(.modeDialWorkspaceLabel))
 
-                // Fixed-position compact film-reminder chip visible in BOTH Light Table & Darkroom
-                if let roll = viewModel.activeRoll {
-                    TopBarFilmReminderCapsule(
-                        title: roll.title,
-                        isOffline: !roll.isAvailable,
-                        maxWidth: isTightSpacingWidth ? 120 : 168,
-                        helpText: viewModel.workspaceMode == .darkroom
-                            ? settings.t(.contactSheet)
-                            : settings.t(.toggleSidebar)
-                    ) {
-                        if viewModel.workspaceMode == .darkroom {
-                            withAnimation(BlixMotion.resolve(BlixMotion.panel, reduceMotion: reduceMotion)) {
-                                viewModel.workspaceMode = .contactSheet
-                            }
-                        } else if !viewModel.isFocusCullingMode {
-                            withAnimation(BlixMotion.resolve(BlixMotion.panel, reduceMotion: reduceMotion)) {
-                                viewModel.showRollsSidebar.toggle()
-                            }
+                // Darkroom-only Roll Progress & Filter Hub (completely removed in Light Table to avoid duplication)
+                if viewModel.workspaceMode == .darkroom {
+                    let activeRoll = viewModel.activeRoll
+                    let rollTitle = activeRoll?.title ?? settings.t(.darkroom)
+                    let isOffline = activeRoll.map { !$0.isAvailable } ?? false
+                    let breakdown = viewModel.darkroomRollBreakdown
+                    let matchedCount = viewModel.darkroomMatchedItems.count
+                    let rollSummary = activeRoll.flatMap { viewModel.rollSummary(for: $0.id) }
+                    let tooltip = activeRoll.map { viewModel.rollProgressTooltip(for: $0, summary: rollSummary) }
+                        ?? settings.t(.darkroomFilterTooltip)
+
+                    DarkroomRollFilterCapsule(
+                        title: rollTitle,
+                        isOffline: isOffline,
+                        availableCount: breakdown.available,
+                        matchedCount: matchedCount,
+                        printedCount: breakdown.printed,
+                        editedPendingCount: breakdown.editedPending,
+                        filter: viewModel.darkroomFilter,
+                        isPopoverPresented: showDarkroomFilterPopover,
+                        isTightWidth: isTightSpacingWidth,
+                        isUltraCompactWidth: isCompactIconOnlyWidth,
+                        tooltip: tooltip,
+                        settings: settings,
+                        onTogglePopover: {
+                            showDarkroomFilterPopover.toggle()
+                        },
+                        onClearFilter: {
+                            viewModel.resetDarkroomFilter()
                         }
+                    )
+                    .popover(isPresented: $showDarkroomFilterPopover, arrowEdge: .bottom) {
+                        DarkroomFilterPopover(
+                            viewModel: viewModel,
+                            settings: settings,
+                            rollTitle: rollTitle,
+                            isOffline: isOffline
+                        )
                     }
                 }
             }
@@ -438,24 +479,6 @@ struct MainView: View {
                                     .allowsHitTesting(false)
                                 }
 
-                                // Stage 4 Transition #1 proxy: lightweight thumbnail flies into the easel and crossfades to live Metal
-                                if !transitionSettledForDarkroom,
-                                   !reduceMotion,
-                                   let url = viewModel.selectedItemURL,
-                                   let thumb = viewModel.displayThumbnail(for: url) {
-                                    Image(nsImage: thumb)
-                                        .resizable()
-                                        .aspectRatio(contentMode: .fit)
-                                        .matchedGeometryEffect(
-                                            id: "blix-active-frame-\(url.path)",
-                                            in: workspaceTransitionNS,
-                                            isSource: true
-                                        )
-                                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                        .opacity(transitionProxyOpacity)
-                                        .allowsHitTesting(false)
-                                }
-
                                 if viewModel.isCropping, let proxy = viewModel.proxyTexture {
                                     CropOverlayView(
                                         cropRect: $viewModel.draftCrop,
@@ -485,9 +508,12 @@ struct MainView: View {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                    if settings.showFilmstrip && viewModel.darkroomItems.count > 1 {
+                    if viewModel.darkroomFilter.isActive && viewModel.darkroomMatchedItems.isEmpty {
                         BlixHairline()
-                        FilmstripView(viewModel: viewModel, settings: settings)
+                        darkroomEmptyFilterStrip
+                    } else if settings.showFilmstrip && (viewModel.darkroomItems.count > 1 || (viewModel.darkroomFilter.isActive && !viewModel.darkroomItems.isEmpty)) {
+                        BlixHairline()
+                        FilmstripView(viewModel: viewModel, settings: settings, workspaceMode: .darkroom)
                     }
                 }
 
@@ -524,6 +550,10 @@ struct MainView: View {
             return .handled
         }
         .onKeyPress(.escape) {
+            if showDarkroomFilterPopover {
+                showDarkroomFilterPopover = false
+                return .handled
+            }
             if viewModel.showShortcutsPopover {
                 viewModel.showShortcutsPopover = false
                 return .handled
@@ -544,6 +574,9 @@ struct MainView: View {
         .onDisappear {
             isDarkroomFocused = false
             removeDarkroomKeyUpMonitor()
+            if viewModel.workspaceMode != .darkroom {
+                viewModel.cleanupAfterLeavingDarkroomView()
+            }
         }
     }
 
@@ -585,6 +618,35 @@ struct MainView: View {
             darkroomKeyUpMonitor = nil
         }
         viewModel.endRapidBrowseIfNeeded()
+    }
+
+    // MARK: - Darkroom Empty Filter Strip
+
+    private var darkroomEmptyFilterStrip: some View {
+        HStack(spacing: 10) {
+            Circle()
+                .fill(BlixTheme.safelightCrimson)
+                .frame(width: 5.5, height: 5.5)
+
+            Text(settings.t(.darkroomFilterEmpty))
+                .font(BlixType.bodySmall)
+                .foregroundStyle(BlixTheme.silverInk)
+                .lineLimit(1)
+
+            Spacer(minLength: 8)
+
+            BlixPillButton(
+                settings.t(.resetFiltersBtn),
+                icon: .reset,
+                style: .subtle,
+                compact: true
+            ) {
+                viewModel.resetDarkroomFilter()
+            }
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 38)
+        .background(BlixTheme.panelBg)
     }
 
     // MARK: - Darkroom Bottom Status Bar (Fixed Height, Lens-Barrel Engraving, Sole Vermilion ShutterButton)
@@ -1188,64 +1250,615 @@ private struct MaxWidthHuggingLayout: Layout {
     }
 }
 
-private struct TopBarFilmReminderCapsule: View {
+// MARK: - Darkroom Roll Progress & Filter Hub (Top Bar Capsule + Filter Popover)
+
+private struct DarkroomRollProgressBar: View {
+    let availableCount: Int
+    let printedCount: Int
+    let editedPendingCount: Int
+    let isOffline: Bool
+    var height: CGFloat = 4
+
+    var body: some View {
+        let total = max(1, availableCount)
+        let printedFrac = availableCount > 0 ? min(1.0, max(0.0, CGFloat(printedCount) / CGFloat(total))) : 0
+        let pendingFrac = availableCount > 0
+            ? min(max(0.0, 1.0 - printedFrac), max(0.0, CGFloat(editedPendingCount) / CGFloat(total)))
+            : 0
+
+        GeometryReader { geo in
+            let w = geo.size.width
+            let printedW: CGFloat = printedCount > 0 ? min(w, max(2.5, w * printedFrac)) : 0
+            let remW = max(0, w - printedW)
+            let pendingW: CGFloat = (editedPendingCount > 0 && remW > 0) ? min(remW, max(2.5, w * pendingFrac)) : 0
+
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color.white.opacity(0.10))
+
+                if isOffline {
+                    Capsule()
+                        .fill(BlixTheme.safelightCrimson.opacity(0.85))
+                        .frame(width: w)
+                } else if printedW > 0 || pendingW > 0 {
+                    HStack(spacing: 0) {
+                        if printedW > 0 {
+                            Rectangle()
+                                .fill(BlixTheme.pickEmerald)
+                                .frame(width: printedW)
+                        }
+                        if pendingW > 0 {
+                            Rectangle()
+                                .fill(BlixTheme.rebateInk)
+                                .frame(width: pendingW)
+                        }
+                    }
+                    .clipShape(Capsule())
+                }
+            }
+        }
+        .frame(height: height)
+    }
+}
+
+private struct DarkroomRollFilterCapsule: View {
     let title: String
     let isOffline: Bool
-    let maxWidth: CGFloat
-    let helpText: String
-    let action: () -> Void
+    let availableCount: Int
+    let matchedCount: Int
+    let printedCount: Int
+    let editedPendingCount: Int
+    let filter: DarkroomFilter
+    let isPopoverPresented: Bool
+    let isTightWidth: Bool
+    let isUltraCompactWidth: Bool
+    let tooltip: String
+    @ObservedObject var settings: AppSettings
+    let onTogglePopover: () -> Void
+    let onClearFilter: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isHovered = false
+    @State private var isMainHovered = false
+    @State private var isClearHovered = false
+
+    private var activeAccentColor: Color {
+        if matchedCount == 0 {
+            return BlixTheme.safelightCrimson
+        }
+        switch filter.processFilter {
+        case .printed:
+            return BlixTheme.pickEmerald
+        case .editedPendingPrint:
+            return BlixTheme.rebateInk
+        case .unedited:
+            return BlixTheme.paperIvory
+        case .all:
+            if filter.flagFilter == .picked { return BlixTheme.pickEmerald }
+            if filter.minRating > 0 { return BlixTheme.rebateInk }
+            return BlixTheme.paperIvory
+        }
+    }
+
+    private var activeFilterSummary: String? {
+        guard filter.isActive else { return nil }
+        var parts: [String] = []
+        switch filter.processFilter {
+        case .all: break
+        case .unedited: parts.append(settings.t(.darkroomFilterUnedited))
+        case .editedPendingPrint: parts.append(settings.t(.editedBadge))
+        case .printed: parts.append(settings.t(.printedBadge))
+        }
+        switch filter.flagFilter {
+        case .all: break
+        case .picked: parts.append(settings.t(.filterPicked))
+        case .unflagged: parts.append(settings.t(.filterUnflagged))
+        }
+        if filter.minRating > 0 {
+            parts.append("≥\(filter.minRating)★")
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: BlixTheme.radiusControl)
+        let isHighlighted = isPopoverPresented || filter.isActive || isMainHovered
+        let borderColor: Color = {
+            if filter.isActive && matchedCount == 0 {
+                return BlixTheme.safelightCrimson.opacity(0.55)
+            }
+            return isHighlighted ? BlixTheme.strongBorder : BlixTheme.subtleBorder
+        }()
 
-        Button(action: action) {
-            MaxWidthHuggingLayout(maxWidth: maxWidth) {
-                HStack(spacing: 6) {
-                    BlixIconView(
-                        icon: .filmCanister,
-                        size: 13,
-                        isActive: isHovered,
-                        weight: .medium
-                    )
-                    .foregroundStyle(
-                        isOffline
-                            ? BlixTheme.safelightCrimson
-                            : (isHovered ? BlixTheme.paperIvory : BlixTheme.silverInk)
-                    )
-
-                    Text(title)
-                        .font(BlixType.bodySmall.weight(.medium))
+        HStack(spacing: 0) {
+            Button(action: onTogglePopover) {
+                HStack(alignment: .center, spacing: 6) {
+                    if filter.isActive {
+                        Circle()
+                            .fill(activeAccentColor)
+                            .frame(width: 5, height: 5)
+                    } else {
+                        BlixIconView(
+                            icon: .filmCanister,
+                            size: 12.5,
+                            isActive: isPopoverPresented || isMainHovered,
+                            weight: .medium
+                        )
                         .foregroundStyle(
                             isOffline
                                 ? BlixTheme.safelightCrimson
-                                : (isHovered ? BlixTheme.paperIvory : BlixTheme.silverInk)
+                                : ((isPopoverPresented || isMainHovered) ? BlixTheme.paperIvory : BlixTheme.silverInk)
                         )
+                    }
+
+                    MaxWidthHuggingLayout(maxWidth: isTightWidth ? 76 : 116) {
+                        Text(title)
+                            .font(BlixType.bodySmall.weight(.medium))
+                            .foregroundStyle(
+                                isOffline
+                                    ? BlixTheme.safelightCrimson
+                                    : (isHighlighted ? BlixTheme.paperIvory : BlixTheme.silverInk)
+                            )
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+
+                    if filter.isActive {
+                        Text("\(matchedCount)/\(availableCount)")
+                            .blixEngraving(size: 10, tracking: 0.25)
+                            .contentTransition(.numericText(value: Double(matchedCount)))
+                            .foregroundStyle(matchedCount == 0 ? BlixTheme.safelightCrimson : BlixTheme.paperIvory)
+                            .fixedSize()
+
+                        if !isTightWidth, let summary = activeFilterSummary {
+                            MaxWidthHuggingLayout(maxWidth: 118) {
+                                Text("· \(summary)")
+                                    .font(BlixType.caption.weight(.medium))
+                                    .foregroundStyle(BlixTheme.silverInk)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                            }
+                        }
+                    } else {
+                        Text("\(availableCount)")
+                            .blixEngraving(size: 10, tracking: 0.25)
+                            .foregroundStyle(BlixTheme.warmStone)
+                            .fixedSize()
+
+                        if !isUltraCompactWidth {
+                            DarkroomRollProgressBar(
+                                availableCount: availableCount,
+                                printedCount: printedCount,
+                                editedPendingCount: editedPendingCount,
+                                isOffline: isOffline,
+                                height: 3.5
+                            )
+                            .frame(width: isTightWidth ? 28 : 40)
+                        }
+                    }
+
+                    BlixIconView(
+                        icon: .chevronUpDown,
+                        size: 8.5,
+                        isActive: false,
+                        weight: .semibold
+                    )
+                    .foregroundStyle(BlixTheme.warmStone.opacity(0.88))
+                }
+                .padding(.leading, 8)
+                .padding(.trailing, filter.isActive ? 6 : 8)
+                .frame(height: BlixTheme.controlHeightCompact)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .blixCursor(.pointingHand)
+            .help(tooltip)
+            .onHover { hovering in
+                withAnimation(BlixMotion.resolve(.easeOut(duration: 0.10), reduceMotion: reduceMotion)) {
+                    isMainHovered = hovering
+                }
+            }
+
+            if filter.isActive {
+                Rectangle()
+                    .fill(BlixTheme.hairline)
+                    .frame(width: 0.75, height: 14)
+
+                Button(action: onClearFilter) {
+                    BlixIconView(icon: .close, size: 9, weight: .semibold)
+                        .foregroundStyle(isClearHovered ? BlixTheme.paperIvory : BlixTheme.warmStone)
+                        .frame(width: 22, height: BlixTheme.controlHeightCompact)
+                        .background(isClearHovered ? BlixTheme.hoverFill : Color.clear)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .blixCursor(.pointingHand)
+                .help(settings.t(.darkroomFilterClearOneClick))
+                .accessibilityLabel(settings.t(.darkroomFilterClearOneClick))
+                .onHover { hovering in
+                    withAnimation(BlixMotion.resolve(.easeOut(duration: 0.10), reduceMotion: reduceMotion)) {
+                        isClearHovered = hovering
+                    }
+                }
+            }
+        }
+        .background(
+            (isPopoverPresented || filter.isActive || isMainHovered)
+                ? BlixTheme.elevatedBg
+                : BlixTheme.recessBg,
+            in: shape
+        )
+        .clipShape(shape)
+        .overlay(
+            shape.stroke(borderColor, lineWidth: 0.75)
+        )
+        .fixedSize(horizontal: true, vertical: false)
+    }
+}
+
+private struct DarkroomFilterPopover: View {
+    @ObservedObject var viewModel: EditorViewModel
+    @ObservedObject var settings: AppSettings
+    let rollTitle: String
+    let isOffline: Bool
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hoveredStar: Int?
+
+    var body: some View {
+        let breakdown = viewModel.darkroomRollBreakdown
+        let matchedCount = viewModel.darkroomMatchedItems.count
+        let filter = viewModel.darkroomFilter
+
+        VStack(alignment: .leading, spacing: 12) {
+            // Header: Roll title, available frame count, enlarged dual-segment progress bar & explicit legend
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .center, spacing: 6) {
+                    BlixIconView(icon: .filmCanister, size: 13, isActive: true, weight: .medium)
+                        .foregroundStyle(isOffline ? BlixTheme.safelightCrimson : BlixTheme.paperIvory)
+                    Text(rollTitle)
+                        .font(BlixType.titleSmall.weight(.semibold))
+                        .foregroundStyle(BlixTheme.paperIvory)
                         .lineLimit(1)
                         .truncationMode(.tail)
+                    Spacer(minLength: 8)
+                    Text(String(format: settings.t(.darkroomFilterAvailableFmt), breakdown.available))
+                        .blixEngraving(size: 10.5, tracking: 0.25)
+                        .foregroundStyle(BlixTheme.warmStone)
+                        .fixedSize()
                 }
-                .padding(.horizontal, 8)
-                .frame(height: BlixTheme.controlHeightCompact)
-                .background(isHovered ? BlixTheme.elevatedBg : BlixTheme.recessBg, in: shape)
-                .overlay(
-                    shape.stroke(
-                        isHovered ? BlixTheme.strongBorder : BlixTheme.subtleBorder,
-                        lineWidth: 0.75
-                    )
+
+                DarkroomRollProgressBar(
+                    availableCount: breakdown.available,
+                    printedCount: breakdown.printed,
+                    editedPendingCount: breakdown.editedPending,
+                    isOffline: isOffline,
+                    height: 5
                 )
-                .contentShape(shape)
+
+                HStack(spacing: 12) {
+                    legendItem(
+                        color: BlixTheme.pickEmerald,
+                        label: settings.t(.printedBadge),
+                        count: breakdown.printed
+                    )
+                    legendItem(
+                        color: BlixTheme.rebateInk,
+                        label: settings.t(.editedBadge),
+                        count: breakdown.editedPending
+                    )
+                    legendItem(
+                        color: BlixTheme.mutedStone,
+                        label: settings.t(.darkroomFilterUnedited),
+                        count: breakdown.unedited
+                    )
+                }
             }
+
+            BlixHairline()
+
+            // Section 1: Darkroom Status (2x2 mutually exclusive stages matching progress bar 1:1)
+            VStack(alignment: .leading, spacing: 6) {
+                sectionHeading(settings.t(.darkroomFilterStatusTitle))
+
+                LazyVGrid(
+                    columns: [
+                        GridItem(.flexible(), spacing: 6),
+                        GridItem(.flexible(), spacing: 6)
+                    ],
+                    spacing: 6
+                ) {
+                    statusOptionCell(
+                        title: settings.t(.filterAll),
+                        count: viewModel.darkroomProcessOptionCount(.all),
+                        dotColor: nil,
+                        isSelected: filter.processFilter == .all
+                    ) {
+                        viewModel.setDarkroomProcessFilter(.all)
+                    }
+
+                    statusOptionCell(
+                        title: settings.t(.darkroomFilterUnedited),
+                        count: viewModel.darkroomProcessOptionCount(.unedited),
+                        dotColor: BlixTheme.mutedStone,
+                        isSelected: filter.processFilter == .unedited
+                    ) {
+                        viewModel.setDarkroomProcessFilter(.unedited)
+                    }
+
+                    statusOptionCell(
+                        title: settings.t(.editedBadge),
+                        count: viewModel.darkroomProcessOptionCount(.editedPendingPrint),
+                        dotColor: BlixTheme.rebateInk,
+                        isSelected: filter.processFilter == .editedPendingPrint
+                    ) {
+                        viewModel.setDarkroomProcessFilter(.editedPendingPrint)
+                    }
+
+                    statusOptionCell(
+                        title: settings.t(.printedBadge),
+                        count: viewModel.darkroomProcessOptionCount(.printed),
+                        dotColor: BlixTheme.pickEmerald,
+                        isSelected: filter.processFilter == .printed
+                    ) {
+                        viewModel.setDarkroomProcessFilter(.printed)
+                    }
+                }
+            }
+
+            // Section 2: Pick Flag (All / Picked / Unflagged — rejected frames are always excluded in Darkroom)
+            VStack(alignment: .leading, spacing: 6) {
+                sectionHeading(settings.t(.darkroomFilterFlagTitle))
+
+                HStack(spacing: 6) {
+                    flagOptionCell(
+                        title: settings.t(.filterAll),
+                        count: viewModel.darkroomFlagOptionCount(.all),
+                        dotColor: nil,
+                        isSelected: filter.flagFilter == .all
+                    ) {
+                        viewModel.setDarkroomFlagFilter(.all)
+                    }
+
+                    flagOptionCell(
+                        title: settings.t(.filterPicked),
+                        count: viewModel.darkroomFlagOptionCount(.picked),
+                        dotColor: BlixTheme.pickEmerald,
+                        isSelected: filter.flagFilter == .picked
+                    ) {
+                        viewModel.setDarkroomFlagFilter(.picked)
+                    }
+
+                    flagOptionCell(
+                        title: settings.t(.filterUnflagged),
+                        count: viewModel.darkroomFlagOptionCount(.unflagged),
+                        dotColor: nil,
+                        isSelected: filter.flagFilter == .unflagged
+                    ) {
+                        viewModel.setDarkroomFlagFilter(.unflagged)
+                    }
+                }
+            }
+
+            // Section 3: Minimum Star Rating
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    sectionHeading(settings.t(.darkroomFilterRatingTitle))
+                    Spacer()
+                    Text(filter.minRating > 0 ? "≥ \(filter.minRating)★" : settings.t(.minRatingAll))
+                        .blixEngraving(size: 10, tracking: 0.25)
+                        .foregroundStyle(filter.minRating > 0 ? BlixTheme.rebateInk : BlixTheme.warmStone)
+                }
+
+                HStack(spacing: 5) {
+                    Button {
+                        viewModel.setDarkroomMinRating(0)
+                    } label: {
+                        Text(settings.t(.filterAll))
+                            .font(BlixType.caption.weight(filter.minRating == 0 ? .semibold : .medium))
+                            .foregroundStyle(filter.minRating == 0 ? BlixTheme.paperIvory : BlixTheme.warmStone)
+                            .padding(.horizontal, 9)
+                            .frame(height: 26)
+                            .background(
+                                filter.minRating == 0 ? BlixTheme.elevatedBg : BlixTheme.recessBg,
+                                in: RoundedRectangle(cornerRadius: BlixTheme.radiusControl)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: BlixTheme.radiusControl)
+                                    .stroke(
+                                        filter.minRating == 0 ? BlixTheme.strongBorder : BlixTheme.subtleBorder,
+                                        lineWidth: 0.75
+                                    )
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .blixCursor(.pointingHand)
+
+                    HStack(spacing: 2) {
+                        ForEach(1...5, id: \.self) { star in
+                            let isSelected = star <= filter.minRating
+                            let isPreview = hoveredStar.map { star <= $0 } ?? false
+                            let isLit = isSelected || isPreview
+                            Button {
+                                viewModel.setDarkroomMinRating(filter.minRating == star ? 0 : star)
+                            } label: {
+                                BlixIconView(
+                                    icon: isLit ? .starFilled : .star,
+                                    size: 12,
+                                    isActive: isSelected,
+                                    weight: .medium
+                                )
+                                .foregroundStyle(
+                                    isSelected
+                                        ? BlixTheme.rebateInk
+                                        : (isPreview ? BlixTheme.rebateInk.opacity(0.65) : BlixTheme.warmStone.opacity(0.8))
+                                )
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 26)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .blixCursor(.pointingHand)
+                            .onHover { hovering in
+                                if hovering {
+                                    hoveredStar = star
+                                } else if hoveredStar == star {
+                                    hoveredStar = nil
+                                }
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 6)
+                    .background(BlixTheme.recessBg, in: RoundedRectangle(cornerRadius: BlixTheme.radiusControl))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: BlixTheme.radiusControl)
+                            .stroke(
+                                filter.minRating > 0 ? BlixTheme.strongBorder : BlixTheme.subtleBorder,
+                                lineWidth: 0.75
+                            )
+                    )
+                }
+            }
+
+            BlixHairline()
+
+            // Footer: Live matched readout + one-click reset
+            HStack(alignment: .center, spacing: 8) {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(matchedCount > 0 ? BlixTheme.pickEmerald : BlixTheme.safelightCrimson)
+                        .frame(width: 5, height: 5)
+
+                    Text(
+                        matchedCount > 0
+                            ? String(format: settings.t(.darkroomFilterMatchedFmt), matchedCount, breakdown.available)
+                            : settings.t(.darkroomFilterNoMatchShort)
+                    )
+                    .font(BlixType.caption.weight(.medium))
+                    .monospacedDigit()
+                    .foregroundStyle(matchedCount > 0 ? BlixTheme.silverInk : BlixTheme.safelightCrimson)
+                    .lineLimit(1)
+                }
+
+                Spacer(minLength: 4)
+
+                BlixPillButton(
+                    settings.t(.resetFiltersBtn),
+                    icon: .reset,
+                    style: .subtle,
+                    isDisabled: !filter.isActive,
+                    compact: true
+                ) {
+                    viewModel.resetDarkroomFilter()
+                }
+            }
+        }
+        .padding(14)
+        .frame(width: 304)
+        .background(BlixTheme.panelBg)
+        .onDisappear {
+            hoveredStar = nil
+        }
+    }
+
+    private func sectionHeading(_ title: String) -> some View {
+        Group {
+            if title.containsCJK {
+                Text(title)
+                    .font(BlixType.caption.weight(.semibold))
+                    .tracking(0.4)
+            } else {
+                Text(title)
+                    .blixEngraving(size: 10, tracking: 0.5, uppercase: true)
+            }
+        }
+        .foregroundStyle(BlixTheme.warmStone)
+    }
+
+    private func legendItem(color: Color, label: String, count: Int) -> some View {
+        HStack(spacing: 4) {
+            Circle()
+                .fill(color)
+                .frame(width: 5, height: 5)
+            Text(label)
+                .font(BlixType.caption)
+                .foregroundStyle(BlixTheme.warmStone)
+                .lineLimit(1)
+            Text("\(count)")
+                .blixEngraving(size: 10, tracking: 0.2)
+                .foregroundStyle(count > 0 ? BlixTheme.silverInk : BlixTheme.mutedStone)
+        }
+    }
+
+    private func statusOptionCell(
+        title: String,
+        count: Int,
+        dotColor: Color?,
+        isSelected: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        let shape = RoundedRectangle(cornerRadius: BlixTheme.radiusControl)
+        return Button(action: action) {
+            HStack(alignment: .center, spacing: 5) {
+                if let dotColor {
+                    Circle()
+                        .fill(dotColor.opacity(isSelected ? 1.0 : 0.72))
+                        .frame(width: 5, height: 5)
+                }
+                Text(title)
+                    .font(BlixType.bodySmall.weight(isSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? BlixTheme.paperIvory : BlixTheme.silverInk)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text("\(count)")
+                    .blixEngraving(size: 10, tracking: 0.2)
+                    .foregroundStyle(isSelected ? BlixTheme.paperIvory : (count > 0 ? BlixTheme.warmStone : BlixTheme.mutedStone))
+            }
+            .padding(.horizontal, 9)
+            .frame(height: 28)
+            .background(isSelected ? BlixTheme.elevatedBg : BlixTheme.recessBg, in: shape)
+            .overlay(
+                shape.stroke(isSelected ? BlixTheme.strongBorder : BlixTheme.subtleBorder, lineWidth: isSelected ? 1.0 : 0.75)
+            )
+            .contentShape(shape)
         }
         .buttonStyle(.plain)
         .blixCursor(.pointingHand)
-        .help(helpText)
-        .onHover { hovering in
-            withAnimation(BlixMotion.resolve(.easeOut(duration: 0.12), reduceMotion: reduceMotion)) {
-                isHovered = hovering
+    }
+
+    private func flagOptionCell(
+        title: String,
+        count: Int,
+        dotColor: Color?,
+        isSelected: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        let shape = RoundedRectangle(cornerRadius: BlixTheme.radiusControl)
+        return Button(action: action) {
+            HStack(alignment: .center, spacing: 4) {
+                if let dotColor {
+                    Circle()
+                        .fill(dotColor.opacity(isSelected ? 1.0 : 0.72))
+                        .frame(width: 4.5, height: 4.5)
+                }
+                Text(title)
+                    .font(BlixType.caption.weight(isSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? BlixTheme.paperIvory : BlixTheme.silverInk)
+                    .lineLimit(1)
+                Text("\(count)")
+                    .blixEngraving(size: 9.5, tracking: 0.15)
+                    .foregroundStyle(isSelected ? BlixTheme.silverInk : BlixTheme.mutedStone)
             }
+            .frame(maxWidth: .infinity)
+            .frame(height: 26)
+            .padding(.horizontal, 6)
+            .background(isSelected ? BlixTheme.elevatedBg : BlixTheme.recessBg, in: shape)
+            .overlay(
+                shape.stroke(isSelected ? BlixTheme.strongBorder : BlixTheme.subtleBorder, lineWidth: isSelected ? 1.0 : 0.75)
+            )
+            .contentShape(shape)
         }
+        .buttonStyle(.plain)
+        .blixCursor(.pointingHand)
     }
 }
 

@@ -30,6 +30,8 @@ final class BlixFeedback {
         case leverWind
         /// Two-stage light mechanical slide push + seated cue-drop click (~90ms)
         case slideDrop
+        /// Two-stage film slide projector shutter-close, rail transport & gate-seat (~240ms)
+        case projectorAdvance
         /// Crisp rate-limited mechanical ratchet tick for rapid hold-arrow browsing (~20ms)
         case filmAdvanceRatchet
         /// Two-stage mechanical focal-plane shutter release (~70ms)
@@ -74,6 +76,9 @@ final class BlixFeedback {
             return
         case .slideDrop:
             slideDrop()
+            return
+        case .projectorAdvance:
+            projectorAdvance()
             return
         case .filmAdvanceRatchet:
             filmAdvanceRatchet()
@@ -187,6 +192,33 @@ final class BlixFeedback {
         }
     }
 
+    /// ~240ms physical film slide projector cycle: shutter-close latch ("咔") -> whisper-quiet
+    /// slide-carrier rail transport -> grounded mechanical gate-seat stop ("嗒") synced at ~175ms.
+    func projectorAdvance() {
+        let now = CFAbsoluteTimeGetCurrent()
+        if let last = lastTriggerTime[.projectorAdvance], now - last < 0.055 {
+            return
+        }
+        lastTriggerTime[.projectorAdvance] = now
+
+        slideDropHapticWorkItem?.cancel()
+        slideDropHapticWorkItem = nil
+
+        if soundEnabled {
+            playSound(for: .projectorAdvance, gain: 1.0)
+        }
+        if hapticsEnabled {
+            let item = DispatchWorkItem { [weak self] in
+                Task { @MainActor in
+                    guard let self, self.hapticsEnabled else { return }
+                    self.performHaptic(for: .projectorAdvance)
+                }
+            }
+            slideDropHapticWorkItem = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + BlixMotion.projectorGateSeatDelay, execute: item)
+        }
+    }
+
     /// Rate-limited crisp mechanical ratchet tick ("嗒嗒") for rapid hold-arrow browsing.
     /// Hard-capped to <= 18/sec (55ms min spacing) with cadence gain attenuation so rapid browsing never clips/stacks.
     func filmAdvanceRatchet() {
@@ -244,7 +276,7 @@ final class BlixFeedback {
     private func performHaptic(for event: Event) {
         let pattern: NSHapticFeedbackManager.FeedbackPattern
         switch event {
-        case .filmAdvance, .loupeClick, .dialDetent, .slideDrop, .filmAdvanceRatchet:
+        case .filmAdvance, .loupeClick, .dialDetent, .slideDrop, .projectorAdvance, .filmAdvanceRatchet:
             pattern = .alignment
         case .lightSwitch, .editionStamp, .leverWind:
             pattern = .levelChange
@@ -354,6 +386,7 @@ final class BlixFeedback {
         case .dialDetent: duration = 0.010
         case .leverWind: duration = 0.180
         case .slideDrop: duration = 0.092
+        case .projectorAdvance: duration = 0.365
         case .filmAdvanceRatchet: duration = 0.020
         case .shutterRelease: duration = 0.072
         }
@@ -377,6 +410,7 @@ final class BlixFeedback {
             case .dialDetent: return 0x2A9F_6C41
             case .leverWind: return 0x6E4D_B907
             case .slideDrop: return 0x4C81_E2D9
+            case .projectorAdvance: return 0x7A3E_B519
             case .filmAdvanceRatchet: return 0x91B3_5F2D
             case .shutterRelease: return 0xD17C_38A5
             }
@@ -552,6 +586,50 @@ final class BlixFeedback {
                 }
 
                 sample = (pushClick + pushBody + pushSnap + railGlide + landStage) * 0.19
+
+            case .projectorAdvance:
+                // ~365ms Leica Pradovit / Carousel slide projector transport cycle:
+                // 0ms: ejector arm release as outgoing slide shoots out ("咔")
+                // 20..295ms: damped slide-carrier track transport glide ("唰—")
+                // 305ms: incoming slide seats solidly against the center gate stop ("嗒")
+                let rawN = nextNoise()
+                lp1 += 0.24 * (rawN - lp1)
+                lp2 += 0.085 * (rawN - lp2)
+                let hiNoise = rawN - lp1
+
+                // Stage 1 (t = 0ms): mechanical ejector latch & chassis impulse
+                let att1 = Float(min(1.0, t / 0.0008))
+                let env1Fast = Float(exp(-t * 420.0)) * att1
+                let env1Body = Float(exp(-t * 175.0)) * att1
+                let latchClick = (Float(sin(twoPi * 1240.0 * t)) * 0.42
+                                  + Float(sin(twoPi * 2460.0 * t)) * 0.18) * env1Fast
+                let chassis1 = Float(sin(twoPi * 245.0 * t)) * env1Body * 0.48
+                let bladeSnap = hiNoise * Float(exp(-t * 580.0)) * 0.24
+
+                // Stage 2 (20..295ms): whisper-quiet two-stroke slide mount transport along projector rail
+                let railEnv: Float = (t >= 0.020 && t <= 0.295)
+                    ? Float(sin(((t - 0.020) / 0.275) * Double.pi))
+                    : 0.0
+                let railSwell = railEnv * (0.65 + 0.35 * Float(sin(((t - 0.020) / 0.275) * Double.pi * 2.0)))
+                let railTrack = lp2 * railSwell * 0.15
+
+                // Stage 3 (t = 305ms): grounded mechanical gate-stop seat
+                let t2 = t - 0.305
+                var gateSeat: Float = 0
+                if t2 >= 0 {
+                    let att2 = Float(min(1.0, t2 / 0.0009))
+                    let env2Fast = Float(exp(-t2 * 360.0)) * att2
+                    let env2Body = Float(exp(-t2 * 130.0)) * att2
+                    let stopFreq = 315.0 - 135.0 * min(1.0, t2 / 0.022)
+                    phase1 += twoPi * stopFreq * invSR
+                    let stopThud = Float(sin(phase1)) * env2Body * 0.62
+                    let gateDetent = (Float(sin(twoPi * 1080.0 * t2)) * 0.36
+                                      + Float(sin(twoPi * 2140.0 * t2)) * 0.15) * env2Fast
+                    let mountContact = (lp1 * 0.28 + hiNoise * 0.16) * Float(exp(-t2 * 390.0))
+                    gateSeat = (stopThud + gateDetent + mountContact) * 0.96
+                }
+
+                sample = (latchClick + chassis1 + bladeSnap + railTrack + gateSeat) * 0.19
 
             case .filmAdvanceRatchet:
                 // ~20ms crisp single mechanical ratchet tooth ("嗒") for rapid hold-arrow browsing
